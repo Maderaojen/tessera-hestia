@@ -35,17 +35,17 @@ describe('the delegate\'s brief', () => {
     expect(brief).toContain('不能再把工作指派給別人');
     expect(brief).toContain('那些改動不在這裡');
     expect(brief).toContain('可能還沒有安裝依賴');
-    expect(brief).toContain(`hestia delegate done --report-file ${input.reportFile}`);
-    expect(brief).toContain('hestia delegate done --blocked');
+    expect(brief).toContain(`hestia agent done --report-file ${input.reportFile}`);
+    expect(brief).toContain('hestia agent done --blocked');
   });
 
   it('points at the delegating conversation instead of copying it', () => {
     const brief = formatDelegationBrief(input);
     expect(brief).not.toContain('parent-conversation');
     expect(brief).toContain('## 上游對話紀錄在哪裡');
-    expect(brief).toContain('1. `hestia conversation show --upstream`：印出發起對話到指派時為止的 12 輪');
+    expect(brief).toContain('1. `hestia agent read --upstream`：印出發起對話到指派時為止的 12 輪');
     // The explicit one stops at that turn's own number, which --turns goes by.
-    expect(brief).toContain('`hestia conversation show --session p1 --conversation c1 --turns ..15`');
+    expect(brief).toContain('`hestia agent read p1 --conversation c1 --turns ..15`');
     expect(brief).toContain('2. Hestia 的對話歸檔：`/state/dialogue/h/claude/hestia-p1/c1.jsonl`');
     expect(brief).toContain('3. CLI 自己的轉錄檔：`/home/u/.claude/projects/p/abc.jsonl`');
     expect(brief).toContain('c1.recap.json');
@@ -63,7 +63,7 @@ describe('the delegate\'s brief', () => {
     const empty = { ...input.upstream!.view, lastRequest: null, turns: 0, lastIndex: null };
     const brief = formatDelegationBrief({ ...input, upstream: { ...input.upstream!, turns: 0, view: empty } });
     expect(brief).toContain('沒有發起對話的紀錄');
-    expect(brief).not.toContain('hestia conversation show');
+    expect(brief).not.toContain('hestia agent read');
   });
 
   it('says so when the folder is shared, and leaves out what only a worktree has', () => {
@@ -78,6 +78,18 @@ describe('the delegate\'s brief', () => {
     expect(brief).not.toContain('base commit');
     expect(brief).toContain('沒有發起對話的紀錄');
   });
+
+  it('says the folder was asked for (a ticket\'s workspace), not the delegator\'s own', () => {
+    const folder = '/work/hestia-worktrees/hestia-ticket-abc';
+    const shared = { ...input.delegation.workspace, isolation: 'shared' as const, path: folder, worktree: null, branch: null };
+    const brief = formatDelegationBrief({ ...input, delegation: { ...input.delegation, folder, workspace: shared }, upstream: null });
+    expect(brief).toContain('發起者指定的資料夾（例如工單的工作區）');
+    expect(brief).not.toContain('和發起者共用同一個目錄');
+    expect(brief).not.toContain('那些改動不在這裡');
+    const addendum = formatDelegationAddendum({ delegation: { id: 'ab12cd34', title: 'x', briefFile: `${folder}/b.md`, workspace: shared, folder }, reportFile: `${folder}/r.md` });
+    expect(addendum).toContain('發起者指定的資料夾');
+    expect(addendum).toContain(`hestia agent done --report-file ${folder}/r.md`);
+  });
 });
 
 describe('what a continuity handoff brief adds for a delegate', () => {
@@ -89,8 +101,8 @@ describe('what a continuity handoff brief adds for a delegate', () => {
     expect(text).toContain('Status JSON');
     expect(text).toContain(briefFile);
     expect(text).toContain('`delegate/ab12cd34-status-json` branch');
-    expect(text).toContain(`hestia delegate done --report-file ${input.reportFile}`);
-    expect(text).toContain('hestia delegate done --blocked');
+    expect(text).toContain(`hestia agent done --report-file ${input.reportFile}`);
+    expect(text).toContain('hestia agent done --blocked');
     expect(text).toContain('閒置不算完成');
   });
 
@@ -99,7 +111,7 @@ describe('what a continuity handoff brief adds for a delegate', () => {
     const text = formatDelegationAddendum({ delegation: { ...input.delegation, workspace: shared, briefFile }, reportFile: input.reportFile });
     expect(text).not.toContain('worktree');
     expect(text).not.toContain('commit');
-    expect(text).toContain('hestia delegate done --report-file');
+    expect(text).toContain('hestia agent done --report-file');
   });
 });
 
@@ -112,8 +124,8 @@ describe('what a continuity handoff brief adds for a delegating tmux', () => {
     expect(text).toContain('還沒結束的工作');
     expect(text).toContain('`ab12cd34`「Status JSON」：交給 Codex CLI，目前 `reviewing`，branch `delegate/ab12cd34-status-json`');
     expect(text).toContain('`cd34ef56`「Docs」：交給 Claude Code，目前 `working`\n');
-    expect(text).toContain('hestia delegate review');
-    expect(text).toContain('hestia delegate status');
+    expect(text).toContain('hestia agent review');
+    expect(text).toContain('hestia agent status');
   });
 
   it('is nothing with none', () => {
@@ -139,7 +151,7 @@ describe('what the delegating conversation reads', () => {
     expect(report).toContain('git -C /work/hestia-delegate-ab12cd34 diff base0001...delegate/ab12cd34-status-json');
     expect(report).toContain('## 交付報告\n\n## Done\n- added --json');
     expect(report).toContain('不要自己合併');
-    expect(report).toContain('hestia delegate stop ab12cd34');
+    expect(report).toContain('hestia agent stop ab12cd34');
     expect(report).not.toContain('I will add it.');
   });
 

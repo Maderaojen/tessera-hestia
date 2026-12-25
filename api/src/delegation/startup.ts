@@ -9,7 +9,7 @@ import { addReport, launchFailed, needAttention, setState, type StepContext } fr
 // spawn/startup.ts's, shared with branch lines; what each outcome means
 // for a delegation (its state, a report, a notice) is here.
 
-export { BRIEF_GIVE_UP_MS, CLI_SETTLE_MS, LAUNCH_GIVE_UP_MS, MISSING_GIVE_UP_MS, newStartup, TRUST_SETTLE_MS } from '../spawn/startup.js';
+export { BRIEF_GIVE_UP_MS, CLI_SETTLE_MS, LAUNCH_GIVE_UP_MS, newStartup, TRUST_SETTLE_MS } from '../spawn/startup.js';
 
 /** The report the brief asks for, beside it. */
 export function reportFileOf(delegation: Pick<Delegation, 'briefFile'>): string {
@@ -32,14 +32,15 @@ export async function advanceStartup(ctx: StepContext, delegation: Delegation): 
       return result.ok ? result : { ok: false, detail: result.reason };
     },
     // A user who started the delegation, or approved an LLM's proposal,
-    // agreed to this worktree being worked in (ADR 0015 決策 4a). An LLM's
-    // own delegation nobody approved ('allow') waits for the user.
-    trustAllowed: () => delegation.initiator === 'user' || !!delegation.approvedAt,
+    // agreed to this worktree being worked in (ADR 0015 決策 4a). The
+    // system's, only in the ticket's worktree its module made and recorded
+    // (trustFolder, 2026-12-13). An LLM's own delegation nobody approved
+    // ('allow') waits for the user, and so does the system's anywhere else.
+    trustAllowed: () => delegation.initiator === 'user' || !!delegation.approvedAt || ticketWorktreeTrusted(delegation),
     trustAnswered() {
-      addReport(ctx, delegation, {
-        kind: 'decision', by: 'system',
-        text: prompt(delegation.approvedAt ? 'delegation.record.trustedApproved' : 'delegation.record.trustedUserStarted', { path: delegation.workspace.path }),
-      });
+      const key = delegation.approvedAt ? 'delegation.record.trustedApproved'
+        : delegation.initiator === 'user' ? 'delegation.record.trustedUserStarted' : 'delegation.record.trustedTicketWorktree';
+      addReport(ctx, delegation, { kind: 'decision', by: 'system', text: prompt(key, { path: delegation.workspace.path }) });
     },
     failed: (detail) => launchFailed(ctx, delegation, detail),
     attention: ({ reason, detail }) => needAttention(ctx, delegation, reason, detail),
@@ -47,9 +48,15 @@ export async function advanceStartup(ctx: StepContext, delegation: Delegation): 
     briefed: (sentAt) => toWorking(ctx, delegation, sentAt),
     relaunching() {
       addReport(ctx, delegation, { kind: 'decision', by: 'system', text: prompt('delegation.record.relaunched') });
-      ctx.notify(delegation, t('spawn.startup.relaunched'));
+      ctx.notify(delegation, t('spawn.startup.relaunched'), 'delegation.progress');
     },
   });
+}
+
+/** The system's delegation working in the very folder its module vouched is a ticket's worktree it made. */
+function ticketWorktreeTrusted(delegation: Delegation): boolean {
+  return delegation.initiator === 'system' && !!delegation.trustFolder
+    && delegation.trustFolder === delegation.folder && delegation.trustFolder === delegation.workspace.path;
 }
 
 async function prepare(ctx: StepContext, delegation: Delegation): Promise<StepOutcome> {
@@ -117,5 +124,5 @@ export function toWorking(ctx: StepContext, delegation: Delegation, briefSentAt:
   delegation.lastActivityAt = ctx.now.toISOString();
   const first = delegation.state === 'starting';
   setState(ctx, delegation, 'working');
-  if (first) ctx.notify(delegation, t('delegation.push.started'), 'all');
+  if (first) ctx.notify(delegation, t('delegation.push.started'), 'delegation.progress');
 }

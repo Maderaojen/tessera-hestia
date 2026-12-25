@@ -1,0 +1,21 @@
+● Running (curl -s http://localhost:5173/api/pipeline/usage | node -e "const d=JSON.parse(require('fs').rea...) (ctrl+o to expand)
+
+Command
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Requesting permission for:
+   curl -s "http://localhost:5173/api/pipeline/models?live=1&provider=claude" | node -e "const
+d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log({ liveChecks: d.liveChecks, verifiedCount:
+d.models.filter(m=>m.liveVerified===true).length, dynamicCount: d.models.filter(m=>m.dynamicDiscovered).length, sampleVerified:
+d.models.filter(m=>m.liveVerified===true).map(m=>m.id).slice(0,12) });"
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'curl -s
+"http://localhost:5173/api/pipeline/models?live=1&provider=claude"'
+  3. Yes, and always allow for commands that start with 'curl -s "http://localhost:5173/api/pipeline/models?live=1&provider=claude"'
+(Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                                       auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks

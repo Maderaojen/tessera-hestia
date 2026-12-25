@@ -12,14 +12,12 @@ const records = vi.hoisted(() => ({
   forks: [] as { id: string; title: string; workspace: Workspace; childSessionId: string; origin: { sessionId: string }; cleanup: { result: string } | null }[],
   sessions: new Map<string, string>(),
 }));
-vi.mock('../../src/delegation/wiring.js', () => ({ delegation: { list: async () => records.delegations } }));
-vi.mock('../../src/fork/wiring.js', () => ({ fork: { list: async () => records.forks } }));
-vi.mock('../../src/registry.js', () => ({
+vi.mock('../../src/registry/index.js', () => ({
   getSessionRecord: async (id: string) => (records.sessions.has(id) ? { id, projectId: records.sessions.get(id) } : undefined),
 }));
 
 let dir: string;
-let projects: typeof import('../../src/project-store.js');
+let projects: typeof import('../../src/project-store/index.js');
 let roots: typeof import('../../src/spawn/roots.js');
 
 const worktree = (folder: string, extra: Partial<Workspace> = {}): Workspace => ({
@@ -30,8 +28,14 @@ beforeEach(async () => {
   vi.resetModules();
   dir = await mkdtemp(path.join(os.tmpdir(), 'hestia-spawn-roots-'));
   process.env.HESTIA_STATE_DIR = path.join(dir, 'state');
-  projects = await import('../../src/project-store.js');
+  projects = await import('../../src/project-store/index.js');
   roots = await import('../../src/spawn/roots.js');
+  // The records, as spawn/wiring.ts hands them over (spawn/records.ts).
+  const { provideSpawnedRecords } = await import('../../src/spawn/records.js');
+  provideSpawnedRecords({
+    delegations: async () => records.delegations as never,
+    forks: async () => records.forks as never,
+  });
   records.delegations = [];
   records.forks = [];
   records.sessions = new Map();
@@ -77,7 +81,7 @@ describe('spawn worktree roots', () => {
     expect(await roots.spawnRoots('p1')).toEqual([]);
   });
 
-  it('takes worktree paths out of projects, keeping a project\'s last path', async () => {
+  it('takes worktree folders out of projects\' related folders, never their root', async () => {
     const tree = path.join(dir, 'repo-delegate-b1');
     records.delegations = [{ id: 'b1', title: 'Old', workspace: worktree(tree, { removedAt: '2026-10-06T00:00:00.000Z' }), childSessionId: null, parentSessionId: null }];
     const mixed = await projects.createProject('mixed');
@@ -87,8 +91,10 @@ describe('spawn worktree roots', () => {
     await projects.addProjectPath(only.id, tree);
 
     expect(await roots.forgetSpawnWorktreePaths()).toBe(1);
-    expect((await projects.getProject(mixed.id))?.paths.map((entry) => entry.path)).toEqual([path.join(dir, 'repo')]);
-    expect((await projects.getProject(only.id))?.paths.map((entry) => entry.path)).toEqual([tree]);
+    const kept = await projects.getProject(mixed.id);
+    expect([kept?.root, kept?.links]).toEqual([path.join(dir, 'repo'), []]);
+    const rootOnly = await projects.getProject(only.id);
+    expect([rootOnly?.root, rootOnly?.links]).toEqual([tree, []]);
     expect(await roots.forgetSpawnWorktreePaths()).toBe(0);
   });
 });

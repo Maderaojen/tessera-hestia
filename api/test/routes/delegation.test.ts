@@ -4,7 +4,7 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import * as auth from '../../src/auth.js';
+import * as auth from '../../src/auth/index.js';
 import { createDelegationEngine, decodeDelegationState, emptyDelegationState, type DelegationEngine } from '../../src/delegation/engine.js';
 import { jsonFileStore } from '@maderaojen/json-file-store';
 import { delegationSettingsRouter, delegationsRouter, sessionDelegationRouter } from '../../src/routes/delegation.js';

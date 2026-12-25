@@ -4,13 +4,13 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let stateDir: string;
-let events: typeof import('../src/session-events.js');
+let events: typeof import('../src/records/session-events.js');
 
 beforeEach(async () => {
   vi.resetModules();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-session-events-'));
   process.env.HESTIA_STATE_DIR = stateDir;
-  events = await import('../src/session-events.js');
+  events = await import('../src/records/session-events.js');
 });
 
 afterEach(async () => {
@@ -55,7 +55,7 @@ describe('session events', () => {
     await writeFile(path.join(stateDir, 'plain-file'), '');
     process.env.HESTIA_STATE_DIR = path.join(stateDir, 'plain-file', 'state');
     vi.resetModules();
-    const broken = await import('../src/session-events.js');
+    const broken = await import('../src/records/session-events.js');
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
     await expect(broken.recordSessionEvent({ sessionId: 's1', action: 'close', result: 'closed', source: 'app' })).resolves.toBeUndefined();
     expect(logged).toHaveBeenCalled();

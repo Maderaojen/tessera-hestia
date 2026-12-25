@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ManagedSession } from '../../src/types.js';
+import type { ManagedSession } from '../../src/records/types.js';
 import type { ObservedPermissionModes } from '../../src/providers/permission-mode.js';
 
-vi.mock('../../src/registry.js', () => ({ updateSession: vi.fn(async () => undefined) }));
+vi.mock('../../src/registry/index.js', () => ({ updateSession: vi.fn(async () => undefined) }));
 vi.mock('../../src/sync/binding.js', () => ({ resolvedBinding: vi.fn() }));
 
-const registry = await import('../../src/registry.js');
+const registry = await import('../../src/registry/index.js');
 const { resolvedBinding } = await import('../../src/sync/binding.js');
-const { toSessionDto } = await import('../../src/session-dto.js');
+const { toSessionDto } = await import('../../src/session-dto/index.js');
 const { readActualPermissionMode, refreshActualPermissionMode } = await import('../../src/sync/permissionMode.js');
 
 let observed: ObservedPermissionModes;

@@ -2,10 +2,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { loginPathDirs, parseLoginPath, readLoginPath, startLoginPathRefresh } from '../src/login-path.js';
-import { probePath } from '../src/probe-path.js';
+import { loginPathDirs, parseLoginPath, readLoginPath, startLoginPathRefresh } from '../src/programs/login-path.js';
+import { probePath } from '../src/programs/probe-path.js';
+import { createScheduler } from '../src/schedule/index.js';
 
-// The probes also look where the login shell's PATH looks (login-path.ts):
+// The probes also look where the login shell's PATH looks (programs/login-path.ts):
 // nvm's current folder, when the service's PATH still names a removed one.
 
 describe('login shell PATH', () => {
@@ -49,7 +50,7 @@ describe('login shell PATH', () => {
       if (next instanceof Error) throw next;
       return next;
     });
-    const stop = startLoginPathRefresh({ read, intervalMs: 1000 });
+    const stop = startLoginPathRefresh({ read, intervalMs: 1000, schedule: createScheduler() });
     try {
       await vi.advanceTimersByTimeAsync(0);
       expect(loginPathDirs()).toEqual(['/opt/nvm/a/bin']);

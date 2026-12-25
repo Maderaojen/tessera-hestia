@@ -1,9 +1,8 @@
 import { COMMAND_NAME } from '../config.js';
-import { change } from '../continuity/brief.js';
 import type { Fork } from '../contract/fork.js';
 import type { RepoFileChange } from '../contract/repo.js';
 import { prompt } from '../i18n/index.js';
-import { cut, formatUpstreamLocations, LAST_REQUEST_MAX } from '../upstream/brief.js';
+import { change, cut, formatUpstreamLocations, LAST_REQUEST_MAX } from '../i18n/brief-words.js';
 import type { UpstreamLocations } from '../upstream/view.js';
 
 // A branch line's brief (ADR 0023 決策 3):
@@ -16,7 +15,7 @@ import type { UpstreamLocations } from '../upstream/view.js';
 export { LAST_REQUEST_MAX };
 
 export type ForkBriefInput = {
-  fork: Pick<Fork, 'id' | 'title' | 'createdAt' | 'origin' | 'memory' | 'instruction' | 'workspace' | 'profileLabel'>;
+  fork: Pick<Fork, 'id' | 'title' | 'createdAt' | 'origin' | 'memory' | 'instruction' | 'workspace' | 'profileLabel' | 'folder'>;
   parent: { cwd: string; profileLabel: string | null };
   // The main line's uncommitted files; null when unknown or not in git.
   parentDirty: RepoFileChange[] | null;
@@ -63,6 +62,13 @@ export function formatForkBrief(input: ForkBriefInput): string {
       prompt(native ? 'fork.brief.pathsNative' : 'fork.brief.pathsBrief', { parent: parent.cwd, path: ws.path }),
       prompt('fork.brief.install'),
     );
+  } else if (fork.folder) {
+    // A folder asked for (a ticket's workspace): not the main line's.
+    lines.push(
+      prompt('fork.brief.cwdFolder', { cwd: ws.path }),
+      '',
+      prompt('fork.brief.folderNote'),
+    );
   } else {
     lines.push(
       prompt('fork.brief.cwdShared', { cwd: ws.path }),
@@ -77,7 +83,9 @@ export function formatForkBrief(input: ForkBriefInput): string {
     '',
     prompt('fork.brief.rules'),
     '',
-    worktree ? prompt('fork.brief.ruleWorktree', { branch: ws.branch ?? prompt('fork.brief.thisBranch') }) : prompt('fork.brief.ruleShared'),
+    worktree
+      ? prompt('fork.brief.ruleWorktree', { branch: ws.branch ?? prompt('fork.brief.thisBranch') })
+      : prompt(fork.folder ? 'fork.brief.ruleFolder' : 'fork.brief.ruleShared'),
     prompt('fork.brief.ruleNoPush'),
     prompt('fork.brief.ruleNoSettings'),
   );

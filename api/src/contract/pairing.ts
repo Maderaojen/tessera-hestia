@@ -4,7 +4,7 @@
 // format, so a link one side writes is always one the other can read.
 //
 // Both kinds carry the same two things: the backend's address, in the query,
-// and a one-use pairing code (auth.ts's issuePairingCode), after the `#`.
+// and a one-use pairing code (auth/pairing.ts's issuePairingCode), after the `#`.
 // A browser never sends a fragment to a server, so the code stays out of the
 // web frontend host's logs; the app gets it from the OS with the link.
 //
@@ -20,6 +20,7 @@
 // send such a link, and pairing without asking would silently add and
 // switch to their backend. It shows the backend's full origin first and
 // only calls POST /auth/pair once the user confirms (web: LoginView.vue).
+import type { LoginScope } from './remoteControl.js';
 
 /** The URL scheme the production app registers for its deep links. */
 export const APP_LINK_SCHEME = 'hestia';
@@ -77,3 +78,29 @@ export function parsePairingLink(link: string): PairingLink | null {
   const code = fragmentValue(url.hash, 'pair');
   return code ? { kind: 'web', backendUrl, code } : null;
 }
+
+/**
+ * `hestia pair --json`'s one line: a one-use pairing code and the backend
+ * it is for (its port on the host's loopback and command name), for a
+ * program at the other end of an SSH session — the app that just installed
+ * Hestia there.
+ */
+export type PairCodeJson = { v: 1; code: string; expiresInMs: number; port: number; name: string };
+
+/**
+ * POST /auth/pairing-code (local tool token only): the login the code
+ * becomes, 'local' when unsaid (routes/auth.ts).
+ */
+export type PairingCodeRequest = { scope?: LoginScope };
+
+/** A new one-use pairing code and how long it is good for. */
+export type PairingCodeResponse = { code: string; expiresInMs: number };
+
+/**
+ * POST /auth/pairing-code/status: where a code is (auth/pairing.ts's pairingStatus).
+ * Unknown codes read as expired.
+ */
+export type PairingCodeStatus =
+  | { status: 'pending'; expiresInMs: number }
+  | { status: 'used'; usedAt: number; device: string | null }
+  | { status: 'expired' };

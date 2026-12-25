@@ -55,3 +55,24 @@ export type SpawnStartup = {
  * POST /delegations/:id/cleanup, with their own checks.
  */
 export type SpawnClosable = { reason: 'merged' | 'unchanged'; into: string | null };
+
+/**
+ * A delegation's or branch line's record after a folder moved (改路徑): its workspace's folders, its brief and the
+ * folder it was asked to work in, where `map` puts them (null: outside
+ * the moved folder); null when none of them moved. Pure.
+ */
+export function relocateSpawnRecord<T extends { workspace: SpawnWorkspace; briefFile: string; folder?: string | null }>(record: T, map: (p: string) => string | null): T | null {
+  const { workspace } = record;
+  const repoRoot = workspace.repoRoot ? map(workspace.repoRoot) : null;
+  const where = map(workspace.path);
+  const worktree = workspace.worktree ? map(workspace.worktree) : null;
+  const briefFile = map(record.briefFile);
+  const folder = record.folder ? map(record.folder) : null;
+  if (repoRoot === null && where === null && worktree === null && briefFile === null && folder === null) return null;
+  return {
+    ...record,
+    workspace: { ...workspace, repoRoot: repoRoot ?? workspace.repoRoot, path: where ?? workspace.path, worktree: worktree ?? workspace.worktree },
+    briefFile: briefFile ?? record.briefFile,
+    ...(folder !== null ? { folder } : {}),
+  };
+}

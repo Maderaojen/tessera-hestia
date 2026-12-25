@@ -1,0 +1,40 @@
+
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.3
+  me@example.com (Google AI Pro)
+  Gemini 3.8 Flash (Low)
+  ~/work/project
+
+────────────────────────────────────────────────────────────
+> Write a numbered list of 40 short facts about the Moon, one line each. Do not use any tools.
+
+
+  1. The Moon is Earth's only natural satellite.
+  2. It is the fifth-largest natural satellite in the Solar System.
+  3. The Moon's average distance from Earth is about 384,400 kilometers (238,855 miles).
+  4. It is in synchronous rotation with Earth, always showing the same side to us.
+  5. The Moon takes about 27.3 days to orbit Earth once.
+  6. A lunar phase cycle (synodic month) takes roughly 29.5 days.
+  7. The Moon was likely formed around 4.5 billion years ago after a Mars-sized body collided with Earth.
+  8. Its surface gravity is approximately one
+⣯  Generating...
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                                                                     Gemini 3.8 Flash · low
+
+
+
+
+
+
+
+
+
+

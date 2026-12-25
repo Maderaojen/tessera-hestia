@@ -3,26 +3,26 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+vi.mock('../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
 }));
 
 let stateDir: string;
-let registry: typeof import('../src/registry.js');
-let sessionStream: typeof import('../src/session-stream.js');
-let types: typeof import('../src/types.js');
-let dto: typeof import('../src/session-dto.js');
+let registry: typeof import('../src/registry/index.js');
+let sessionStream: typeof import('../src/streams/session-stream.js');
+let types: typeof import('../src/records/types.js');
+let dto: typeof import('../src/session-dto/index.js');
 
 beforeEach(async () => {
   vi.resetModules();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-registry-trash-test-'));
   process.env.HESTIA_STATE_DIR = stateDir;
-  registry = await import('../src/registry.js');
-  sessionStream = await import('../src/session-stream.js');
-  types = await import('../src/types.js');
-  dto = await import('../src/session-dto.js');
+  registry = await import('../src/registry/index.js');
+  sessionStream = await import('../src/streams/session-stream.js');
+  types = await import('../src/records/types.js');
+  dto = await import('../src/session-dto/index.js');
 });
 
 afterEach(async () => {
@@ -129,7 +129,7 @@ describe('the trash', () => {
   it('is skipped by the dead-tmux reconcile', async () => {
     const session = await registry.createSession('/p', 'proj-1');
     await registry.trashSession(session.id);
-    expect(await registry.markDeadUnlessRunning(new Set())).toEqual([]);
+    expect(await registry.markTmuxGone(new Set([session.tmuxName]))).toEqual([]);
   });
 
   it('refuses every transition claim on a trashed record', async () => {
@@ -141,7 +141,6 @@ describe('the trash', () => {
     expect(await registry.beginPendingLaunch(session.id, {
       provider: 'claude', providerSessionId: null, providerLaunchedAt: 't', previousStatus: 'idle', launchProfile: claudeProfile,
     })).toBeUndefined();
-    expect(await registry.beginPendingResume(session.id, { attemptId: 'a', conversationId: 'c', startedAt: 't' })).toBeUndefined();
     const attempt = {
       attemptId: 'a', conversationId: null, newProviderSessionId: null, launchArgv: [], startedAt: 't',
       previousStatus: 'idle' as const, phase: 'waiting_exit' as const, launchStartedAt: null,
@@ -153,8 +152,10 @@ describe('the trash', () => {
 });
 
 describe('old and odd records', () => {
+  // Stamped current (registry/migrations.ts REGISTRY_SCHEMA_VERSION), so no
+  // upgrade fills in what these records lack.
   const base = (id: string, extra: Record<string, unknown>) => ({
-    schemaVersion: 4, id, tmuxName: `hestia-${id}`, cwd: '/some/project', projectId: 'proj-1', alias: null,
+    schemaVersion: 5, id, tmuxName: `hestia-${id}`, cwd: '/some/project', projectId: 'proj-1', alias: null,
     createdAt: '2026-01-01T00:00:00Z', provider: null, providerSessionId: null, providerSessionFile: null,
     providerLaunchedAt: null, status: 'dead', turnPhase: 'idle', lastUserMessageAt: null, lastUserMessageText: null,
     deliveryUnconfirmedText: null, lastError: null, pendingInteraction: null, turns: [], turnsSourceFile: null,
@@ -211,7 +212,7 @@ describe('toTrashedSessionDto', () => {
     const record = {
       ...session, deletedAt: '2026-10-05T00:00:00Z', activeConversationId: 'b',
       conversations: [segment('a', 1, [turn('q', long)]), segment('b', 2, [])],
-    } as unknown as import('../src/types.js').ManagedSession;
+    } as unknown as import('../src/records/types.js').ManagedSession;
     const trashedDto = dto.toTrashedSessionDto(record);
     expect(trashedDto.lastMessage).toEqual({ role: 'assistant', text: '字'.repeat(200), at: '2026-01-01T00:00:00Z' });
     expect(trashedDto.deletedAt).toBe('2026-10-05T00:00:00Z');
@@ -224,3 +225,30 @@ describe('toTrashedSessionDto', () => {
     expect(dto.toTrashedSessionDto({ ...record, conversations: [segment('b', 2, [turn('', '  ')])] } as never).lastMessage).toBeNull();
   });
 });
+
+describe('why a tmux ended, on the record', () => {
+  it('is set with the move to dead, kept through the trash and back, and dropped once it runs again', async () => {
+    const created = await registry.createSession('/a', 'proj');
+    const [died] = await registry.markTmuxGone(new Set([created.tmuxName]), () => 'lost');
+    expect(died).toMatchObject({ id: created.id, status: 'dead', endedBy: 'lost' });
+    await registry.trashSession(created.id);
+    expect((await registry.restoreSession(created.id))?.endedBy).toBe('lost');
+    // A terminal session's new shell: back to idle, no reason left.
+    await registry.updateSession(created.id, { sessionKind: 'terminal' });
+    expect(await registry.reopenedTerminal(created.id)).toMatchObject({ status: 'idle', endedBy: null });
+    // Only a dead one is reopened; an unknown id is undefined.
+    expect(await registry.reopenedTerminal(created.id)).toBeNull();
+    expect(await registry.reopenedTerminal('unknown')).toBeUndefined();
+  });
+
+  it('says why on the delete event when the trash takes it', async () => {
+    const created = await registry.createSession('/a', 'proj');
+    await registry.markTmuxGone(new Set([created.tmuxName]), () => 'exit');
+    const seen: unknown[] = [];
+    const stop = sessionStream.subscribe(created.id, (event) => seen.push(event));
+    await registry.trashSession(created.id);
+    stop();
+    expect(seen).toEqual([{ type: 'deleted', trashed: { endedBy: 'exit' } }]);
+  });
+});
+

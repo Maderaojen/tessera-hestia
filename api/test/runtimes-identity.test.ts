@@ -3,7 +3,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, 
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { observeAgySession } from '../src/runtimes/agy.js';
 import { codexCliRuntime, observeCodexSession } from '../src/runtimes/codex-cli.js';
 import { inspectProcess, openFilesIn } from '../src/runtimes/process-evidence.js';
@@ -40,11 +40,7 @@ async function startHolding(dir: string, name: string, files: string[]): Promise
   cleanups.push(() => child.kill('SIGKILL'));
   await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
   // Wait for exec to land so /proc shows the new comm.
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    const view = await inspectProcess(child.pid!, (v) => v.comm);
-    if (view.status === 'observed' && view.value === name) break;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
+  await vi.waitFor(async () => expect(await inspectProcess(child.pid!, (v) => v.comm)).toEqual({ status: 'observed', value: name }), { timeout: 3_000, interval: 20 });
   return child;
 }
 
@@ -145,5 +141,21 @@ describe.skipIf(!linux || !SHELL)('runtime identity evidence from live processes
     const earlier = new Date(Date.now() - 60_000).toISOString();
     expect(await observeAgySession({ pid: child.pid!, conversationRoot: root, notBefore: earlier }))
       .toMatchObject({ status: 'resolved', providerSessionId: ID });
+  });
+
+  it('takes the older DB a resume asked for, and only that one', async () => {
+    // Agy 1.5.3: `agy --conversation=<id>` holds that very DB from its start.
+    const root = scratch();
+    const file = path.join(root, `${ID}.db`);
+    const handle = new DatabaseSync(file);
+    handle.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT)');
+    handle.prepare('INSERT INTO trajectory_meta VALUES (?, ?)').run('t', ID);
+    handle.close();
+    const child = await startHolding(scratch(), 'agy', [file]);
+    const later = new Date(Date.now() + 60_000).toISOString();
+    expect(await observeAgySession({ pid: child.pid!, conversationRoot: root, notBefore: later, expected: ID.toUpperCase() }))
+      .toMatchObject({ status: 'resolved', providerSessionId: ID });
+    expect(await observeAgySession({ pid: child.pid!, conversationRoot: root, notBefore: later, expected: '6811bfb5-405a-48ff-a883-5f9a22e563a5' }))
+      .toEqual({ status: 'pending', reason: 'open_conversation_db_predates_launch' });
   });
 });

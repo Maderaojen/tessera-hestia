@@ -2,10 +2,12 @@ import { stat } from 'node:fs/promises';
 import { TRANSCRIPT_NOT_FOUND_GRACE_MS } from '../config.js';
 import { recordedRuntime } from '../runtimes/resolve.js';
 import type { TranscriptAdapter } from '../providers/types.js';
-import * as registry from '../registry.js';
-import type { ConversationSegment, ManagedSession, Turn } from '../types.js';
+import * as registry from '../registry/index.js';
+import { type ConversationSegment, type ManagedSession, type Turn, findActiveConversation } from '../records/types.js';
 import { resetTurnWatch, trackerFor } from './tracker.js';
 import { t } from '../i18n/index.js';
+import { emitSignal } from '../signals/index.js';
+import type { TranscriptState } from '../contract/sessions.js';
 
 // A session's active conversation together with the transcript it is
 // positively bound to — the only file provider parsers may ever read.
@@ -18,7 +20,7 @@ export type Binding = {
 
 export function activeConversation(session: ManagedSession): ConversationSegment | undefined {
   if (!session.provider || !session.activeConversationId) return undefined;
-  const conversation = session.conversations?.find((candidate) => candidate.id === session.activeConversationId);
+  const conversation = findActiveConversation(session);
   return conversation && conversation.provider === session.provider ? conversation : undefined;
 }
 
@@ -57,6 +59,17 @@ export async function followTranscriptContinuation(binding: Binding): Promise<bo
   return true;
 }
 
+/** Where the active conversation's transcript is, asked of its CLI's adapter with what the session knows (its folder now and before). */
+function locateTranscript(adapter: TranscriptAdapter, session: ManagedSession, conversation: ConversationSegment) {
+  return adapter.locateSessionFile({
+    cwd: session.cwd,
+    priorCwds: session.priorCwds,
+    providerSessionId: conversation.providerSessionId,
+    launchedAfter: session.providerLaunchedAt ?? session.createdAt,
+    conversationRoot: conversation.launchProfile?.conversationRoot,
+  });
+}
+
 // The CLI moved the bound transcript elsewhere, whole: Claude Code entering
 // a worktree (observed 2.1.283) moves <id>.jsonl, full history included,
 // into the worktree's own project directory and keeps writing there, same
@@ -74,12 +87,7 @@ export async function followMovedTranscript(binding: Binding): Promise<boolean> 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
   }
-  const lookup = await adapter.locateSessionFile({
-    cwd: session.cwd,
-    providerSessionId: conversation.providerSessionId,
-    launchedAfter: session.providerLaunchedAt ?? session.createdAt,
-    conversationRoot: conversation.launchProfile?.conversationRoot,
-  });
+  const lookup = await locateTranscript(adapter, session, conversation);
   if (lookup.status !== 'resolved' || lookup.identity !== 'pinned_id' || !lookup.file || lookup.file === file) return false;
   resetTurnWatch(session.id);
   trackerFor(session.id).ready = undefined;
@@ -118,12 +126,7 @@ export async function ensureBinding(
   const conversation = activeConversation(session);
   const adapter = conversation ? recordedRuntime(session, conversation) : undefined;
   if (!conversation || !adapter || (!options.withoutSessionId && !conversation.providerSessionId)) return null;
-  const lookup = await adapter.locateSessionFile({
-    cwd: session.cwd,
-    providerSessionId: conversation.providerSessionId,
-    launchedAfter: session.providerLaunchedAt ?? session.createdAt,
-    conversationRoot: conversation.launchProfile?.conversationRoot,
-  });
+  const lookup = await locateTranscript(adapter, session, conversation);
   if (lookup.status !== 'resolved' || !lookup.file || !lookup.identity) {
     const state = unresolvedState(conversation, lookup.status);
     const error = state === 'ambiguous' ? t('session.sync.ambiguousTranscript') : null;
@@ -131,9 +134,11 @@ export async function ensureBinding(
       await registry.updateConversation(session.id, conversation.id, {
         transcript: { state, file: null, identity: null }, transcriptError: error,
       });
+      if (conversation.transcript.state !== state) emitTranscriptChange(session, conversation, state, adapter.runtimeId);
     }
     return null;
   }
+  emitTranscriptChange(session, conversation, 'resolved', adapter.runtimeId);
   const bound = await registry.updateConversation(session.id, conversation.id, {
     transcript: { state: 'resolved', file: lookup.file, identity: lookup.identity }, transcriptError: null,
   });
@@ -178,4 +183,12 @@ export function turnsBefore(turns: readonly Pick<Turn, 'user'>[], startedAt: str
   const cutoff = Date.parse(startedAt) - FORK_START_SKEW_MS;
   const first = turns.findIndex((turn) => !!turn.user.at && Date.parse(turn.user.at) >= cutoff);
   return first < 0 ? turns.length : first;
+}
+
+// For the notice log (signals/): the lookup's state, when it changed.
+function emitTranscriptChange(session: ManagedSession, conversation: ConversationSegment, to: TranscriptState, runtimeId: string): void {
+  emitSignal(() => ({
+    type: 'transcript', at: new Date().toISOString(), sessionId: session.id, conversationId: conversation.id, runtimeId,
+    from: conversation.transcript.state, to,
+  }));
 }

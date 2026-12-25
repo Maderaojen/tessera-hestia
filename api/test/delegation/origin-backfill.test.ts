@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Delegation } from '../../src/contract/delegation.js';
 import { backfillDelegationOrigins } from '../../src/delegation/origin-backfill.js';
-import type { ManagedSession } from '../../src/types.js';
+import type { ManagedSession } from '../../src/records/types.js';
 
 function delegation(id: string, patch: Partial<Delegation>): Delegation {
   return { id, createdAt: '2026-10-06T09:00:00.000Z', parentSessionId: 'p1', parentConversationId: 'c1', childSessionId: null, ...patch } as Delegation;

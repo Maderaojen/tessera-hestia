@@ -1,0 +1,4 @@
+{
+  "sessionMention.push.limitTitle": "Messages between sessions paused",
+  "sessionMention.push.limitBody": "“{a}” and “{b}” have gone back and forth {rounds} times; decide what's next."
+}

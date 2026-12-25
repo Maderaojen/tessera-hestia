@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildCapturePaneArgs } from '../src/tmux.js';
+import { buildCapturePaneArgs } from '../src/multiplexer/tmux/capture.js';
 
 describe('buildCapturePaneArgs', () => {
   it('captures just the current screen by default, no ANSI', () => {

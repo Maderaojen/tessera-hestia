@@ -1,0 +1,18 @@
+%begin 1797208491 315 0
+%end 1797208491 315 0
+%session-changed $0 s1
+%extended-output %0 0 : \015\012The default interactive shell is now zsh.\015\012To update your account to use zsh, please run `chsh -s /bin/zsh`.\015\012For more details, please visit https://support.apple.com/kb/HT208050.\015\012
+%extended-output %0 0 : $ 
+%begin 1797208491 317 1
+%0 100x30
+%end 1797208491 317 1
+%window-renamed @0 bash
+%extended-output %0 0 : printf "\134033[31mred\134033[0m é 中 \134\134\134\134 tab\134there\134n"\015\012
+%extended-output %0 0 : \033[31mred\033[0m é 中 \134 tab\011here\015\012$ 
+%layout-change @0 b25d,80x24,0,0,0 b25d,80x24,0,0,0 *
+%extended-output %0 0 : \015\033[K$ 
+%layout-change @0 c195,80x24,0,0[80x12,0,0,0,80x11,0,13,1] c195,80x24,0,0[80x12,0,0,0,80x11,0,13,1] *
+%extended-output %0 0 : \015\033[K$ 
+%window-pane-changed @0 %1
+%window-renamed @0 zsh
+%exit

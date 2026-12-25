@@ -1,0 +1,16 @@
+    heavy-run [--label TEXT] [--wait-max SECONDS] [--lane slow] [--class urgent|slow] [--timeout SECONDS]
+              [--device ios-simulator[:TYPE[:RUNTIME]]] -- COMMAND [ARGS...]
+    heavy-run status
+    heavy-run budget
+    heavy-run capacity [--json]
+    heavy-run check [--json]
+    heavy-run usage [--days N] [--json]
+    heavy-run report [--since 7d] [--by host|suite|origin|via|...] [--json]   where the jobs' time went (Q-T1122)
+    heavy-run leftovers [--apply] [--json]   what jobs left running, and whose (Q-T1123)
+    heavy-run hygiene [--json]            this host's background-work list (ADR 0015 §10; moved from fleet doctor)
+    heavy-run baseline [--json]           the system packages this host lacks (ADR 0014 §9; moved from fleet doctor)
+    heavy-run cpu [--days N] [--json]     this host's CPU per day: the queue's jobs and the rest (moved from fleet host cpu)
+    heavy-run tools show [--json] | ensure TOOL@VERSION…   a suite's pinned tools on this host (ADR 0014; moved from fleet tools)
+    heavy-run sweep [--apply] [--scheduled] [--worktree DIR] [--json]   (ADR 0015) what work left outside its folder
+    heavy-run guard --hook | LINE...      (ADR 0015) is a command line heavy work outside the queue?
+    heavy-run serve [--ttl 2h] -- COMMAND  (ADR 0015) a long-running server, owned; serve list, serve stop

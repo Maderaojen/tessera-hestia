@@ -3,24 +3,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+vi.mock('../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
 }));
 
-// Wraps (not replaces) the real writeFile: every test but the write-ordering
+// Wraps (not replaces) the real open: every test but the write-ordering
 // one below gets normal filesystem behavior for free. vi.spyOn can't target
 // a node:fs/promises export directly (its module namespace isn't
 // configurable under ESM), so this is the supported way to get an
 // overridable reference to it.
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...actual, writeFile: vi.fn(actual.writeFile), rename: vi.fn(actual.rename) };
+  return { ...actual, open: vi.fn(actual.open), writeFile: vi.fn(actual.writeFile), rename: vi.fn(actual.rename) };
 });
 
 let stateDir: string;
-let registry: typeof import('../src/registry.js');
+let registry: typeof import('../src/registry/index.js');
 
 // config.ts reads HESTIA_STATE_DIR once at module-load time, so each
 // test gets true isolation only by resetting the module registry and
@@ -29,7 +29,7 @@ beforeEach(async () => {
   vi.resetModules();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-registry-test-'));
   process.env.HESTIA_STATE_DIR = stateDir;
-  registry = await import('../src/registry.js');
+  registry = await import('../src/registry/index.js');
 });
 
 afterEach(async () => {
@@ -87,6 +87,37 @@ describe('registry', () => {
     expect(fresh?.conversations?.[0]).toMatchObject({ startReason: 'launch', transcriptTurnOffset: 0 });
   });
 
+  it('names the conversation a launch starts, and the tmux while it has no name of its own', async () => {
+    const launchProfile = {
+      id: 'native:codex', provider: 'codex' as const, runtimeId: 'codex-cli' as const, source: 'native' as const,
+      home: '/private/codex', conversationRoot: '/private/codex/sessions', delegate: { kind: 'native' as const, executable: 'codex' },
+    };
+    const launchNamed = async (sessionId: string, at: string, name?: string) => {
+      await registry.beginPendingLaunch(sessionId, {
+        provider: 'codex', runtimeId: 'codex-cli', providerSessionId: null, providerLaunchedAt: at, previousStatus: 'ready', launchProfile, ...(name ? { name } : {}),
+      });
+      registry.releaseLaunchAttempt(sessionId, at);
+      return registry.commitConversationLaunch(sessionId, { provider: 'codex', runtimeId: 'codex-cli', providerSessionId: null, providerLaunchedAt: at, launchProfile }, at);
+    };
+    const session = await registry.createSession('/some/project-name-ab12', 'proj-1');
+    const first = await launchNamed(session.id, '2026-01-01T00:00:00Z', 'Fix the login page');
+    expect(first?.conversations?.[0]?.name).toBe('Fix the login page');
+    expect(first?.alias).toBe('Fix the login page');
+
+    // The next conversation's name is its own; the tmux keeps the name it has.
+    await registry.endActiveConversation(session.id, 'cli_exit');
+    await registry.updateSession(session.id, { provider: null });
+    const second = await launchNamed(session.id, '2026-01-01T01:00:00Z', 'Review the tests');
+    expect(second?.conversations?.map((conversation) => conversation.name)).toEqual(['Fix the login page', 'Review the tests']);
+    expect(second?.alias).toBe('Fix the login page');
+
+    // No name: none on the conversation, and the tmux's stays unset.
+    const plain = await registry.createSession('/some/project', 'proj-1');
+    const unnamed = await launchNamed(plain.id, '2026-01-01T00:00:00Z');
+    expect(unnamed?.conversations?.[0]?.name).toBeUndefined();
+    expect(unnamed?.alias).toBeNull();
+  });
+
   it('never binds an observed ID to a runtime whose ID is pinned at launch', async () => {
     const session = await registry.createSession('/some/project', 'proj-1');
     const launched = await registry.commitConversationLaunch(session.id, {
@@ -130,30 +161,16 @@ describe('registry', () => {
     expect((await registry.listTrashedSessions()).map((s) => s.id)).toEqual([session.id]);
   });
 
-  it('trashSession does not call notesStore.deleteSessionNotes (notes are project-scoped now)', async () => {
-    const deleteSessionNotes = vi.fn(async () => {});
-    vi.doMock('../src/notes-store.js', () => ({
-      migrateLegacySessionNotes: vi.fn(async () => {}),
-      deleteSessionNotes,
-      __resetForTests: vi.fn(async () => {}),
-    }));
-    vi.resetModules();
-    const freshRegistry = await import('../src/registry.js');
-    const session = await freshRegistry.createSession('/some/project', 'proj-1');
-    await freshRegistry.trashSession(session.id);
-    expect(deleteSessionNotes).not.toHaveBeenCalled();
-  });
-
-  it('marks a session dead once its tmux is not among the running ones', async () => {
+  it('marks a session dead once its tmux is found gone', async () => {
     const session = await registry.createSession('/some/project', 'proj-1');
-    await registry.markDeadUnlessRunning(new Set());
+    await registry.markTmuxGone(new Set([session.tmuxName]));
     const after = await registry.getSession(session.id);
     expect(after?.status).toBe('dead');
   });
 
-  it('leaves a session whose tmux is still running alone', async () => {
+  it('leaves a session whose tmux is not found gone alone', async () => {
     const session = await registry.createSession('/some/project', 'proj-1');
-    await registry.markDeadUnlessRunning(new Set([session.tmuxName]));
+    await registry.markTmuxGone(new Set([`${session.tmuxName}-other`]));
     const after = await registry.getSession(session.id);
     expect(after?.status).toBe('idle');
   });
@@ -165,25 +182,25 @@ describe('registry', () => {
     // write happens to finish last wins, regardless of which was queued
     // first) — asserting directly on when each write is *attempted* is
     // deterministic and is exactly the invariant the queue in
-    // registry.ts's persist() is there to guarantee: a second write must
+    // registry/index.ts's persist() is there to guarantee: a second write must
     // never even start until the first one currently in flight is done.
     const fs = await import('node:fs/promises');
-    const writeSpy = vi.mocked(fs.writeFile);
-    const actualWriteFile = (await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')).writeFile;
+    const openSpy = vi.mocked(fs.open);
+    const actualOpen = (await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')).open;
     const order: string[] = [];
     let releaseFirstWrite: () => void = () => {};
     const firstWriteGate = new Promise<void>((resolve) => {
       releaseFirstWrite = resolve;
     });
-    writeSpy.mockImplementationOnce(async (...args: Parameters<typeof actualWriteFile>) => {
+    openSpy.mockImplementationOnce(async (...args: Parameters<typeof actualOpen>) => {
       order.push('first-start');
       await firstWriteGate;
       order.push('first-end');
-      return actualWriteFile(...args);
+      return actualOpen(...args);
     });
-    writeSpy.mockImplementationOnce(async (...args: Parameters<typeof actualWriteFile>) => {
+    openSpy.mockImplementationOnce(async (...args: Parameters<typeof actualOpen>) => {
       order.push('second-start');
-      return actualWriteFile(...args);
+      return actualOpen(...args);
     });
 
     const first = registry.updateSession(session.id, { status: 'ready', turnPhase: 'idle' });
@@ -191,10 +208,9 @@ describe('registry', () => {
       if (!order.includes('first-start')) throw new Error('first write not reached yet');
     });
     const second = registry.updateSession(session.id, { status: 'ready', turnPhase: 'replying' });
-    // Give second's write a real chance to jump the queue, if it were going
-    // to — a short real delay, not another microtask-only wait, since this
-    // needs to rule out a late macrotask-scheduled attempt too.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Queued behind the held write, not started: the change chain can't run it
+    // until the first is done, so seeing it queued rules out a late attempt.
+    await vi.waitFor(() => expect(registry.__queuedChangesForTests()).toBe(1));
     expect(order).toEqual(['first-start']); // second must still be waiting, not already attempting its write
 
     releaseFirstWrite();
@@ -273,7 +289,7 @@ describe('registry', () => {
     registry.__resetForTests();
     const migrated = await registry.getSession(session.id);
     expect(migrated?.clearPending).toMatchObject({ operation: 'conversation_switch', targetConversationId: 'target' });
-    const { toPublicManagedSession } = await import('../src/session-dto.js');
+    const { toPublicManagedSession } = await import('../src/session-dto/index.js');
     expect(toPublicManagedSession(migrated!).clearPending).toBeNull();
     expect(toPublicManagedSession(migrated!).conversationSwitch).toEqual({ targetConversationId: 'target', phase: 'awaiting_force' });
   });
@@ -485,7 +501,7 @@ describe('registry', () => {
     expect((await registry.getSession(session.id))?.conversations).toHaveLength(1);
   });
 
-  it('reserves and commits Claude recovery without changing the conversation or its turns', async () => {
+  it('commits a Claude recovery claimed before 2026-12-13 without changing the conversation or its turns', async () => {
     const session = await registry.createSession('/some/project', 'proj-1');
     const launched = await registry.commitConversationLaunch(session.id, {
       provider: 'claude', providerSessionId: 'a13782f4-715f-4abc-9233-2207319a1234', providerLaunchedAt: '2026-01-01T00:00:00Z',
@@ -497,15 +513,8 @@ describe('registry', () => {
       transcript: { state: 'resolved', identity: 'pinned_id', file: '/saved/home/projects/p/a13782f4-715f-4abc-9233-2207319a1234.jsonl' },
       turns: [turn],
     });
-    await registry.updateSession(session.id, { status: 'dead' });
-
-    const attempt = { attemptId: 'attempt-1', conversationId, startedAt: '2026-01-02T00:00:00Z' };
-    const [reserved, duplicate] = await Promise.all([
-      registry.beginPendingResume(session.id, attempt),
-      registry.beginPendingResume(session.id, attempt),
-    ]);
-    expect(reserved).not.toBeNull();
-    expect(duplicate).toBeNull();
+    // None is claimed now; one left in flight from before is still finished.
+    await registry.updateSession(session.id, { status: 'launching', resumePending: { attemptId: 'attempt-1', conversationId, startedAt: '2026-01-02T00:00:00Z' } });
 
     const committed = await registry.commitPendingResume(session.id, 'attempt-1');
     expect(committed).toMatchObject({
@@ -528,8 +537,7 @@ describe('registry', () => {
       transcript: { state: 'resolved', identity: 'pinned_id', file: '/saved/home/projects/p/a13782f4-715f-4abc-9233-2207319a1234.jsonl' },
       turns: [turn],
     });
-    await registry.updateSession(session.id, { status: 'dead' });
-    await registry.beginPendingResume(session.id, { attemptId: 'attempt-2', conversationId, startedAt: '2026-01-02T00:00:00Z' });
+    await registry.updateSession(session.id, { status: 'launching', resumePending: { attemptId: 'attempt-2', conversationId, startedAt: '2026-01-02T00:00:00Z' } });
 
     expect(await registry.commitPendingResume(session.id, 'not-owner')).toBeUndefined();
     const rolledBack = await registry.rollbackPendingResume(session.id, 'attempt-2', 'resume failed');
@@ -570,7 +578,7 @@ describe('registry', () => {
     expect(sessions[0]?.projectId).toBeTruthy();
     expect(sessions[0]?.projectId).toBe(sessions[1]?.projectId);
 
-    const projectStore = await import('../src/project-store.js');
+    const projectStore = await import('../src/project-store/index.js');
     const project = await projectStore.getProject(sessions[0]?.projectId as string);
     expect(project?.name).toBe('hestia');
   });
@@ -601,7 +609,7 @@ describe('registry', () => {
     await registry.listSessions(); // triggers the first migration
 
     registry.__resetForTests();
-    const projectStore = await import('../src/project-store.js');
+    const projectStore = await import('../src/project-store/index.js');
     projectStore.__resetForTests();
 
     await registry.listSessions(); // reloads the now-migrated registry.json — should be a no-op migration-wise
@@ -621,8 +629,41 @@ describe('registry', () => {
     }]), 'utf-8');
 
     const [session] = await registry.listSessions();
-    const projectStore = await import('../src/project-store.js');
+    const projectStore = await import('../src/project-store/index.js');
     const project = await projectStore.getProject(session?.projectId as string);
-    expect(project?.paths.map(({ path: p, primary }) => [p, primary])).toEqual([['/some/project', true]]);
+    expect([project?.root, project?.links]).toEqual(['/some/project', []]);
+  });
+});
+
+// /clear typed into the CLI's terminal (2026-11-14): the conversation ends
+// and a new one begins under the CLI's new session id, as the app's clear has it.
+describe('a /clear typed into the CLI', () => {
+  const OLD = 'b6f0ad58-be9b-42fc-8573-3f3a24f28e01';
+  const NEW = 'f0655f58-0f53-42fb-97a2-25877387e002';
+  async function launched() {
+    const session = await registry.createSession('/some/project', 'proj-1');
+    const at = '2026-11-14T02:45:52.000Z';
+    return (await registry.commitConversationLaunch(session.id, { provider: 'claude', runtimeId: 'claude-code', providerSessionId: OLD, providerLaunchedAt: at, launchProfile: null }))!;
+  }
+
+  it('ends the conversation (clear) and begins one under the new id; the old one stays listed', async () => {
+    const session = await launched();
+    const before = session.activeConversationId!;
+    const moved = await registry.commitTypedClear(session.id, { expectedConversationId: before, previousProviderSessionId: OLD, providerSessionId: NEW, startedAt: '2026-11-14T02:55:46.000Z' });
+    expect(moved?.providerSessionId).toBe(NEW);
+    const [old, fresh] = moved!.conversations!;
+    expect(old).toMatchObject({ id: before, endReason: 'clear', providerSessionId: OLD });
+    expect(old!.endedAt).toBeTruthy();
+    expect(fresh).toMatchObject({ startReason: 'clear', providerSessionId: NEW, provider: 'claude', endedAt: null, transcriptTurnOffset: 0 });
+    expect(moved!.activeConversationId).toBe(fresh!.id);
+  });
+
+  it('changes nothing when the conversation already moved on (a tick that raced another)', async () => {
+    const session = await launched();
+    const before = session.activeConversationId!;
+    await registry.commitTypedClear(session.id, { expectedConversationId: before, previousProviderSessionId: OLD, providerSessionId: NEW, startedAt: '2026-11-14T02:55:46.000Z' });
+    expect(await registry.commitTypedClear(session.id, { expectedConversationId: before, previousProviderSessionId: OLD, providerSessionId: NEW, startedAt: '2026-11-14T02:55:46.000Z' })).toBeUndefined();
+    expect(await registry.commitTypedClear(session.id, { expectedConversationId: 'other', previousProviderSessionId: OLD, providerSessionId: NEW, startedAt: 'x' })).toBeUndefined();
+    expect((await registry.getSession(session.id))!.conversations).toHaveLength(2);
   });
 });

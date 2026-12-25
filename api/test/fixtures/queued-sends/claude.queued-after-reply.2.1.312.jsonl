@@ -1,0 +1,23 @@
+{"type":"user","timestamp":"2026-10-28T08:50:48.638Z","isSidechain":false,"promptSource":"typed","origin":{"kind":"human"},"message":{"role":"user","content":"Write a 500 word story about a lighthouse keeper. No tools."}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.637Z","isSidechain":false,"attachment":{"type":"environment"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.637Z","isSidechain":false,"attachment":{"type":"model"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.637Z","isSidechain":false,"attachment":{"type":"deferred_tools_delta"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.637Z","isSidechain":false,"attachment":{"type":"agent_listing_delta"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.637Z","isSidechain":false,"attachment":{"type":"mcp_instructions_delta"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.637Z","isSidechain":false,"attachment":{"type":"skill_listing"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.637Z","isSidechain":false,"attachment":{"type":"total_tokens_reminder"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.651Z","isSidechain":false,"attachment":{"type":"session_context"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.652Z","isSidechain":false,"attachment":{"type":"date"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.652Z","isSidechain":false,"attachment":{"type":"credential_org"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.653Z","isSidechain":false,"attachment":{"type":"remote_session_change"}}
+{"type":"attachment","timestamp":"2026-10-28T08:50:48.654Z","isSidechain":false,"attachment":{"type":"prompt_snapshot"}}
+{"type":"queue-operation","timestamp":"2026-10-28T08:50:50.783Z","operation":"enqueue","content":"Reply with just the word THIRD"}
+{"type":"queue-operation","timestamp":"2026-10-28T08:51:05.547Z","operation":"dequeue"}
+{"type":"assistant","timestamp":"2026-10-28T08:51:03.255Z","isSidechain":false,"message":{"role":"assistant","content":[{"type":"thinking"}],"stop_reason":"end_turn"}}
+{"type":"assistant","timestamp":"2026-10-28T08:51:05.509Z","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"(text)"}],"stop_reason":"end_turn"}}
+{"type":"attachment","timestamp":"2026-10-28T08:51:05.530Z","isSidechain":false,"attachment":{"type":"prompt_snapshot"}}
+{"type":"system","timestamp":"2026-10-28T08:51:05.534Z","isSidechain":false,"isMeta":false,"subtype":"turn_duration"}
+{"type":"user","timestamp":"2026-10-28T08:51:05.557Z","isSidechain":false,"promptSource":"queued","origin":{"kind":"human"},"message":{"role":"user","content":"Reply with just the word THIRD"}}
+{"type":"attachment","timestamp":"2026-10-28T08:51:05.557Z","isSidechain":false,"attachment":{"type":"total_tokens_reminder"}}
+{"type":"assistant","timestamp":"2026-10-28T08:51:07.040Z","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"(text)"}],"stop_reason":"end_turn"}}
+{"type":"system","timestamp":"2026-10-28T08:51:07.078Z","isSidechain":false,"isMeta":false,"subtype":"turn_duration"}

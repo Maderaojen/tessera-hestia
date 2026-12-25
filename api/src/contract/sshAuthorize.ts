@@ -4,8 +4,20 @@
 // the app (which reads the link and makes the request), like pairing.ts.
 //
 //   hestia://ssh-authorize?v=1&u=<user>&a=<address>&a=…&p=<ssh port>
+//     [&ap=<address>:<port>…]
 //     &hk=<SHA256:…>&hk=…&ek=<one-time key seed>&l=<listener port>
-//     &s=<one-time secret>&n=<command name>&hp=<Hestia port>
+//     &s=<one-time secret>&n=<command name>&hp=<Hestia port>[&fp=<SSH listener port>]
+//
+// ap (2026-11-12, docs/plans/connect-flow.md stage 2): an address with its
+// own port — the way in from outside, when the router's port isn't sshd's
+// (IPv6 as [addr]:port). Tried before the a ones. An older app doesn't
+// know it and tries only a and p, so the link keeps version 1.
+//
+// fp (2026-11-17, docs/specs/ssh-servers.md §3.3 經 SSH 轉送的請求): the
+// SSH listener's port, the one the device's key forwards to so the host
+// tells it apart from itself. An app that knows it forwards there; an
+// older one doesn't know it and uses hp, which the line still allows until
+// the device has moved — so the link keeps version 1 here too.
 //
 // ek and s are 32 bytes each, base64url without padding. Together they are
 // what lets a phone hand the command a public key: ek signs in to sshd with
@@ -24,15 +36,19 @@ export const SSH_AUTHORIZE_LINK_VERSION = 1;
 /** A link longer than this is not one the command wrote. */
 export const SSH_AUTHORIZE_LINK_MAX_LENGTH = 2048;
 const MAX_ADDRESSES = 8;
+/** One place sshd can be reached: an address and the port there. */
+export type SshEndpoint = { host: string; port: number };
 const MAX_HOST_KEYS = 4;
 
 export type SshAuthorizeLink = {
   version: 1;
   /** The account the key is added for. */
   username: string;
-  /** Where the app may reach sshd, most likely first. */
+  /** Where the app may reach sshd on sshPort, most likely first. */
   addresses: string[];
   sshPort: number;
+  /** Addresses with their own port (ap), tried before `addresses`; absent when none. */
+  addressesWithPort?: SshEndpoint[];
   /** The server's host key fingerprints (`SHA256:…`): the host key the app meets must be one of them. */
   hostKeyFingerprints: string[];
   /** The one-time ed25519 key's 32-byte seed, base64url. */
@@ -45,6 +61,8 @@ export type SshAuthorizeLink = {
   commandName: string;
   /** That install's API port on the server's loopback. */
   hestiaPort: number;
+  /** The SSH listener's port there (fp): the one to forward to when given; hestiaPort otherwise. */
+  forwardPort?: number;
 };
 
 /** What the app POSTs to the command's listener. */
@@ -77,6 +95,8 @@ export type SshAuthorizeResponse =
     /** A pairing code for this install, or null when the API couldn't issue one. */
     pairingCode: string | null;
     port: number;
+    /** The SSH listener's port (fp, below), when the host has one: what the app forwards to. */
+    forwardPort?: number;
     name: string;
     /** For present_other: the line the command suggests (the user decides). */
     suggestedLine?: string;
@@ -107,12 +127,14 @@ export function writeSshAuthorizeQuery(link: SshAuthorizeLink, query: URLSearchP
   query.set('u', link.username);
   for (const address of link.addresses) query.append('a', address);
   query.set('p', String(link.sshPort));
+  for (const endpoint of link.addressesWithPort ?? []) query.append('ap', endpointText(endpoint));
   for (const fingerprint of link.hostKeyFingerprints) query.append('hk', fingerprint);
   query.set('ek', link.ed25519Seed);
   query.set('l', String(link.listenerPort));
   query.set('s', link.secret);
   query.set('n', link.commandName);
   query.set('hp', String(link.hestiaPort));
+  if (link.forwardPort !== undefined) query.set('fp', String(link.forwardPort));
 }
 
 /** The link's fields read back from a query; null when any is missing or malformed, or the version isn't one this reads. */
@@ -133,7 +155,40 @@ export function readSshAuthorizeQuery(q: URLSearchParams): SshAuthorizeLink | nu
   if (!ed25519Seed || !BASE64URL_32.test(ed25519Seed) || !secret || !BASE64URL_32.test(secret)) return null;
   if (!commandName || !COMMAND_NAME.test(commandName)) return null;
   if (sshPort === null || listenerPort === null || hestiaPort === null) return null;
-  return { version: 1, username, addresses, sshPort, hostKeyFingerprints, ed25519Seed, listenerPort, secret, commandName, hestiaPort };
+  const withPort = q.getAll('ap').map(readEndpoint);
+  if (withPort.some((each) => each === null) || addresses.length + withPort.length > MAX_ADDRESSES) return null;
+  // A malformed fp is left out, not the whole link: hp still works.
+  const forwardPort = port(q.get('fp'));
+  return {
+    version: 1, username, addresses, sshPort, hostKeyFingerprints, ed25519Seed, listenerPort, secret, commandName, hestiaPort,
+    ...(withPort.length > 0 ? { addressesWithPort: withPort as SshEndpoint[] } : {}),
+    ...(forwardPort !== null ? { forwardPort } : {}),
+  };
+}
+
+/** `host:port`, an IPv6 address in brackets. */
+export function endpointText(endpoint: SshEndpoint): string {
+  return endpoint.host.includes(':') ? `[${endpoint.host}]:${endpoint.port}` : `${endpoint.host}:${endpoint.port}`;
+}
+
+/** `host:port` (or `[v6]:port`) read back; null unless both parts are well formed. */
+export function readEndpoint(text: string): SshEndpoint | null {
+  const match = /^(?:\[([0-9A-Fa-f:.]{2,45})\]|([^:[\]]+)):(\d{1,5})$/.exec(text);
+  if (!match) return null;
+  const host = match[1] ?? match[2]!;
+  const at = port(match[3]!);
+  return ADDRESS.test(host) && at !== null ? { host, port: at } : null;
+}
+
+/** Every place the link says sshd is, in the order to try: the ap ones, then each a on p; no repeats. */
+export function linkEndpoints(link: Pick<SshAuthorizeLink, 'addresses' | 'sshPort' | 'addressesWithPort'>): SshEndpoint[] {
+  const all = [...(link.addressesWithPort ?? []), ...link.addresses.map((host) => ({ host, port: link.sshPort }))];
+  return all.filter((each, index) => all.findIndex((other) => sameEndpoint(other, each)) === index);
+}
+
+/** The same place: the address (any case) and the port. */
+export function sameEndpoint(a: SshEndpoint, b: SshEndpoint): boolean {
+  return a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
 }
 
 /** The app link (scheme `hestia` or `hestia-dev`). */

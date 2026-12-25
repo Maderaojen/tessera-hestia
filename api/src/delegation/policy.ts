@@ -1,6 +1,7 @@
+import type { QuotaReading } from '../spawn/ports.js';
 import {
   DELEGATION_LIMIT_KEYS, DELEGATION_TERMINAL_STATUSES, isStricterLimit,
-  type DelegationInitiator, type DelegationIsolation, type DelegationLimits, type DelegationOverride, type DelegationPreferences,
+  type Delegation, type DelegationInitiator, type DelegationIsolation, type DelegationLimits, type DelegationOverride, type DelegationPreferences,
   type DelegationReport, type DelegationStatus,
 } from '../contract/delegation.js';
 import type { ErrorCode } from '../contract/errors.js';
@@ -53,6 +54,39 @@ export function allows(state: DelegationStatus, action: DelegationAction): boole
       return state === 'delivered' || state === 'reviewing';
     case 'stop':
       return !isTerminal(state);
+  }
+}
+
+/**
+ * Whether the action is made already where the delegation is (重複的動作是
+ * no-op, ADR 0123): asked again — a second press, a CLI's retry — it
+ * changes nothing and answers ok with `already`, not a refusal. Each
+ * action's other side of `allows`: 開工 once approved, 不要 once declined,
+ * 接受/退件 once so, 停止 once over (stopped or ended otherwise), the
+ * delegate's done with the same report once delivered. Anything else not
+ * allowed stays refused (delegation_state).
+ */
+export function madeAlready(
+  delegation: Pick<Delegation, 'state' | 'stateReason' | 'approvedAt' | 'reports'>, action: DelegationAction, report?: string,
+): boolean {
+  switch (action) {
+    case 'approve':
+      return delegation.state !== 'proposed' && delegation.approvedAt !== null;
+    case 'decline':
+      return delegation.state === 'stopped' && delegation.stateReason === 'declined';
+    case 'accept':
+      return delegation.state === 'accepted';
+    case 'reject':
+      return delegation.state === 'rejected';
+    case 'stop':
+      return isTerminal(delegation.state);
+    case 'deliver': {
+      if (report === undefined || !['reviewing', 'delivered', 'accepted'].includes(delegation.state)) return false;
+      const last = [...delegation.reports].reverse().find((one) => one.kind === 'delivery');
+      return !!last && last.text.trim() === report.trim();
+    }
+    default:
+      return false;
   }
 }
 
@@ -149,6 +183,34 @@ export function reviewEnds(input: { parentAlive: boolean; sameWork: boolean }): 
   if (!input.parentAlive) return 'parent_gone';
   if (!input.sameWork) return 'parent_switched';
   return null;
+}
+
+/** How long a delegating session may be without a conversation (its CLI exited, a handoff failed) before nobody is taken to be coming back to it. */
+export const PARENT_AWAY_MS = 10 * 60_000;
+
+/**
+ * Whether the delegating session is still on the work it delegated from
+ * `from`: in that conversation, or in one continuity handed it on to.
+ * Between conversations it is away, not on other work: a handoff that
+ * failed is started again, an exited CLI resumed — for PARENT_AWAY_MS,
+ * then the review goes to the user rather than wait on nobody.
+ */
+export function onSameWork(
+  session: { activeConversationId?: string | null; conversations?: readonly { id: string; endedAt: string | null; endReason: string | null }[] },
+  from: string | null,
+  now: Date,
+): boolean {
+  if (!from || session.activeConversationId === from) return true;
+  const conversations = session.conversations ?? [];
+  const start = conversations.findIndex((conversation) => conversation.id === from);
+  if (start < 0) return false;
+  if (session.activeConversationId) {
+    const to = conversations.findIndex((conversation) => conversation.id === session.activeConversationId);
+    return to > start && conversations.slice(start, to).every(({ endReason }) => endReason === 'provider_switch');
+  }
+  const last = conversations.at(-1)!;
+  return conversations.slice(start, -1).every(({ endReason }) => endReason === 'provider_switch')
+    && last.endReason !== 'clear' && last.endedAt !== null && now.getTime() - Date.parse(last.endedAt) < PARENT_AWAY_MS;
 }
 
 // --- settings: global → this tmux → this delegation (ADR 0015 決策 10) -----
@@ -269,13 +331,6 @@ export function checkConcurrent(input: {
   return null;
 }
 
-export type QuotaReading = {
-  // The lower of the 5-hour and 7-day remaining percent; null when unknown.
-  remainingPercent: number | null;
-  // Continuity has the account over its limit until then; null when not.
-  limitedUntil: string | null;
-};
-
 /**
  * The target account's quota: too low under the floor, or while continuity
  * has it over its limit. Unknown is allowed (as continuity's selectTarget
@@ -331,28 +386,19 @@ export function proposalExpired(createdAt: string, now: Date): boolean {
   return now.getTime() - Date.parse(createdAt) >= PROPOSAL_EXPIRY_MS;
 }
 
-// --- telling the delegating conversation (決策 6) ----------------------------
-
-// The delegating CLI is left alone this long after its last turn ended (or
-// a message was sent), so a message never lands right as the user carries on.
-export const PARENT_QUIET_MS = 30_000;
-
-export type ParentActivity = ChildActivity & { startupPrompt: unknown; interaction: boolean };
-
-/**
- * Whether the delegating CLI can be told something now: up, at its input
- * box with nothing on screen, not being switched or handed off, and quiet
- * for a while — never in the middle of its work.
- */
-export function parentReady(parent: ParentActivity, continuityBusy: boolean, now: Date): boolean {
-  if (!parent.running || parent.switching || continuityBusy) return false;
-  if (parent.phase !== 'idle' || parent.startupPrompt || parent.interaction) return false;
-  const since = lastActive(null, parent);
-  return since === 0 || now.getTime() - since >= PARENT_QUIET_MS;
-}
-
 /** Which events the user is pushed about: 'key' ones always, the rest only with notify 'all'. */
 export type NotifyLevel = 'key' | 'all';
+
+/**
+ * A delegation's pushes (contract/pushTiers.ts, ADR 0125): what waits on
+ * the person, delivered for them to accept, and how it goes (notify 'all';
+ * fyi, so only the app shows it).
+ */
+export type DelegationPushEvent = 'delegation.needs_you' | 'delegation.delivered' | 'delegation.progress';
+
+export function notifyLevelOf(event: DelegationPushEvent): NotifyLevel {
+  return event === 'delegation.progress' ? 'all' : 'key';
+}
 
 export function shouldNotify(level: NotifyLevel, preference: DelegationPreferences['notify']): boolean {
   return level === 'key' || preference === 'all';

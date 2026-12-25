@@ -1,7 +1,15 @@
 {
-  "launch.janus.failed": "Janus profile 查詢失敗，仍可使用原生 CLI。",
-  "launch.janus.notFound": "找不到 Janus，仍可使用原生 CLI。",
+  "launch.accounts.unreadable": "無法讀取其他帳號，仍可使用預設帳號。",
   "launch.native.claude": "Claude (原生)",
   "launch.native.codex": "Codex (原生)",
-  "launch.native.gemini": "Gemini CLI（相容）"
+  "launch.screen.cliUpdated": "更新後要求重新啟動的畫面",
+  "launch.screen.externalImports": "外部 CLAUDE.md 引用的確認",
+  "launch.screen.firstRunSetup": "首次設定畫面",
+  "launch.screen.folderChoice": "選擇工作資料夾的畫面",
+  "launch.screen.permissionWarning": "權限模式的警告",
+  "launch.screen.resumeConflict": "「對話已在別處開啟」的畫面",
+  "launch.screen.signIn": "登入畫面",
+  "launch.screen.unlistedMenu": "無法辨識的選單",
+  "launch.screen.updatePrompt": "更新選單",
+  "launch.screen.workspaceTrust": "信任資料夾的確認"
 }

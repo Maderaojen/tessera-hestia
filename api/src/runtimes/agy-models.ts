@@ -1,12 +1,10 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { childEnv } from '../child-env.js';
+import { childEnv } from '../programs/child-env.js';
+import { runProgram } from '../programs/run-program.js';
 import type { ModelOption } from '../contract/models.js';
 import { awaitNewAnswer, profileCommand } from './model-switch.js';
 import type { ModelSupport } from './types.js';
 import { t } from '../i18n/index.js';
 
-const execFileAsync = promisify(execFile);
 const LIST_TIMEOUT_MS = 30_000;
 
 /**
@@ -41,12 +39,12 @@ const ANSWER_TIMEOUT_MS = 5_000;
 
 export const agyModels: ModelSupport = {
   source: 'account',
-  async list(profile) {
-    const command = profileCommand(profile, ['models'], {}, AGY_UPDATE_CHECK_OFF_ENV);
+  async list(profile, account) {
+    const command = profileCommand(profile, ['models'], {}, AGY_UPDATE_CHECK_OFF_ENV, account);
     if (!command) throw new Error('launch profile cannot run agy');
-    const { stdout } = await execFileAsync(command.argv[0]!, command.argv.slice(1), {
-      timeout: LIST_TIMEOUT_MS, maxBuffer: 1024 * 1024, env: { ...childEnv(), ...command.env },
-    });
+    const env: NodeJS.ProcessEnv = { ...childEnv(), ...command.env };
+    for (const key of command.unsetEnv) delete env[key];
+    const { stdout } = await runProgram(command.argv[0]!, command.argv.slice(1), { timeoutMs: LIST_TIMEOUT_MS, maxBuffer: 1024 * 1024, env });
     const options = parseAgyModels(stdout);
     if (options.length === 0) throw new Error('agy models listed nothing');
     return options;

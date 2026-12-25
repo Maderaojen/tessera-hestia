@@ -1,4 +1,5 @@
-import type { Turn } from '../types.js';
+import type { ShellOutput } from '../contract/sessions.js';
+import type { Turn } from '../records/types.js';
 
 // followUp: a user message the CLI took in while a reply was still being
 // written (see Turn.followUps) — it joins the turn in progress rather than
@@ -8,7 +9,9 @@ import type { Turn } from '../types.js';
 // and marked interrupted — keeping the user's own message even when nothing
 // was generated yet, since assembleCompleteTurns otherwise drops a user
 // message with no reply after it.
-export type Msg = { role: 'user' | 'assistant'; text: string; ts: string | null; followUp?: boolean; interrupted?: true };
+// shellOutput: a `!` command's output, on the user message that typed it,
+// when the transcript records it (providers/claude-bash.ts).
+export type Msg = { role: 'user' | 'assistant'; text: string; ts: string | null; followUp?: boolean; interrupted?: true; shellOutput?: ShellOutput };
 
 // Synthetic/wrapper user messages the CLIs inject (slash-command echoes,
 // hook output, environment context, ...) — never real conversation.
@@ -126,15 +129,20 @@ export function assembleSourcedTurns(messages: SourcedMsg[]): SourcedTurn[] {
   let assistantSrcs: number[] = [];
   let interrupted = false;
   let assistantTs: string | null = null;
+  let lastAssistantTs: string | null = null;
 
   const flush = () => {
     if (curUser && (parts.length > 0 || interrupted)) {
       turns.push({
         turn: {
           index: turns.length + 1,
-          user: { text: curUser.text, at: curUser.ts },
+          user: { text: curUser.text, at: curUser.ts, ...(curUser.shellOutput ? { shellOutput: curUser.shellOutput } : {}) },
           ...(followUps.length > 0 ? { followUps } : {}),
-          assistant: { text: parts.join('\n\n'), at: assistantTs, ...(interrupted ? { interrupted: true as const } : {}) },
+          assistant: {
+            text: parts.join('\n\n'), at: assistantTs,
+            ...(lastAssistantTs && lastAssistantTs !== assistantTs ? { endedAt: lastAssistantTs } : {}),
+            ...(interrupted ? { interrupted: true as const } : {}),
+          },
         },
         userSrc: curUser.src,
         assistantSrcs,
@@ -145,6 +153,7 @@ export function assembleSourcedTurns(messages: SourcedMsg[]): SourcedTurn[] {
     assistantSrcs = [];
     interrupted = false;
     assistantTs = null;
+    lastAssistantTs = null;
   };
 
   for (const m of messages) {
@@ -160,6 +169,7 @@ export function assembleSourcedTurns(messages: SourcedMsg[]): SourcedTurn[] {
         assistantSrcs.push(m.src);
       }
       assistantTs ??= m.ts;
+      if (m.ts) lastAssistantTs = m.ts;
     }
   }
   flush();

@@ -1,17 +1,15 @@
 import { getAccountStatus } from '../../account-status/index.js';
-import { accountLimitedUntil } from '../../continuity/wiring.js';
-import { getLaunchProfileCatalog, type LaunchProfile } from '../../launch-profiles.js';
+import { LIMIT_WINDOWS, profileLimitedUntil } from '../../account-status/limits.js';
+import { getLaunchProfileCatalog } from '../../launch-profiles/index.js';
+import type { LaunchProfile } from '../../runtimes/launch-profile.js';
 import { getRuntimeDriver, getRuntimeDriverForProvider, type RuntimeDriver } from '../../runtimes/index.js';
 import { snapshotLaunchProfile } from '../../runtimes/launch.js';
-import { type LaunchProfileSnapshot } from '../../types.js';
-import { quotaAccountIdFor } from '../../session-dto.js';
+import { type LaunchProfileSnapshot } from '../../records/types.js';
+import { quotaAccountIdFor } from '../../accounts/quota-account.js';
 import { isCliProcessorRuntimeId } from './runtimes.js';
 
 // Which launch profiles a CLI processor can run on, and whether the
 // account behind one is over its usage limit.
-
-// The windows an account counts as over its limit on, as continuity reads them.
-const LIMIT_WINDOWS = new Set(['five_hour', 'seven_day']);
 
 /** The profile's runtime, when it is one a CLI processor runs on (Codex, Claude Code). */
 export function cliProcessorRuntimeOf(profile: LaunchProfile): RuntimeDriver | null {
@@ -26,11 +24,11 @@ export async function cliProcessorProfile(profileId: string): Promise<{ profile:
   return profile && driver ? { profile, driver, snapshot: snapshotLaunchProfile(driver, profile) } : null;
 }
 
-// Over its limit: from a hit continuity saw on the account, else from the
+// Over its limit: from a hit seen on the account (account-status/limits.ts), else from the
 // account-status snapshot showing a 5-hour or 7-day window used up (one
 // whose reset is already past doesn't count).
 export async function accountLimit(snapshot: LaunchProfileSnapshot): Promise<{ until: string | null } | null> {
-  const until = await accountLimitedUntil(snapshot);
+  const until = await profileLimitedUntil(snapshot);
   if (until) return { until };
   const accountId = quotaAccountIdFor({ provider: snapshot.provider, runtimeId: snapshot.runtimeId ?? null, status: 'ready', launchProfile: snapshot });
   if (!accountId) return null;

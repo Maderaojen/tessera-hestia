@@ -2,9 +2,10 @@ import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { GLOBAL_PERMISSION_MODES, PERMISSION_MODES, type PermissionMode } from '../contract/permissions.js';
 import { RUNTIME_IDS } from '../contract/runtimes.js';
-import * as registry from '../registry.js';
+import * as registry from '../registry/index.js';
 import { permissionModes as defaultService, type PermissionModeService, type SettingsResult } from '../permission-modes/service.js';
-import { sendError } from './errors.js';
+import { sendError } from '../http/errors.js';
+import { parseRequest } from '../http/parse.js';
 import { isLoginRequest, requireLogin } from './login-guard.js';
 
 // Launch permission modes.
@@ -45,12 +46,9 @@ export function permissionModeSettingsRouter(service: PermissionModeService = de
     res.json(await service.getSettings());
   });
   router.put('/', requireLogin, async (req, res) => {
-    const parsed = defaultsPatch.safeParse(req.body);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    send(res, await service.setDefaults(parsed.data as Parameters<PermissionModeService['setDefaults']>[0]));
+    const parsed = parseRequest(res, defaultsPatch, req.body);
+    if (!parsed) return;
+    send(res, await service.setDefaults(parsed as Parameters<PermissionModeService['setDefaults']>[0]));
   });
   return router;
 }
@@ -69,12 +67,9 @@ export function sessionPermissionModesRouter(service: PermissionModeService = de
     res.json(await service.getSession(String(req.params.id)));
   });
   router.put('/:id/permission-modes', requireLogin, async (req, res) => {
-    const parsed = sessionPatch.safeParse(req.body);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    send(res, await service.setSession(String(req.params.id), parsed.data as Parameters<PermissionModeService['setSession']>[1]));
+    const parsed = parseRequest(res, sessionPatch, req.body);
+    if (!parsed) return;
+    send(res, await service.setSession(String(req.params.id), parsed as Parameters<PermissionModeService['setSession']>[1]));
   });
   return router;
 }

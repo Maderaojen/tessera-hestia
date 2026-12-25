@@ -3,9 +3,9 @@ import { listAccounts } from '../account-status/accounts.js';
 import { getAccountStatus, refreshAfterLogin, requestRefresh } from '../account-status/index.js';
 import { LoginError, LoginFlows } from '../account-status/login.js';
 import { readSnapshot } from '../account-status/snapshot.js';
-import type { AccountRef } from '../account-status/types.js';
+import type { AccountRef } from '../account-readers/types.js';
 import { accountRuntimeFor } from '../runtimes/index.js';
-import { sendError } from './errors.js';
+import { sendError } from '../http/errors.js';
 import { requireLogin } from './login-guard.js';
 
 export type AccountStatusRouterDeps = {
@@ -25,8 +25,10 @@ let sharedFlows: LoginFlows | null = null;
 function defaultFlows(): LoginFlows {
   if (!sharedFlows) {
     sharedFlows = new LoginFlows({
-      onSucceeded: () => {
-        refreshAfterLogin().catch((error: unknown) => {
+      // That account at once (its id in the report's `checking` before this
+      // answers), then a whole sweep.
+      onSucceeded: (account) => {
+        refreshAfterLogin(account.id).catch((error: unknown) => {
           console.warn(`[account-status] refresh after login failed: ${(error as Error).message}`);
         });
       },

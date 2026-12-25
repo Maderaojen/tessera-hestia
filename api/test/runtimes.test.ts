@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { agyRuntime } from '../src/runtimes/agy.js';
-import { getRuntimeDriver, getRuntimeDriverForProvider, nativeLaunchArgs } from '../src/runtimes/index.js';
-import { type ConversationSegment } from '../src/types.js';
+import { getRuntimeDriver, getRuntimeDriverForProvider, nativeLaunchArgs, runtimeForProvider } from '../src/runtimes/index.js';
+import { type ConversationSegment } from '../src/records/types.js';
 import { conversationForkBlocked } from '../src/runtimes/conversation-blocks.js';
 
 describe('nativeLaunchArgs', () => {
@@ -18,12 +18,14 @@ describe('nativeLaunchArgs', () => {
 });
 
 describe('runtime driver registry', () => {
-  it('keeps four runtime entries while preserving Gemini as Agy provider', () => {
+  it('keeps Gemini as Agy\'s provider', () => {
     expect(getRuntimeDriver('claude-code')?.provider).toBe('claude');
     expect(getRuntimeDriver('codex-cli')?.provider).toBe('codex');
-    expect(getRuntimeDriver('gemini-cli')?.provider).toBe('gemini');
     expect(getRuntimeDriver('agy')?.provider).toBe('gemini');
-    expect(getRuntimeDriverForProvider('gemini').runtimeId).toBe('gemini-cli');
+    // Gemini's own default account is Agy's; a record from before runtimes
+    // was the Gemini CLI's, which is gone, so it is left unknown.
+    expect(getRuntimeDriverForProvider('gemini').runtimeId).toBe('agy');
+    expect(runtimeForProvider('gemini')).toBe('legacy-unknown');
   });
 
   it('fails closed for unvalidated Agy transcript identity and parser support', async () => {

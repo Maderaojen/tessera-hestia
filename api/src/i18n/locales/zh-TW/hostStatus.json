@@ -1,0 +1,14 @@
+{
+  "hostStatus.alert.title": "主機狀態",
+  "hostStatus.alert.cpu": "處理器用量過高（{value}），已持續 {minutes} 分鐘。",
+  "hostStatus.alert.memory": "記憶體用量過高（{value}），已持續 {minutes} 分鐘。",
+  "hostStatus.alert.swap": "置換空間用量過高（{value}），已持續 {minutes} 分鐘。",
+  "hostStatus.alert.disk": "磁碟空間即將用完（已使用 {value}）。",
+  "hostStatus.alert.thermal": "溫度過高（{value}），已持續 {minutes} 分鐘。",
+  "hostStatus.alert.thermalPressure": "主機過熱，已持續 {minutes} 分鐘。",
+  "hostStatus.alert.cpuNormal": "處理器用量已恢復正常。",
+  "hostStatus.alert.memoryNormal": "記憶體用量已恢復正常。",
+  "hostStatus.alert.swapNormal": "置換空間用量已恢復正常。",
+  "hostStatus.alert.diskNormal": "磁碟空間已恢復正常。",
+  "hostStatus.alert.thermalNormal": "溫度已恢復正常。"
+}

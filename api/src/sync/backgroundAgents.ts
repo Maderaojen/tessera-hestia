@@ -1,6 +1,6 @@
 import { stat } from 'node:fs/promises';
-import * as registry from '../registry.js';
-import { activeTurnPhase, deriveSessionActivity, type ManagedSession } from '../types.js';
+import * as registry from '../registry/index.js';
+import { activeTurnPhase, deriveSessionActivity, type ManagedSession } from '../records/types.js';
 import type { OpenSubagent } from '../providers/types.js';
 import { resolvedBinding } from './binding.js';
 
@@ -88,7 +88,7 @@ export async function countBackgroundAgents(session: ManagedSession, now: number
 /**
  * Whether the CLI is on a turn of its own while the app's is over: woken by
  * a background subagent's (or task's) result, it replies with no prompt
- * from anyone, so nothing moves the session out of idle (polling.ts
+ * from anyone, so nothing moves the session out of idle (polling/idle-turn.ts
  * pollIdle only does that for a new user message; the reply is imported
  * once it settles). Only the end of the cached transcript is read.
  */

@@ -10,12 +10,35 @@
 export const ERROR_CODES = [
   // Any route.
   'invalid_request',
+  'provider_operation_failed',
   'not_found',
   'not_authenticated',
   'internal_error',
   'host_not_allowed',
+  // 讓誰連進來 doesn't let in the way the request came by (capability host_access; contract/hostAccess.ts).
+  'host_access_denied',
+  // 讓誰連進來 could not be written.
+  'host_access_unwritable',
+  // 遠端控制 is off: a request from the tailnet, or with a remote login (capability remote_control; contract/remoteControl.ts).
+  'remote_control_off',
+  // 遠端控制 could not be written.
+  'remote_control_unwritable',
+  // 連線方式 › 加上 (capability ssh_device_key; contract/sshAccess.ts): only a
+  // device paired from elsewhere adds an SSH way (this computer needs none);
+  // SSH here can't take a key (`reason`: SshUnavailableReason, `command`:
+  // the command that says why); the device's key is already in
+  // authorized_keys in a form Hestia didn't write (left alone); the file
+  // couldn't be written (`chmod`: the command that fixes its permissions,
+  // when that is why); an address from outside that doesn't read as one.
+  'ssh_needs_remote_login',
+  'ssh_unavailable',
+  'ssh_key_conflict',
+  'ssh_key_unwritable',
+  'invalid_ssh_address',
   // The body is over its route's limit; `limit` is that limit ("5 MB").
   'request_too_large',
+  // A write in front of the login with a body that isn't JSON (http/jsonBody.ts).
+  'json_required',
   // Logging in.
   'too_many_attempts',
   'credentials_required',
@@ -26,12 +49,28 @@ export const ERROR_CODES = [
   'path_not_found',
   'path_not_a_directory',
   'path_forbidden',
+  // The host is asking the person at it whether the backend may read this
+  // folder (macos.tcc.prompt-blocks); `folder` is the folder it asks about.
+  'path_permission_pending',
+  // A folder pinned past FOLDER_PINS_MAX (POST /fs/pins, capability folder_shortcuts; `limit`).
+  'folder_pins_full',
+  // A session or file pinned past PINS_MAX (POST /pins/:kind, capability pins; `limit`).
+  'pins_full',
   // Projects.
   'project_not_found',
   'inbox_rename_forbidden',
   'inbox_delete_forbidden',
   'project_has_sessions',
   'folder_not_found',
+  // A project's root and related folders (capability project_roots;
+  // contract/folderCheck.ts): the folder is another project's root
+  // (`projectId`, `name`); it is the project's root already; it is the
+  // project's root, or one of its related folders, so it can't be added
+  // as a related folder.
+  'project_root_taken',
+  'project_root_same',
+  'project_link_is_root',
+  'project_link_exists',
   // Sessions and what is sent to their CLI.
   'conversation_not_found',
   'subagent_not_found',
@@ -43,19 +82,63 @@ export const ERROR_CODES = [
   // A process item's image (capability process_images): no such image, or
   // its file is gone, isn't an image the app shows, or is too large.
   'process_image_not_found',
+  'exit_screen_not_found',
+  // Calling another session (extensions/session-mention): the one named isn't
+  // there, is the sender itself, the message is over its limit (`limit`), or
+  // the two have passed messages back and forth too often (`limit`).
+  'relay_target_not_found',
+  'relay_same_session',
+  'relay_too_long',
+  'relay_limit',
   // Transcript retention (capability transcript_retention).
   'retention_file_unreadable',
   'retention_changed',
   'session_dead',
   'pane_gone',
+  // Collecting a full-screen CLI's history (POST /sessions/:id/pane/history,
+  // capability pane_history), details.reason: `busy` (working, or a menu or
+  // a question instead of its input box), `scrolled_back` (scrolled from
+  // someone's own terminal), `unsupported` (no verified paging, or not in
+  // its full-screen view).
+  'pane_history_unavailable',
   'no_active_conversation',
   'no_running_cli',
+  // Terminal sessions (capability terminal_session, contract/terminal.ts):
+  // terminal input sent to a session that isn't one (a conversation's CLI
+  // takes /respond and /messages), and a CLI launched or resumed in one
+  // (its kind doesn't change).
+  'not_terminal_session',
+  'terminal_session_no_cli',
+  // Reopening a terminal session (POST /sessions/:id/terminal/reopen,
+  // capability session_end) whose tmux still runs.
+  'terminal_not_ended',
+  // A terminal session's CLI turned into the conversation the user picked
+  // (POST /sessions/:id/terminal/become-conversation, capability
+  // terminal_cli_manual): its foreground isn't a CLI whose conversations
+  // can be continued, the pick isn't one it may hold, nothing was sent in
+  // it yet, or the turn failed (the session stays a terminal session).
+  'terminal_no_cli',
+  'terminal_conversation_unknown',
+  'terminal_conversation_empty',
+  'terminal_cli_conversation_failed',
+  // Restarting a CLI started in a terminal session for its full state
+  // (POST /sessions/:id/restart-cli, capability terminal_cli_restart): not
+  // offered for this session now (busy is cli_busy).
+  'restart_not_offered',
   'startup_prompt_pending',
   'no_startup_prompt',
   'startup_prompt_unconfirmed',
+  // The first message of a just-started conversation, held back: the pane
+  // shows neither the CLI's input box nor a screen it knows (ADR 0046 決策
+  // 5). Sent again with `force: true`, it goes in anyway.
+  'launch_screen_unknown',
   // A prompt the CLI is waiting on (a permission or a question) holds the
   // send; answering it failed, or it is no longer on screen.
   'interaction_pending',
+  // The CLI's input box holds text typed in the terminal (not a send of the
+  // app's that the CLI took back, which is emptied first): what the app
+  // would type would join it, so nothing is typed (sync/cancelledSend.ts).
+  'input_box_has_text',
   'no_interaction',
   'interaction_changed',
   'interaction_answer_invalid',
@@ -66,6 +149,24 @@ export const ERROR_CODES = [
   'upload_too_large',
   'upload_busy',
   'upload_quota_exceeded',
+  // Notification preferences (capability push_preferences): no
+  // subscription by that endpoint or credential on this host.
+  'push_subscription_not_found',
+  // A reminder's notice (capability push_reminders) that has lapsed.
+  'push_notice_not_found',
+  // A notice key (contract/push.ts PUSH_NOTICE_KEY_HEADER) this host
+  // didn't issue, or whose subscription is gone.
+  'push_notice_key_invalid',
+  // Answering a notice from the notification (capability
+  // push_notice_actions; contract/push.ts PushNoticeActionRequest): an
+  // action key this host doesn't hold; an action the notice doesn't take;
+  // the CLI no longer waits on it; it was answered already by another tap;
+  // the answer couldn't be confirmed on the CLI's screen.
+  'push_action_key_invalid',
+  'push_notice_action_unavailable',
+  'push_notice_resolved',
+  'push_notice_answered',
+  'push_notice_action_unconfirmed',
   // Launching a CLI.
   'launch_profile_invalid',
   'launch_profile_unavailable',
@@ -76,6 +177,15 @@ export const ERROR_CODES = [
   'launch_delivery_uncertain',
   'launch_cli_not_found',
   'no_launch_to_cancel',
+  // A message held on the host until its CLI can take it (capability
+  // send_queue; docs/specs/message-life.md): another one, with other
+  // words, waits already; there is none to take back.
+  'send_already_queued',
+  'no_queued_send',
+  // GET /sessions/:id of a create-and-launch's session discarded after its
+  // first launch was cancelled or failed (capability session_create_launch;
+  // params.reason 'cancelled' | 'failed', params.message why, when known).
+  'launch_discarded',
   // A launch permission mode (permissions.ts) the runtime has no verified
   // flags for; or a native profile whose own args already set permissions,
   // so a mode would double them up.
@@ -99,6 +209,9 @@ export const ERROR_CODES = [
   'not_recoverable',
   'recovery_record_incomplete',
   'resume_profile_unavailable',
+  // The conversation's account came from an account source this backend
+  // no longer has (its extension was taken out): launch another account.
+  'account_source_unavailable',
   'resume_transcript_missing',
   'recovery_tmux_conflict',
   'recovery_state_changed',
@@ -112,6 +225,10 @@ export const ERROR_CODES = [
   'resume_unsupported',
   'resume_profile_missing',
   'resume_transcript_unverified',
+  // The CLI never got as far as a conversation (no transcript, nothing
+  // said): nothing to continue. params.stoppedAt 'launch_screen' when it
+  // ended at a start-up screen.
+  'conversation_not_started',
   'conversation_running',
   'switch_state_changed',
   'switch_tmux_failed',
@@ -133,9 +250,12 @@ export const ERROR_CODES = [
   // Closing a tmux (the app's "關閉此 tmux").
   'close_cli_busy',
   'close_exit_unverified',
-  // The trash (restoring or purging a deleted session; restoring a note).
+  // The CLI asked, on exit, about background work its exit would stop
+  // (Claude Code's "Background work is running"): left with its cancel key;
+  // closing by force stops that work too.
+  'close_background_work',
+  // The trash (restoring or purging a deleted session).
   'session_not_trashed',
-  'note_not_trashed',
   // The project's files and git (read-only).
   'repo_root_unknown',
   'path_outside_project',
@@ -149,6 +269,34 @@ export const ERROR_CODES = [
   'path_sensitive',
   // The chat's file links: a raw file that isn't an image the app shows.
   'unsupported_media',
+  // The host's files (capability host_files):
+  // not a regular file (a folder, a FIFO, a socket, a device); raw over its
+  // limit (`limit` "20 MiB", `size` in bytes); too many reads (`retryAfter`
+  // in seconds, also the Retry-After header); a read that took too long.
+  // path_forbidden there carries `reason` (contract hostFiles.ts
+  // HOST_FILES_FORBIDDEN_REASONS).
+  'path_not_a_file',
+  'path_too_large',
+  // A download (a file as it is, a folder packed as a .zip) over its
+  // limits: by size (`limit` "2 GiB", `size` in bytes) or, for a folder,
+  // by how many files it holds (`files`, the most it takes, and `count`,
+  // how many it reached).
+  'download_too_large',
+  // A new folder (POST /host-files/folders) where one of that name is already.
+  'path_exists',
+  'rate_limited',
+  // The same Idempotency-Key for another request (contract/idempotency.ts).
+  'idempotency_key_reused',
+  // A request sent again while the first with its key has not answered in
+  // IDEMPOTENCY_WAIT_MS: not done twice, and not left waiting either.
+  'idempotency_key_in_progress',
+  'path_read_timeout',
+  // Unlocking a locked file (capability host_files_unlock): the path isn't locked (read it
+  // as it is); the challenge is unknown, expired, used, or for something
+  // else; the proof didn't hold (`reason`: password, signature, key_unknown).
+  'unlock_not_needed',
+  'unlock_challenge_invalid',
+  'unlock_failed',
   // Carrying on after a usage limit (continuity).
   'handoff_in_progress',
   'no_handoff_target',
@@ -158,6 +306,11 @@ export const ERROR_CODES = [
   // Relaunch and hand off (POST …/continuity/handoff/relaunch): no handoff
   // of this session failed with its CLI never taking over (ADR 0030).
   'handoff_not_retryable',
+  // Carrying on from a limit hit, asked in the conversation (POST
+  // …/continuity/resume-hit): the conversation no longer ends on a hit
+  // nothing carries on from; the CLI didn't say when its limit resets.
+  'no_limit_hit',
+  'limit_reset_unknown',
   // A handoff brief (GET /sessions/:id/continuity/handoffs/:handoffId/brief):
   // its file is gone; its folder or file isn't a plain one inside the
   // session's (a symlink, a name that leads elsewhere); a short id fits more
@@ -165,11 +318,13 @@ export const ERROR_CODES = [
   'handoff_brief_missing',
   'handoff_brief_unsafe',
   'handoff_brief_ambiguous',
-  // Conversation recaps: they are off (asking for one), the conversation
-  // can't have one (no provider), no such item.
-  'recap_disabled',
-  'recap_unavailable',
-  'recap_item_not_found',
+  // AI assist:
+  // no account and model picked yet (409); the LLM gave no usable answer
+  // (502), `reason` saying why — one of the processor's codes
+  // (account_limited, model_rejected, profile_unavailable, run_timeout,
+  // invalid_output, runner_unavailable, run_failed).
+  'assist_no_account',
+  'assist_failed',
   // Delegating work to another LLM (delegation.ts): an endpoint only the
   // user's login may call was called with the local tool token; the
   // delegation's state doesn't allow the action; a delivery from a worktree
@@ -209,7 +364,6 @@ export type ErrorCode = (typeof ERROR_CODES)[number];
  * Values some codes' texts need:
  * - no_running_cli, nothing_to_resume: `status` (the session's status);
  * - resume_unsupported: `provider`;
- * - upload_rejected: `allowed` (comma-separated MIME types);
  * - model_list_failed: `cli` (its name) and `reason`;
  * - model_unknown: `model`;
  * - model_rejected, model_switch_unconfirmed: `reason` (what the CLI said,
@@ -219,6 +373,10 @@ export type ErrorCode = (typeof ERROR_CODES)[number];
  *   dubious_ownership (the repo belongs to another user) or error;
  * - handoff_send_failed: `reason` (why the message couldn't go to the CLI);
  * - resume_account_limited: `until` (ISO time the account's limit resets);
+ * - recovery_cwd_missing: `cwd` (the session's folder that is gone) and
+ *   `folder` (the one to point at its new place: the session's project
+ *   folder when that went too, else `cwd`; 2026-12-08, only added — the
+ *   app offers to point at where it is now, folder-move);
  * - delegation_state: `state` (the delegation's current state);
  * - limit_reached: `limit` ('concurrent' or 'depth') and `max`;
  * - quota_too_low, quota_low_confirm: `remaining` (percent left, or '0'
@@ -228,7 +386,13 @@ export type ErrorCode = (typeof ERROR_CODES)[number];
  * - delegate_still_running: `reason` — cli_busy (replying, can't be
  *   interrupted safely), exit_unverified (didn't exit in time) or
  *   in_transition (a launch, switch or close is going on);
- * - fork_still_running: `reason`, as delegate_still_running's.
+ * - fork_still_running: `reason`, as delegate_still_running's;
+ * - path_forbidden (host-files): `reason` — denied, os_denied,
+ *   outside_projects or changed;
+ * - path_too_large: `limit` and `size`;
+ * - download_too_large: `limit` and `size`, or `files` and `count`;
+ * - rate_limited: `retryAfter` (seconds).
+ * - unlock_failed: `reason` — password, signature or key_unknown.
  *
  * An optional module may answer with codes of its own, from its own
  * contract; a client that doesn't know one shows `message`, as above.

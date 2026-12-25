@@ -1,13 +1,13 @@
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import * as auth from '../../src/auth.js';
+import * as auth from '../../src/auth/index.js';
 import { createApp } from '../../src/server.js';
 
 // The Git area and the folder picker read files and trees: only the user's
 // login may call them, never the local tool token a CLI holds.
 
-vi.mock('../../src/fs-browser.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/fs-browser.js')>();
+vi.mock('../../src/files/fs-browser.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/files/fs-browser.js')>();
   return {
     ...actual,
     listDirectory: vi.fn(async () => ({ path: '/tmp', parent: '/', entries: [] })),

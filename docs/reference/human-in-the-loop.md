@@ -1,6 +1,6 @@
 # 人工介入：實測結果
 
-- 更新：2026-10-09
+- 更新：2026-10-24
 - 英文版：[human-in-the-loop.en.md](human-in-the-loop.en.md)
 
 以下結果全部來自對 Claude Code v2.1.276 的實際測試：啟動方式和 `claudeAdapter.buildLaunch` 相同（`claude
@@ -34,6 +34,10 @@ transcript。沒有任何一項是從文件推測的。Codex／Gemini **沒有**
 ## 類型 4：MCP 需要授權
 
 相關時，`/status` 會顯示「MCP servers: N connected, M need auth」。完全沒有測過。應該需要另外走 OAuth／瀏覽器流程，送按鍵解決不了。目前不在範圍內；遇到的話，老實的做法是「這是網址，請自己去授權」，而不是轉送按鍵。
+
+## 類型 5：結束時的「背景工作還在跑」（Claude Code 2.1.309／2.1.310，2026-10-24 加上）
+
+背景 shell 還在跑時打 `/exit`，Claude 不會直接結束，而是先問「Background work is running」，選項是「Exit and stop tasks」、有時有「Move to background and exit」、最後是「Stay」。數字直接選定，Esc 留下。使用者實機從手機把一個 tmux 移進 Hestia 時遇到：Hestia 不認得，把 pane 留在問題上。現在 Hestia 送 `/exit` 的地方（移入、關閉此 tmux、切換對話、`/clear`、交接）都認得它：只有使用者明確選了「停掉背景工作」才按「Exit and stop tasks」；其他情況一律按 Esc 回到輸入框，再告訴使用者。版本與驗證方式見 [CLI 版本對齊](cli-version-alignment.md)。和類型 2、3 一樣，做法是：只回答讀得懂、驗證過的選項，其他用 CLI 自己的取消鍵離開。
 
 ## 根據這些結果做了什麼
 

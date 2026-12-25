@@ -1,28 +1,36 @@
-import { describe, expect, it } from 'vitest';
-import { accountsFromJanusList, commandOnPath, probePath } from '../../src/account-status/accounts.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import { commandOnPath, listAccounts, nativeAccounts, probePath } from '../../src/account-status/accounts.js';
+import { accountIdFor } from '../../src/accounts/ids.js';
+import { __resetAccountSourcesForTests, registerAccountSource } from '../../src/accounts/registry.js';
 
-// Shape of `janus list --json` on this host (2026-09).
-const JANUS_LIST = [
-  { source: 'janus', name: 'claude-work', provider: 'claude', command: 'claude-work', home: '/h/.claude-work', state: 'ready', conversation_root: '/h/.claude-work/projects' },
-  { source: 'janus', name: 'codex-home', provider: 'codex', command: 'codex-home', home: '/h/.codex-home', state: 'ready', conversation_root: '/h/.codex-home/sessions' },
-  { source: 'native', name: 'default', provider: 'codex', command: 'codex', home: '/h/.codex', state: 'external', conversation_root: '/h/.codex/sessions' },
-  { source: 'native', name: 'default', provider: 'copilot', command: 'copilot', home: '/h/.copilot', state: 'external', conversation_root: '/h/.copilot' },
-  { source: 'janus', name: 'claude-work', provider: 'claude', home: '/dup' },
-  { name: 42 },
-];
+afterEach(() => __resetAccountSourcesForTests());
 
-describe('accountsFromJanusList', () => {
-  it('launches Janus accounts through `janus run` and native ones directly', () => {
-    const accounts = accountsFromJanusList(JANUS_LIST, '/usr/bin/janus');
-    expect(accounts.map((a) => a.id)).toEqual([
-      'janus:claude:claude-work', 'janus:codex:codex-home', 'native:codex:default', 'native:copilot:default',
-    ]);
-    expect(accounts[0]).toMatchObject({ launch: ['/usr/bin/janus', 'run', 'claude-work'], env: { PATH: probePath() } });
-    expect(accounts[2]).toMatchObject({ launch: ['codex'], env: { PATH: probePath(), CODEX_HOME: '/h/.codex' }, unsetEnv: [] });
-    expect(accountsFromJanusList([{ source: 'native', name: 'default', provider: 'claude', home: '/h/.claude' }], 'j')[0].unsetEnv)
-      .toEqual(['CLAUDE_CONFIG_DIR']);
+describe('listAccounts', () => {
+  it('runs native accounts as the bare CLI with their home, keeping a parent CLAUDE_CONFIG_DIR out', async () => {
+    const { accounts, janusAvailable } = await listAccounts();
+    expect(accounts).toEqual(nativeAccounts());
+    expect(janusAvailable).toBe(false);
+    const codex = accounts.find((a) => a.id === 'native:codex:default')!;
+    expect(codex).toMatchObject({ launch: ['codex'], env: { PATH: probePath(), CODEX_HOME: codex.home }, unsetEnv: [] });
+    expect(accounts.find((a) => a.id === 'native:claude:default')!.unsetEnv).toEqual(['CLAUDE_CONFIG_DIR']);
   });
 
+  it("runs a source's account the way the source says", async () => {
+    registerAccountSource({
+      id: 'extra',
+      list: async () => ({ accounts: [{ id: accountIdFor('extra', 'claude', 'work'), source: 'extra', provider: 'claude', name: 'work', label: 'Work', home: '/h/work', conversationRoot: null, runtimeId: null, launchable: false, launchProfileId: null }], available: true, problem: null }),
+      command: async ({ name }) => ({ argv: ['/bin/extra', 'run', name], env: {}, unsetEnv: [] }),
+    });
+    const { accounts, janusAvailable } = await listAccounts();
+    expect(janusAvailable).toBe(true);
+    expect(accounts.find((a) => a.source === 'extra')).toEqual({
+      id: 'extra:claude:work', provider: 'claude', name: 'work', label: 'Work', source: 'extra', home: '/h/work',
+      launch: ['/bin/extra', 'run', 'work'], env: expect.objectContaining({ PATH: probePath() }), unsetEnv: [],
+    });
+  });
+});
+
+describe('probePath', () => {
   it('extends a bare service PATH with ~/.local/bin and the running node\'s bin dir', async () => {
     const extended = probePath('/usr/bin:/bin', '/opt/nvm/v22/bin/node').split(':');
     expect(extended).toEqual(['/usr/bin', '/bin', expect.stringMatching(/\/\.local\/bin$/), '/opt/nvm/v22/bin']);
@@ -31,7 +39,14 @@ describe('accountsFromJanusList', () => {
     expect(await commandOnPath('node', probePath('', process.execPath))).toBe(true);
   });
 
-  it('ignores non-array output', () => {
-    expect(accountsFromJanusList({ oops: true }, '/usr/bin/janus')).toEqual([]);
+  // A CLI installed beside node or in ~/.local/bin isn't 沒裝 for a service whose PATH is the bare default.
+  it('looks on the probe path when none is given', async () => {
+    const before = process.env.PATH;
+    process.env.PATH = '';
+    try {
+      expect(await commandOnPath('node')).toBe(true);
+    } finally {
+      process.env.PATH = before;
+    }
   });
 });

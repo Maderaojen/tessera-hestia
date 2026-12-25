@@ -1,10 +1,12 @@
 import { COMMAND_NAME } from '../config.js';
+import { MISSING_GIVE_UP_MS, OWN_SEND_SLACK_MS } from '../contract/send-stages.js';
 import { DELEGATION_MESSAGES, type Delegation, type DelegationOutboxItem, type DelegationParentEvent } from '../contract/delegation.js';
 import { formatFeedback, formatParentReport } from './brief.js';
-import { isTerminal, parentReady } from './policy.js';
+import { isTerminal } from './policy.js';
 import { prompt, type PromptKey } from '../i18n/index.js';
 import { addReport, since, type StepContext } from './record.js';
 import { reportFileOf } from './startup.js';
+import { readyToBeTold } from '../sessions/readyToBeTold.js';
 
 // What a delegation has to say to a CLI, said only while that CLI is idle
 // (never interrupting it) and read back like the brief (ADR 0015 決策 6):
@@ -13,9 +15,6 @@ import { reportFileOf } from './startup.js';
 // queue is in delegation.json, so a restart keeps it; a session that is
 // gone gets nothing, and that is written down.
 
-// The transcript has shown what arrived by then (continuity's numbers).
-const OWN_SEND_SLACK_MS = 3_000;
-export const MISSING_GIVE_UP_MS = 30_000;
 // Typed in at most this many times (once more after it arrived cut short
 // or not at all).
 export const MAX_ATTEMPTS = 2;
@@ -95,7 +94,7 @@ async function advanceTo(ctx: StepContext, delegation: Delegation, to: Delegatio
     return;
   }
 
-  if (!parentReady(session, await ports.continuityBusy(sessionId), ctx.now)) return;
+  if (!readyToBeTold(session, await ports.continuityBusy(sessionId), ctx.now)) return;
   let text: string;
   try {
     text = await message(ctx, delegation, item);

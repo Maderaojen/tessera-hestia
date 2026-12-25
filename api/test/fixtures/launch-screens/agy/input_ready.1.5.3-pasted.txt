@@ -1,0 +1,40 @@
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.3
+  me@example.com (Google AI Pro)
+  Gemini 3.8 Flash (Low)
+  ~/work/project
+
+
+ ┃ Introducing Gemini 4 Hydrogen
+ ┃ Our daily driver for rapid coding and dependable agentic execution!
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> [Pasted text #1 +202 lines]
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                                                  Gemini 3.8 Flash · low
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

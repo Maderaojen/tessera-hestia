@@ -13,5 +13,5 @@
     "types": ["node"],
     "resolveJsonModule": true
   },
-  "include": ["src/**/*.ts", "modules/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "eslint/**/*.ts", "vitest.config.ts"]
+  "include": ["src/**/*.ts", "modules/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "eslint/**/*.ts", "vitest.config.ts", "vitest.perf.config.ts"]
 }

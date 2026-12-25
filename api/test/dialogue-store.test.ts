@@ -2,19 +2,19 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ConversationSegment, ManagedSession, Turn } from '../src/types.js';
+import type { ConversationSegment, ManagedSession, Turn } from '../src/records/types.js';
 
 let dialogueRoot: string;
-let dialogueStore: typeof import('../src/dialogue-store.js');
+let dialogueStore: typeof import('../src/dialogue/store.js');
 
 beforeEach(async () => {
   vi.resetModules();
   dialogueRoot = await mkdtemp(path.join(os.tmpdir(), 'dialogue-store-test-'));
-  // dialogue-store.ts reads DIALOGUE_ROOT from config.js at import time, so
+  // dialogue/store.ts reads DIALOGUE_ROOT from config.js at import time, so
   // point it at a scratch dir for this test's fresh module import, the same
   // isolation trick registry.test.ts uses for HESTIA_STATE_DIR.
   vi.stubEnv('HESTIA_DIALOGUE_ROOT', dialogueRoot);
-  dialogueStore = await import('../src/dialogue-store.js');
+  dialogueStore = await import('../src/dialogue/store.js');
 });
 
 afterEach(async () => {

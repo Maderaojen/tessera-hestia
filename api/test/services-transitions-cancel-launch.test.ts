@@ -2,20 +2,23 @@ import { mkdtemp, rename, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ManagedSession } from '../src/types.js';
+import type { ManagedSession } from '../src/records/types.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return { ...actual, rename: vi.fn(actual.rename) };
 });
-vi.mock('../src/tmux.js', () => ({
+vi.mock('../src/multiplexer/index.js', () => ({
   sessionPresence: vi.fn(async () => 'present'),
-  sendCommandLine: vi.fn(async () => {}),
-  respawnPane: vi.fn(async () => {}),
-  getPaneLiveness: vi.fn(async () => 'alive'),
+  runCommandLine: vi.fn(async () => {}),
+  restartSession: vi.fn(async () => {}),
+  sessionLiveness: vi.fn(async () => 'alive'),
+  // The launch line's end mark: by default the line ran and returned.
+  commandLineEnded: vi.fn(async () => true),
+  readScreen: vi.fn(async () => ''),
 }));
 vi.mock('../src/runtimes/command-check.js', () => ({ checkCommandAvailable: async () => 'found' }));
-vi.mock('../src/launch-profiles.js', () => ({
+vi.mock('../src/launch-profiles/index.js', () => ({
   getLaunchProfileCatalog: async () => ({ profiles: [
     { id: 'native:claude', provider: 'claude', runtimeId: 'claude-code', source: 'native', label: 'Claude', executable: 'claude', args: [] },
   ] }),
@@ -27,16 +30,16 @@ function deferred<T>() {
   return { promise, resolve };
 }
 let stateDir: string;
-let registry: typeof import('../src/registry.js');
+let registry: typeof import('../src/registry/index.js');
 let transitions: typeof import('../src/services/transitions.js');
 let reconciler: typeof import('../src/sync/transitionReconciler.js');
-let tmux: typeof import('../src/tmux.js');
+let tmux: typeof import('../src/multiplexer/index.js');
 let pane: 'alive' | 'dead';
 async function loadModules() {
-  registry = await import('../src/registry.js');
+  registry = await import('../src/registry/index.js');
   transitions = await import('../src/services/transitions.js');
   reconciler = await import('../src/sync/transitionReconciler.js');
-  tmux = await import('../src/tmux.js');
+  tmux = await import('../src/multiplexer/index.js');
 }
 beforeEach(async () => {
   vi.resetModules();
@@ -45,8 +48,8 @@ beforeEach(async () => {
   process.env.HESTIA_STATE_DIR = stateDir;
   await loadModules();
   pane = 'alive';
-  vi.mocked(tmux.getPaneLiveness).mockImplementation(async () => pane);
-  vi.mocked(tmux.respawnPane).mockImplementation(async () => { pane = 'dead'; });
+  vi.mocked(tmux.sessionLiveness).mockImplementation(async () => pane);
+  vi.mocked(tmux.restartSession).mockImplementation(async () => { pane = 'dead'; });
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -70,7 +73,7 @@ describe('launch cancellation owns the pane until its attempt is resolved', () =
     const session = await registry.createSession('/work/cancel-launch', 'proj-1');
     const entered = deferred<void>();
     const dispatch = deferred<void>();
-    vi.mocked(tmux.sendCommandLine).mockImplementationOnce(async () => {
+    vi.mocked(tmux.runCommandLine).mockImplementationOnce(async () => {
       entered.resolve();
       await dispatch.promise;
     });
@@ -82,7 +85,7 @@ describe('launch cancellation owns the pane until its attempt is resolved', () =
     dispatch.resolve();
     await launching;
     expect(result).toMatchObject({ ok: false, status: 409 });
-    expect(tmux.respawnPane).not.toHaveBeenCalled();
+    expect(tmux.restartSession).not.toHaveBeenCalled();
     expect(await registry.getSession(session.id)).toMatchObject({ status: 'launching', provider: null });
     await reconciler.reconcileLaunch((await registry.getSession(session.id))!);
     expect(await registry.getSession(session.id)).toMatchObject({ status: 'ready', provider: 'claude' });
@@ -91,7 +94,7 @@ describe('launch cancellation owns the pane until its attempt is resolved', () =
     const session = await pendingLaunch();
     const entered = deferred<void>();
     const reset = deferred<void>();
-    vi.mocked(tmux.respawnPane).mockImplementationOnce(async () => {
+    vi.mocked(tmux.restartSession).mockImplementationOnce(async () => {
       entered.resolve();
       await reset.promise;
       pane = 'dead';
@@ -109,7 +112,7 @@ describe('launch cancellation owns the pane until its attempt is resolved', () =
     const session = await pendingLaunch();
     const entered = deferred<void>();
     const observed = deferred<'alive'>();
-    vi.mocked(tmux.getPaneLiveness).mockImplementationOnce(async () => {
+    vi.mocked(tmux.sessionLiveness).mockImplementationOnce(async () => {
       entered.resolve();
       return observed.promise;
     });
@@ -126,7 +129,7 @@ describe('launch cancellation owns the pane until its attempt is resolved', () =
     const session = await pendingLaunch();
     const entered = deferred<void>();
     const reset = deferred<void>();
-    vi.mocked(tmux.respawnPane).mockImplementationOnce(async () => {
+    vi.mocked(tmux.restartSession).mockImplementationOnce(async () => {
       entered.resolve();
       await reset.promise;
       pane = 'dead';
@@ -139,7 +142,7 @@ describe('launch cancellation owns the pane until its attempt is resolved', () =
     await cancellation;
     expect(duplicate).toMatchObject({ ok: false, status: 409 });
     expect(launch).toMatchObject({ ok: false, status: 409 });
-    expect(tmux.respawnPane).toHaveBeenCalledTimes(1);
+    expect(tmux.restartSession).toHaveBeenCalledTimes(1);
     await nextLaunch(session.id);
   });
   it('does not act on an old poll snapshot after cancellation and a subsequent launch', async () => {
@@ -156,7 +159,7 @@ describe('launch cancellation owns the pane until its attempt is resolved', () =
   });
   it('releases cancellation ownership after reset failure so the live CLI can be confirmed', async () => {
     const session = await pendingLaunch();
-    vi.mocked(tmux.respawnPane).mockRejectedValueOnce(new Error('tmux failed'));
+    vi.mocked(tmux.restartSession).mockRejectedValueOnce(new Error('tmux failed'));
     expect(await transitions.cancelLaunch(session.id)).toMatchObject({ ok: false, status: 503, code: 'pane_reset_failed' });
     await reconciler.reconcileLaunch((await registry.getSession(session.id))!);
     expect(pane).toBe('alive');
@@ -169,11 +172,11 @@ describe('launch cancellation owns the pane until its attempt is resolved', () =
     expect(await transitions.cancelLaunch(session.id)).toMatchObject({ ok: false, status: 409 });
     expect(pane).toBe('alive');
     expect(await registry.getSession(session.id)).toEqual(ready);
-    expect(tmux.respawnPane).not.toHaveBeenCalled();
+    expect(tmux.restartSession).not.toHaveBeenCalled();
   });
   it('releases polling ownership when observation fails, allowing cancellation', async () => {
     const session = await pendingLaunch();
-    vi.mocked(tmux.getPaneLiveness).mockRejectedValueOnce(new Error('observation failed'));
+    vi.mocked(tmux.sessionLiveness).mockRejectedValueOnce(new Error('observation failed'));
     await expect(reconciler.reconcileLaunch(session)).rejects.toThrow('observation failed');
     expect((await transitions.cancelLaunch(session.id)).ok).toBe(true);
     expect(pane).toBe('dead');

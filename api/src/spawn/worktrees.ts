@@ -2,7 +2,8 @@ import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { RepoWorktree, RepoWorktreesResponse } from '../contract/repo.js';
 import { isWithin } from '@maderaojen/fs-guard';
-import { changedCount, isMerged, listWorktrees, type WorktreeEntry } from '../git/worktree.js';
+import { landedIn } from '../git/landing.js';
+import { changedCount, listWorktrees, type WorktreeEntry } from '../git/worktree.js';
 import { spawned, type Spawned } from './roots.js';
 import { removalRefusal } from './workspace.js';
 
@@ -67,9 +68,9 @@ export async function repoWorktrees(rootReal: string, roots: string[]): Promise<
     const main = index === 0;
     const [changed, merged, blocked] = await Promise.all([
       exists ? changedCount(entry.path).catch(() => null) : Promise.resolve(null),
-      // A spawned one against the repo it was cut from, as its cleanup asks.
-      !main && entry.branch && (record?.workspace.repoRoot ?? mainPath)
-        ? isMerged(record?.workspace.repoRoot ?? mainPath!, entry.branch).catch(() => null)
+      // Landed where every reader asks (git/landing.ts), from the repo it was cut from.
+      !main && entry.branch && entry.head && (record?.workspace.repoRoot ?? mainPath)
+        ? landedIn(record?.workspace.repoRoot ?? mainPath!, entry.head).then((into) => into !== null, () => null)
         : Promise.resolve(null),
       record?.ended && exists
         ? removalRefusal(record.workspace, { deleteBranch: record.kind === 'fork' }).then((refusal) => refusal?.code ?? null, () => null)

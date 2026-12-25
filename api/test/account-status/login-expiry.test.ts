@@ -1,13 +1,14 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  LOGIN_EXPIRING_WITHIN_MS, loginExpiryAt, readClaudeLoginExpiry, refreshExpiryFromCredentials, refreshLoginState,
-} from '../../src/account-status/login-expiry.js';
+  claudeKeychainService, LOGIN_EXPIRING_WITHIN_MS, loginExpiryAt, readClaudeLoginExpiry, refreshExpiryFromCredentials, refreshLoginState,
+} from '../../src/account-readers/login-expiry.js';
+import { createUnsupportedPlatform, useHostPlatform } from '../../src/host-platform/index.js';
 import { getAccountStatus, probeAccount, type SweepDeps } from '../../src/account-status/index.js';
 import { mergeAccount, type Snapshot } from '../../src/account-status/snapshot.js';
-import { baseStatus, type AccountRef, type AccountStatus } from '../../src/account-status/types.js';
+import { baseStatus, type AccountRef, type AccountStatus } from '../../src/account-readers/types.js';
 
 // Dummy values standing in for real tokens: none of them may ever come out.
 // Short enough that the release scan does not take them for real ones.
@@ -20,13 +21,14 @@ function credentials(oauth: Record<string, unknown>): string {
 }
 
 let home: string;
-beforeEach(async () => { home = await mkdtemp(path.join(os.tmpdir(), 'creds-')); });
-afterEach(async () => { await rm(home, { recursive: true, force: true }); });
+// No Keychain unless a test brings its own: nothing here asks the real one.
+beforeEach(async () => { home = await mkdtemp(path.join(os.tmpdir(), 'creds-')); useHostPlatform(createUnsupportedPlatform()); });
+afterEach(async () => { await rm(home, { recursive: true, force: true }); useHostPlatform(null); });
 
 describe('readClaudeLoginExpiry', () => {
   it('reads refreshTokenExpiresAt and nothing else from <home>/.credentials.json', async () => {
     await writeFile(path.join(home, '.credentials.json'), credentials({ refreshTokenExpiresAt: EXPIRES }));
-    const value = await readClaudeLoginExpiry({ home });
+    const value = await readClaudeLoginExpiry({ source: 'native', home });
     expect(value).toBe(EXPIRES);
     const shown = JSON.stringify(loginExpiryAt(value, new Date('2026-10-11T00:00:00Z')));
     expect(shown).not.toContain(ACCESS);
@@ -37,19 +39,58 @@ describe('readClaudeLoginExpiry', () => {
   it('is unknown, quietly, without the file or the field', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    expect(await readClaudeLoginExpiry({ home })).toBeNull();
+    expect(await readClaudeLoginExpiry({ source: 'native', home })).toBeNull();
     await writeFile(path.join(home, '.credentials.json'), credentials({}));
-    expect(await readClaudeLoginExpiry({ home })).toBeNull();
+    expect(await readClaudeLoginExpiry({ source: 'native', home })).toBeNull();
     await writeFile(path.join(home, '.credentials.json'), credentials({ refreshTokenExpiresAt: 'soon' }));
-    expect(await readClaudeLoginExpiry({ home })).toBeNull();
+    expect(await readClaudeLoginExpiry({ source: 'native', home })).toBeNull();
     // A broken file: JSON.parse's message would quote it; nothing surfaces.
     await writeFile(path.join(home, '.credentials.json'), `{"claudeAiOauth":{"accessToken":"${ACCESS}",`);
-    expect(await readClaudeLoginExpiry({ home })).toBeNull();
+    expect(await readClaudeLoginExpiry({ source: 'native', home })).toBeNull();
     expect(refreshExpiryFromCredentials('null')).toBeNull();
     expect(warn).not.toHaveBeenCalled();
     expect(error).not.toHaveBeenCalled();
     warn.mockRestore();
     error.mockRestore();
+  });
+});
+
+describe('the Keychain says which copy is current (macOS)', () => {
+  const FILE_WRITTEN = new Date('2026-11-17T14:59:00Z');
+  const keychainAt = (iso: string | null) => {
+    const asked: string[] = [];
+    return { asked, keychainModifiedAt: async (service: string) => { asked.push(service); return iso === null ? null : Date.parse(iso); } };
+  };
+  const writeStale = async () => {
+    const file = path.join(home, '.credentials.json');
+    await writeFile(file, credentials({ refreshTokenExpiresAt: EXPIRES }));
+    await utimes(file, FILE_WRITTEN, FILE_WRITTEN);
+  };
+
+  it('is unknown when the Keychain item changed after the file: a new login went there, the file is left over', async () => {
+    await writeStale();
+    const keychain = keychainAt('2026-11-19T10:18:20Z');
+    expect(await readClaudeLoginExpiry({ source: 'native', home }, keychain)).toBeNull();
+    expect(keychain.asked).toEqual(['Claude Code-credentials']);
+  });
+
+  it('keeps the file when it is the newer one, or when there is no Keychain item', async () => {
+    await writeStale();
+    expect(await readClaudeLoginExpiry({ source: 'native', home }, keychainAt('2026-11-16T00:00:00Z'))).toBe(EXPIRES);
+    expect(await readClaudeLoginExpiry({ source: 'native', home }, keychainAt(null))).toBe(EXPIRES);
+  });
+
+  it('does not ask the Keychain without a file', async () => {
+    const keychain = keychainAt('2026-11-19T10:18:20Z');
+    expect(await readClaudeLoginExpiry({ source: 'native', home }, keychain)).toBeNull();
+    expect(keychain.asked).toEqual([]);
+  });
+
+  it('names the item the way Claude Code does: bare for the default folder, the folder\'s hash for its own CLAUDE_CONFIG_DIR', () => {
+    expect(claudeKeychainService({ source: 'native', home: '/Users/someone/.claude' })).toBe('Claude Code-credentials');
+    // The first 8 hex of sha256 of the folder's path, as Claude Code 2.1.325 named a Janus
+    // profile's item (checked against a real one, 2026-11-19).
+    expect(claudeKeychainService({ source: 'janus', home: '/Users/someone/.config/madera/janus/profiles/claude-work' })).toBe('Claude Code-credentials-b620d625');
   });
 });
 

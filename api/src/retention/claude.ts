@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 // How long Claude Code keeps an account's transcripts: `cleanupPeriodDays`
@@ -91,12 +91,15 @@ export async function writeClaudeRetention(file: string, days: number, expectedD
   const temp = path.join(path.dirname(file), `.${path.basename(file)}.hestia-${randomBytes(6).toString('hex')}.tmp`);
   await writeFile(temp, next, { mode, flag: 'wx' });
   try {
+    // writeFile's mode passes through the umask (077 on a fleet runner): set it as it was.
+    await chmod(temp, mode);
     await hooks.beforeRename?.();
     const again = await readRaw(file).catch(() => undefined);
     if (again !== before.raw) {
       await rm(temp, { force: true });
       return 'changed';
     }
+    // eslint-disable-next-line atomic/no-hand-atomic-write -- renamed only if the file is still what was read (someone else's edit isn't overwritten), keeping its mode; the package's writes don't check.
     await rename(temp, file);
   } catch (error) {
     await rm(temp, { force: true });

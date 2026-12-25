@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { pastedTextMarks, pastedTextRanges } from '../src/pastedText.js';
-import { publicTurns } from '../src/session-dto.js';
+import { pastedTextMarks, pastedTextRanges } from '../src/records/pastedText.js';
+import { publicTurns } from '../src/session-dto/index.js';
 
 const pasted = 'line one of the paste\nline two, long enough to pass the head\nthree';
 const sent = `翻譯這段：\n\n${pasted}`;

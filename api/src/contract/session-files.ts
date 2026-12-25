@@ -12,6 +12,17 @@ export const FILE_REFS_MAX_PATHS = 50;
 export const FILE_REF_MAX_LENGTH = 1024;
 export const RAW_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 
+/**
+ * The images a raw read sends, by extension, and their Content-Type (never
+ * from the bytes): what a browser draws by itself. Never SVG, HTML or XML:
+ * opened from a blob URL they would run as the app. Shared with
+ * host-files/raw (hostFiles.ts).
+ */
+export const RAW_IMAGE_TYPES: Readonly<Record<string, string>> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon',
+};
+
 /** POST /sessions/:id/file-refs */
 export type FileRefsRequest = {
   // As written in the chat: absolute or relative, with an optional :12,
@@ -21,7 +32,9 @@ export type FileRefsRequest = {
 };
 
 /**
- * - file: a regular file inside an allowed root (the only one a client links);
+ * - file: a regular file inside an allowed root (the only one a client links),
+ *   or — with no root — an absolute path outside them that a module serving
+ *   the host's files (host-files) reads by its own rules;
  * - outside: not inside any allowed root (or leads out of one);
  * - missing: inside, but nothing there;
  * - not_file: a folder or something else;

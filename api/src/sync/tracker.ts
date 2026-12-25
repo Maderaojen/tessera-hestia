@@ -12,7 +12,7 @@ export type SessionTracker = {
   // (or was first seen) — the stuck hint measures quiet time from here, not
   // from the send.
   waiting?: { fingerprint: Fingerprint; stableCount: number; changedAt: number };
-  // The transcript while 'ready' (see polling.ts pollIdle). `checked` marks
+  // The transcript while 'ready' (see polling/idle-turn.ts). `checked` marks
   // that the current fingerprint has already been looked at once it went
   // quiet, so an idle transcript is parsed once per change, not every tick.
   ready?: { fingerprint: Fingerprint; stableCount: number; checked: boolean };
@@ -21,6 +21,11 @@ export type SessionTracker = {
   // replying) drops it, so PANE_IDLE_FINALIZE_MS always measures continuous
   // idleness.
   paneIdleSince?: number;
+  // While the awaited send is a local command (`/` or, where unrecorded, `!`)
+  // the CLI started no turn for: when its input box was first seen ready in
+  // the current unbroken run (polling/replying-turn.ts). Like paneIdleSince, any
+  // other reading drops it.
+  localCommandReadySince?: number;
   // When a control key (arrows/Esc/Enter via /respond) was last sent.
   // Someone steering the CLI by hand isn't stuck, so the stuck hint's quiet
   // time also restarts from here.
@@ -29,16 +34,20 @@ export type SessionTracker = {
   // rollback needs the pane to stay dead for a while, not one bad sample.
   // Owned by sync/startup.ts judgeStartup.
   startupDead?: { attemptKey: string; since: number };
-  // Transcript fingerprint at the last delivery check (polling.ts
+  // Transcript fingerprint at the last delivery check (polling/settle-sends.ts
   // settleOutgoingSends), so flagged sends are re-checked only on change.
   deliveryFingerprint?: Fingerprint;
   // When the app last ended a turn (replying / awaiting_approval → idle):
   // a turn the transcript still shows open afterwards is taken up again only
-  // once the transcript is written after this (polling.ts pollIdle).
+  // once the transcript is written after this (polling/idle-turn.ts).
   turnEndedAt?: number;
   // When the delivery check last saw a reply in progress: a send made
   // mid-reply isn't overdue until DELIVERY_ECHO_TIMEOUT_MS after that.
   lastReplyingAt?: number;
+  // When the CLI's pane was last read busy (polling/replying-turn.ts): evidence
+  // for the delivery check that a send made before it is being worked on
+  // (sync/delivery.ts reconcileSends, SendTrackingOptions.paneBusyAt).
+  lastPaneBusyAt?: number;
 };
 
 const trackers = new Map<string, SessionTracker>();
@@ -59,6 +68,7 @@ export function resetTurnWatch(sessionId: string): void {
   const tracker = trackerFor(sessionId);
   tracker.waiting = undefined;
   tracker.paneIdleSince = undefined;
+  tracker.localCommandReadySince = undefined;
 }
 
 export function sameFingerprint(a: Fingerprint | undefined, b: Fingerprint): boolean {
@@ -78,4 +88,10 @@ export async function readFingerprint(file: string): Promise<Fingerprint | null>
   } catch {
     return null;
   }
+}
+
+// Restarts the stuck hint's quiet clock (polling/replying-turn.ts) when a control
+// key is sent by hand — see routes/messages.ts /respond.
+export function noteControlKey(sessionId: string): void {
+  trackerFor(sessionId).lastControlKeyAt = Date.now();
 }

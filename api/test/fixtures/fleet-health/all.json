@@ -1,0 +1,120 @@
+{
+ "v": 1,
+ "hosts": {
+  "quasar": {
+   "summary": {
+    "state": "healthy",
+    "why": "驗收通過",
+    "enforce": true,
+    "slots": {
+     "fleetrun1": {
+      "state": "healthy",
+      "why": "驗收通過"
+     },
+     "fleetrun2": {
+      "state": "healthy",
+      "why": "驗收通過"
+     },
+     "fleetrun3": {
+      "state": "healthy",
+      "why": "驗收通過"
+     }
+    },
+    "needs_human": [],
+    "at": "2026-12-11T14:28:22Z"
+   },
+   "records": [
+    {
+     "v": 1,
+     "kind": "needs-human",
+     "id": "quasar.fleetrun3.coreaudio",
+     "host": "quasar",
+     "scope": "slot",
+     "slot": "fleetrun3",
+     "probe": "coreaudio",
+     "detectedAt": "2026-12-11T11:12:18Z",
+     "updatedAt": "2026-12-11T11:56:04Z",
+     "what": "30 秒內 coreaudiod 沒有回應這個帳號",
+     "tried": [
+      "sim-reset（2026-12-11T10:40:21Z）",
+      "sim-reset（2026-12-11T11:00:10Z）"
+     ],
+     "do": "quasar 的 slot 帳號 fleetrun3 叫不動 coreaudiod（30 秒內 coreaudiod 沒有回應這個帳號）；fleet 試過重設這個帳號的模擬器服務還是一樣。請在 quasar 以管理者跑：sudo killall coreaudiod（launchd 會馬上重開它）。之後 fleet 每 10 分鐘自己再驗收一次，過了就恢復接工作。",
+     "resolvedAt": "2026-12-11T11:56:04Z"
+    },
+    {
+     "v": 1,
+     "kind": "needs-human",
+     "id": "quasar.fleetrun1.android-emulator",
+     "host": "quasar",
+     "scope": "slot",
+     "slot": "fleetrun1",
+     "probe": "android-emulator",
+     "detectedAt": "2026-12-11T10:50:41Z",
+     "updatedAt": "2026-12-11T11:02:20Z",
+     "what": "找不到 Android 的 emulator（ANDROID_HOME 沒設或 SDK 裡沒有）",
+     "tried": [
+      "emulator-reset（2026-12-11T10:45:21Z）",
+      "emulator-reset（2026-12-11T10:48:09Z）"
+     ],
+     "do": "quasar 的 slot 帳號 fleetrun1 開不了 Android 模擬器（找不到 Android 的 emulator（ANDROID_HOME 沒設或 SDK 裡沒有））。Linux：確認 fleetrun1 在 kvm 群組（重跑 fleet join，要 sudo）；SDK 裡要有 emulator 與 system image。fleet 每 10 分鐘自己再驗收一次。",
+     "resolvedAt": "2026-12-11T11:02:20Z"
+    }
+   ],
+   "paused": null
+  },
+  "comet": {
+   "summary": {
+    "state": "healthy",
+    "why": "驗收通過",
+    "enforce": true,
+    "slots": {
+     "fleetrun1": {
+      "state": "healthy",
+      "why": "驗收通過"
+     }
+    },
+    "needs_human": [],
+    "at": "2026-12-11T14:27:59Z"
+   },
+   "records": [
+    {
+     "v": 1,
+     "kind": "needs-human",
+     "id": "comet.host.github-auth",
+     "host": "comet",
+     "scope": "host",
+     "slot": null,
+     "probe": "github-auth",
+     "detectedAt": "2026-12-11T10:03:09Z",
+     "updatedAt": "2026-12-11T11:22:42Z",
+     "what": "gh api GET /orgs/Maderaojen/actions/runner-groups?per_page=100：gh: You must be an org admin or have the runners and runner groups fine-grained permission. (HTTP 403)",
+     "tried": [],
+     "do": "comet 登記不了 GitHub 的常駐 runner（gh api GET /orgs/Maderaojen/actions/runner-groups?per_page=100：gh: You must be an org admin or have the runners and runner groups fine-grained permission. (HTTP 403)），這台只拿得到 ssh 派來的工作。請在 comet 跑：gh auth refresh -h github.com -s admin:org。supervise 下一分鐘自己再登記。",
+     "resolvedAt": "2026-12-11T11:22:42Z"
+    }
+   ],
+   "paused": null
+  },
+  "nebula": {
+   "summary": {
+    "state": "healthy",
+    "why": "驗收通過",
+    "enforce": true,
+    "slots": {
+     "fleetrun1": {
+      "state": "healthy",
+      "why": "驗收通過"
+     }
+    },
+    "needs_human": [],
+    "at": "2026-12-11T14:28:35Z"
+   },
+   "records": [],
+   "paused": null
+  },
+  "pulsar": {
+   "error": "ssh: connect to host pulsar port 22: Operation timed out"
+  }
+ }
+}

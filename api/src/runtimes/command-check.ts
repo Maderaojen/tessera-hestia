@@ -1,10 +1,7 @@
-import { execFile } from 'node:child_process';
 import { access, constants as fsConstants } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
-import * as tmuxCli from '../tmux.js';
-
-const execFileAsync = promisify(execFile);
+import { runProgram } from '../programs/run-program.js';
+import * as multiplexer from '../multiplexer/index.js';
 
 /**
  * Whether a launch executable is available in the session's provisioned
@@ -24,15 +21,15 @@ const MISSING = 'HESTIA_COMMAND_MISSING';
 const CHECK_SCRIPT = `if command -v -- "$1" >/dev/null 2>&1; then echo ${FOUND}; else echo ${MISSING}; fi`;
 
 export type CommandCheckDeps = {
-  shellContext(tmuxName: string, signal: AbortSignal): Promise<tmuxCli.CommandShellContext | null>;
+  shellContext(tmuxName: string, signal: AbortSignal): Promise<multiplexer.CommandShellContext | null>;
   runShell(shell: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<string>;
   isExecutable(file: string): Promise<boolean>;
 };
 
 const defaultDeps: CommandCheckDeps = {
-  shellContext: (tmuxName, signal) => tmuxCli.getCommandShellContext(tmuxName, signal),
+  shellContext: (tmuxName, signal) => multiplexer.commandShellContext(tmuxName, signal),
   async runShell(shell, args, cwd, env, signal) {
-    const { stdout } = await execFileAsync(shell, args, { cwd, env, signal, maxBuffer: 256 * 1024 });
+    const { stdout } = await runProgram(shell, args, { cwd, env, signal, maxBuffer: 256 * 1024 });
     return stdout;
   },
   async isExecutable(file) {

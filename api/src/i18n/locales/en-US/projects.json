@@ -1,0 +1,11 @@
+{
+  "projects.error.rootTaken": "This folder is already the root folder of the project \"{name}\" and can't be the root folder of another project.",
+  "projects.error.rootSame": "This is the current root folder.",
+  "projects.error.linkIsRoot": "This is the project's root folder.",
+  "projects.error.linkExists": "This is already one of the project's related folders.",
+  "projects.error.folderNotFound": "There's no folder here: {path}",
+  "projects.error.folderExists": "Something with this name is already here: {path}",
+  "projects.error.folderForbidden": "A folder can't be made here: {path}",
+  "projects.error.folderName": "A folder's name can't be empty, . or .., hold / or a control character, or be too long.",
+  "projects.error.noRoot": "This project has no root folder yet."
+}

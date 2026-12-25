@@ -1,7 +1,15 @@
 {
-  "launch.janus.failed": "Looking up Janus profiles failed; the native CLIs still work.",
-  "launch.janus.notFound": "Janus wasn't found; the native CLIs still work.",
+  "launch.accounts.unreadable": "Couldn't read your other accounts; the default account still works.",
   "launch.native.claude": "Claude (native)",
   "launch.native.codex": "Codex (native)",
-  "launch.native.gemini": "Gemini CLI (compatible)"
+  "launch.screen.cliUpdated": "\"updated, restart\" screen",
+  "launch.screen.externalImports": "external CLAUDE.md imports prompt",
+  "launch.screen.firstRunSetup": "first-run setup",
+  "launch.screen.folderChoice": "working-folder choice",
+  "launch.screen.permissionWarning": "permission-mode warning",
+  "launch.screen.resumeConflict": "\"open in another app\" screen",
+  "launch.screen.signIn": "sign-in screen",
+  "launch.screen.unlistedMenu": "unrecognized menu",
+  "launch.screen.updatePrompt": "update menu",
+  "launch.screen.workspaceTrust": "folder trust question"
 }

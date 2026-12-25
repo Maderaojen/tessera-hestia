@@ -2,12 +2,13 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadTheAppFirst } from '../cold-load.js';
 import request from 'supertest';
 
-vi.mock('../../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+vi.mock('../../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
   CONTROL_KEYS: ['Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab'],
 }));
 
@@ -16,12 +17,14 @@ const PASSWORD = 'correct-horse-battery-staple';
 let stateDir: string;
 let createApp: typeof import('../../src/server.js').createApp;
 
+loadTheAppFirst();
+
 beforeEach(async () => {
   vi.resetModules();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-auth-route-test-'));
   process.env.HESTIA_STATE_DIR = stateDir;
   process.env.AUTH_USERNAME = 'alice';
-  const auth = await import('../../src/auth.js');
+  const auth = await import('../../src/auth/index.js');
   process.env.AUTH_PASSWORD_HASH = auth.hashPassword(PASSWORD);
   ({ createApp } = await import('../../src/server.js'));
 });
@@ -47,6 +50,15 @@ describe('POST /api/auth/login', () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ ok: true, token: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(res.headers['set-cookie']).toBeUndefined();
+  });
+
+  it('keeps the device name it is given for the login list; an odd one never refuses the login', async () => {
+    const app = createApp();
+    const named = await request(app).post('/api/auth/login').send({ username: 'alice', password: PASSWORD, device: 'Mac\n· Hestia App' });
+    const sessions = await request(app).get('/api/auth/sessions').set('Authorization', `Bearer ${named.body.token}`);
+    expect(sessions.body.sessions.find((s: { current: boolean }) => s.current).device).toBe('Mac · Hestia App');
+    const odd = await request(app).post('/api/auth/login').send({ username: 'alice', password: PASSWORD, device: { not: 'a name' } });
+    expect(odd.status).toBe(200);
   });
 
   it('fails the same way for a wrong password as for an unknown username (401, same message)', async () => {
@@ -96,7 +108,7 @@ describe('POST /api/auth/logout', () => {
     const bearer = `Bearer ${login.body.token as string}`;
 
     const beforeLogout = await request(app).get('/api/auth/status').set('Authorization', bearer);
-    expect(beforeLogout.body).toEqual({ authenticated: true, username: 'alice', host: os.hostname() });
+    expect(beforeLogout.body).toEqual({ authenticated: true, username: 'alice', host: os.hostname(), scope: 'remote' });
 
     const logout = await request(app).post('/api/auth/logout').set('Authorization', bearer);
     expect(logout.status).toBe(200);
@@ -132,7 +144,7 @@ describe('GET /api/auth/status', () => {
     const login = await request(app).post('/api/auth/login').send({ username: 'alice', password: PASSWORD });
     const bearer = `Bearer ${login.body.token as string}`;
     const res = await request(app).get('/api/auth/status').set('Authorization', bearer);
-    expect(res.body).toEqual({ authenticated: true, username: 'alice', host: os.hostname() });
+    expect(res.body).toEqual({ authenticated: true, username: 'alice', host: os.hostname(), scope: 'remote' });
   });
 });
 
@@ -140,7 +152,7 @@ describe('a local-only account (AUTH_LOCAL_USERS)', () => {
   const TOOL_PASSWORD = 'tool-secret';
 
   beforeEach(async () => {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     process.env.AUTH_LOCAL_USERS = `ai-dev=${auth.hashPassword(TOOL_PASSWORD)}`;
   });
   afterEach(() => {
@@ -154,7 +166,7 @@ describe('a local-only account (AUTH_LOCAL_USERS)', () => {
     const bearer = `Bearer ${login.body.token as string}`;
 
     const status = await request(app).get('/api/auth/status').set('Authorization', bearer);
-    expect(status.body).toEqual({ authenticated: true, username: 'ai-dev', host: os.hostname() });
+    expect(status.body).toEqual({ authenticated: true, username: 'ai-dev', host: os.hostname(), scope: 'local' });
     expect((await request(app).get('/api/projects').set('Authorization', bearer)).status).toBe(200);
   });
 
@@ -223,12 +235,12 @@ describe('login lockout', () => {
 
 describe('the local tool token (the hestia command)', () => {
   afterEach(async () => {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     auth.__setLocalToolTokenForTests(null);
   });
 
   it('is written for this user only, and lets a local tool in without a login', async () => {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     const { stat, readFile } = await import('node:fs/promises');
     const file = path.join(stateDir, 'cli-token');
     await auth.issueLocalToolToken(file);
@@ -241,10 +253,10 @@ describe('the local tool token (the hestia command)', () => {
   });
 
   it('is refused from outside', async () => {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     auth.__setLocalToolTokenForTests('tool-token');
     // Any forwarding header marks a request relayed, even one from a relay
-    // Hestia doesn't support (auth.ts FORWARDING_HEADERS).
+    // Hestia doesn't support (auth/index.ts FORWARDING_HEADERS).
     const res = await request(createApp()).get('/api/projects').set('X-Hestia-Token', 'tool-token').set('CF-Connecting-IP', '203.0.113.9');
     expect(res.status).toBe(401);
   });
@@ -261,7 +273,7 @@ describe('bearer tokens', () => {
     const token = await loginToken(app);
     expect((await request(app).get('/api/projects').set('Authorization', `Bearer ${token}`)).status).toBe(200);
     const status = await request(app).get('/api/auth/status').set('Authorization', `Bearer ${token}`);
-    expect(status.body).toEqual({ authenticated: true, username: 'alice', host: os.hostname() });
+    expect(status.body).toEqual({ authenticated: true, username: 'alice', host: os.hostname(), scope: 'remote' });
   });
 
   it('logout with the bearer token revokes it', async () => {
@@ -273,7 +285,7 @@ describe('bearer tokens', () => {
   });
 
   it('a local-only account\'s bearer token is worthless from outside', async () => {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     process.env.AUTH_LOCAL_USERS = `ai-dev=${auth.hashPassword('tool-secret')}`;
     try {
       const app = createApp();
@@ -292,14 +304,14 @@ describe('logins across an API restart', () => {
   // main.ts's startup, in fresh modules: only the state dir carries over.
   async function start(): Promise<ReturnType<typeof createApp>> {
     vi.resetModules();
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     const { SESSION_TOKENS_PATH } = await import('../../src/config.js');
     await auth.loadSessionTokens(SESSION_TOKENS_PATH);
     return (await import('../../src/server.js')).createApp();
   }
 
   async function settled(): Promise<void> {
-    await (await import('../../src/auth.js')).__sessionTokensWrittenForTests();
+    await (await import('../../src/auth/index.js')).__sessionTokensWrittenForTests();
   }
 
   beforeEach(() => {
@@ -314,7 +326,7 @@ describe('logins across an API restart', () => {
     let app = await start();
     const loggedIn = (await request(app).post('/api/auth/login').send({ username: 'alice', password: PASSWORD })).body.token as string;
     const loggedOut = (await request(app).post('/api/auth/login').send({ username: 'alice', password: PASSWORD })).body.token as string;
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     auth.__setLocalToolTokenForTests('tool-token');
     const code = (await request(app).post('/api/auth/pairing-code').set('X-Hestia-Token', 'tool-token')).body.code as string;
     const paired = (await request(app).post('/api/auth/pair').send({ code })).body.token as string;
@@ -382,6 +394,19 @@ describe('stream tickets', () => {
     expect(STREAM_PATH.test('/sessions/s1')).toBe(false);
   });
 
+  it('open a stream an optional module declares, and nothing else of it', async () => {
+    const { Router } = await import('express');
+    const router = Router();
+    router.get('/events', (_req, res) => { res.status(204).end(); });
+    router.get('/other', (_req, res) => { res.status(204).end(); });
+    const app = createApp({ modules: [{ id: 'example', capabilities: [], routes: [{ path: '/example', router, streams: ['/events'] }] }] });
+    const auth = await bearer(app);
+    const { body: first } = await request(app).post('/api/auth/stream-ticket').set('Authorization', auth);
+    expect((await request(app).get(`/api/example/other?ticket=${first.ticket as string}`)).status).toBe(401);
+    const { body: second } = await request(app).post('/api/auth/stream-ticket').set('Authorization', auth);
+    expect((await request(app).get(`/api/example/events?ticket=${second.ticket as string}`)).status).toBe(204);
+  });
+
   it('a garbage ticket is refused', async () => {
     expect((await request(createApp()).get('/api/sessions/missing/events?ticket=nope')).status).toBe(401);
   });
@@ -411,7 +436,7 @@ describe('media tokens (images for <img>)', () => {
   const IMAGE = '/api/notes/uploads/missing.png';
 
   it('are only handed to a logged-in caller, and not for the local tool token', async () => {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     auth.__setLocalToolTokenForTests('tool-token');
     try {
       const app = createApp();
@@ -467,7 +492,7 @@ describe('media tokens (images for <img>)', () => {
   });
 
   it('a local-only account\'s media token is worthless from outside', async () => {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     process.env.AUTH_LOCAL_USERS = `ai-dev=${auth.hashPassword('tool-secret')}`;
     try {
       const app = createApp();
@@ -487,13 +512,13 @@ describe('media tokens (images for <img>)', () => {
 
 describe('pairing a device by QR code (hestia pair)', () => {
   afterEach(async () => {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     auth.__setLocalToolTokenForTests(null);
     vi.useRealTimers();
   });
 
   async function pairingCode(app: ReturnType<typeof createApp>): Promise<string> {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     auth.__setLocalToolTokenForTests('tool-token');
     const res = await request(app).post('/api/auth/pairing-code').set('X-Hestia-Token', 'tool-token');
     expect(res.status).toBe(200);
@@ -516,7 +541,7 @@ describe('pairing a device by QR code (hestia pair)', () => {
   });
 
   it('only the local tool, from this machine, can ask for a code — not a login, not from outside', async () => {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     auth.__setLocalToolTokenForTests('tool-token');
     const app = createApp();
     const login = await request(app).post('/api/auth/login').send({ username: 'alice', password: PASSWORD });
@@ -621,7 +646,7 @@ describe('login session security', () => {
 
   it('lists only public session information and revokes another device', async () => {
     const app = createApp();
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     const first = auth.issueSessionToken();
     const second = auth.issueSessionToken();
     auth.issueSessionToken({ username: 'other', localOnly: true });
@@ -643,7 +668,7 @@ describe('login session security', () => {
 describe('active stream revocation', () => {
   it.each(['ticket', 'bearer'])('ends an open %s stream when its login is revoked', async (credential) => {
     const app = createApp();
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     const token = auth.issueSessionToken();
     const server = app.listen(0, '127.0.0.1');
     await new Promise<void>((resolve) => server.on('listening', resolve));
@@ -677,7 +702,7 @@ describe('active stream revocation', () => {
 
 describe('durable logout', () => {
   it('reports failed persistence and allows retrying the revocation', async () => {
-    const auth = await import('../../src/auth.js');
+    const auth = await import('../../src/auth/index.js');
     const file = path.join(stateDir, 'durable-session-tokens.json');
     await auth.loadSessionTokens(file);
     const token = auth.issueSessionToken();
@@ -697,7 +722,7 @@ describe('durable logout', () => {
       await rm(file, { recursive: true });
       expect((await request(app).post('/api/auth/logout').set('Authorization', header)).status).toBe(200);
       vi.resetModules();
-      const restarted = await import('../../src/auth.js');
+      const restarted = await import('../../src/auth/index.js');
       await restarted.loadSessionTokens(file);
       expect(restarted.isValidToken(token)).toBe(false);
     } finally { error.mockRestore(); }
@@ -717,7 +742,7 @@ describe('logout write authorization', () => {
       } };
     });
     try {
-      const auth = await import('../../src/auth.js');
+      const auth = await import('../../src/auth/index.js');
       await auth.loadSessionTokens(path.join(stateDir, 'anonymous-logout.json'));
       const token = auth.issueSessionToken();
       await auth.__sessionTokensWrittenForTests();

@@ -1,0 +1,40 @@
+
+  [34mdef[39m [33mfibonacci[39m(n):
+      [31m"""Return the first n Fibonacci numbers."""[39m
+      seq = []
+      a, b = [32m0[39m, [32m1[39m
+      [34mfor[39m _ [34min[39m [36mrange[39m(n):
+          seq.append(a)
+          a, b = b, a + b
+      [34mreturn[39m seq
+
+
+  [34mdef[39m [33mis_prime[39m(num):
+      [31m"""Check whether a number is prime."""[39m
+      [34mif[39m num < [32m2[39m:
+          [34mreturn[39m [34mFalse[39m
+      [34mfor[39m i [34min[39m [36mrange[39m([32m2[39m, [36mint[39m(num ** [32m0.5[39m) + [32m1[39m):
+          [34mif[39m num % i == [32m0[39m:
+              [34mreturn[39m [34mFalse[39m
+      [34mreturn[39m [34mTrue[39m
+
+
+  [34mdef[39m [33mmain[39m():
+      fibs = fibonacci([32m10[39m)
+      primes = [x [34mfor[39m x [34min[39m [36mrange[39m([32m1[39m, [32m31[39m) [34mif[39m is_prime(x)]
+      [36mprint[39m([31m"Fibonacci:"[39m, fibs)
+      [36mprint[39m([31m"Primes:"[39m, primes)
+
+
+  [34mif[39m __name__ == [31m"__main__"[39m:
+      main()
+
+  [1m總結[0m
+
+  這次的回覆依序完成了三個步驟。首先，我使用 Bash 工具執行了 [38;5;153mseq 1 30[39m，得到從 1 到 30
+  的完整數列，這個指令常用於產生連續的測試資料或迴圈索引，輸出每行一個數字，方便後續以管線處理。接著，我執行了 [38;5;153mls -la /[39m，檢視這台
+
+[38;5;244m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;246m❯ [39m
+[38;5;244m─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle) · esc to interrupt[39m

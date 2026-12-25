@@ -1,8 +1,13 @@
 import { execFile } from 'node:child_process';
-import { childEnv } from '../child-env.js';
+import { childEnv } from '../programs/child-env.js';
 
 // The one place the API runs git: the project files and git view, all
-// read-only, and a delegation's worktree (worktree.ts, the only writes).
+// read-only, a new project's repository (init.ts), a delegation's worktree (worktree.ts), a parked ticket
+// worktree's branch pushed (landing.ts pushBranch), what an ended ticket's
+// worktree left uncommitted committed on its branch (worktree.ts
+// commitLeftovers), and the turn snapshots
+// (turn-changes/snapshots.ts: objects and refs/hestia/ only, never the work
+// tree, index or a branch).
 // Every call:
 // - takes no optional locks, so it never fights the CLI working in the same
 //   repo for index.lock;
@@ -37,10 +42,10 @@ export class GitError extends Error {
   }
 }
 
-function gitEnv(): NodeJS.ProcessEnv {
+function gitEnv(indexFile?: string): NodeJS.ProcessEnv {
   const env = childEnv();
   for (const name of REDIRECTING_ENV) delete env[name];
-  return { ...env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' };
+  return { ...env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', ...(indexFile ? { GIT_INDEX_FILE: indexFile } : {}) };
 }
 
 let running = 0;
@@ -64,6 +69,10 @@ export type GitRunOptions = {
   // Longer than the default for a command that writes a whole checkout
   // (git worktree add).
   timeoutMs?: number;
+  // An index of the caller's own (a temporary copy), never the repo's: the
+  // turn snapshots (turn-changes/snapshots.ts) stage the work tree into it
+  // so the checkout's real index is left alone.
+  indexFile?: string;
 };
 
 /** Runs `git <args>` in `cwd` and answers its stdout. */
@@ -83,7 +92,7 @@ async function run(cwd: string, args: string[], options: GitRunOptions): Promise
       const globals = options.literalPathspecs === false ? GLOBAL_ARGS.filter((arg) => arg !== '--literal-pathspecs') : GLOBAL_ARGS;
       let inputError: NodeJS.ErrnoException | null = null;
       const child = execFile('git', [...globals, ...args], {
-        cwd, env: gitEnv(), timeout: options.timeoutMs ?? TIMEOUT_MS, maxBuffer: MAX_BUFFER, encoding: 'buffer',
+        cwd, env: gitEnv(options.indexFile), timeout: options.timeoutMs ?? TIMEOUT_MS, maxBuffer: MAX_BUFFER, encoding: 'buffer',
       }, (error, stdout, stderr) => {
         if (!error) {
           if (inputError) { reject(toGitError(inputError, '')); return; }

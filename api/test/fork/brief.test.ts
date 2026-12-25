@@ -48,7 +48,7 @@ describe('a branch line\'s brief', () => {
   it('points at the upstream instead of copying it: one cut quote, and where to read', () => {
     const brief = formatForkBrief(input());
     expect(brief).not.toContain(EARLIER);
-    expect(brief).toContain('hestia conversation show --upstream');
+    expect(brief).toContain('hestia agent read --upstream');
     expect(brief).toContain('/state/dialogue/h/claude/hestia-main/c1.jsonl');
     expect(brief).toContain('/home/u/.claude/projects/p/abc.jsonl');
     expect(brief).toContain('c1.recap.json');
@@ -77,9 +77,19 @@ describe('a branch line\'s brief', () => {
     expect(shared).toContain('SQLite 資料庫，不建議直接讀');
   });
 
+  it('works in a folder asked for (a ticket\'s workspace) without calling it the main line\'s', () => {
+    const folder = '/work/hestia-ticket-ab12';
+    const brief = formatForkBrief(input({
+      fork: { ...fork, folder, workspace: { isolation: 'shared', repoRoot: '/work/hestia', path: folder, worktree: null, branch: null, baseCommit: 'base0001' } },
+    }));
+    expect(brief).toContain(`\`${folder}\`（指定給這條支線的資料夾`);
+    expect(brief).toContain('只在這個資料夾目前的 branch 上 commit');
+    expect(brief).not.toContain('和主線共用同一個資料夾');
+  });
+
   it('adds to a continuity handoff that the tmux is a branch line', () => {
     const addendum = formatForkAddendum({ ...fork, briefFile: '/work/hestia-fork-f1f1f1f1/api/.hestia/forks/f1f1f1f1/brief.md' } as Fork);
     expect(addendum).toContain('這是一條支線');
-    expect(addendum).toContain('hestia conversation show --upstream');
+    expect(addendum).toContain('hestia agent read --upstream');
   });
 });

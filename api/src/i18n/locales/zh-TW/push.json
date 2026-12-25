@@ -1,4 +1,15 @@
 {
-  "push.session.awaitingApproval": "{cli} 在等你確認",
-  "push.session.replied": "{cli} 回覆完成"
+  "push.device.added": "已配對的裝置加了一台新裝置：{device}",
+  "push.device.addedBy": "{by} 加了一台新裝置：{device}",
+  "push.device.addedByUnnamed": "{by} 加了一台新裝置",
+  "push.device.addedUnnamed": "已配對的裝置加了一台新裝置",
+  "push.reminder.approval": "有工作在等你確認",
+  "push.reminder.attention": "有事情在等你",
+  "push.reminder.finished": "有回覆完成了",
+  "push.reminder.limit": "有工作碰到額度上限",
+  "push.reminder.stalled": "有工作一段時間沒有進展",
+  "push.reminder.title": "Hestia",
+  "push.session.awaitingApproval": "{cli} 等你回覆",
+  "push.session.replied": "{cli} 做完了",
+  "push.session.stalled": "{cli} 卡住了：一段時間沒有進展"
 }

@@ -1,0 +1,44 @@
+{
+  "cli": "claude",
+  "version": "2.1.322",
+  "captured": "2026-11-14",
+  "note": "Claude Code started in a tmux pane (TMUX_PANE %97 for every hook), /clear typed into it, then /exit. Paths redacted. SessionEnd reason 'clear' on the old id, then SessionStart source 'clear' on the new id.",
+  "pane": "%97",
+  "inputs": [
+    {
+      "session_id": "fe8d65fe-ada1-4abc-80af-c51a9da5366b",
+      "transcript_path": "/redacted/.claude/projects/redacted/fe8d65fe-ada1-4abc-80af-c51a9da5366b.jsonl",
+      "cwd": "/redacted/project",
+      "scratchpad_dir": "/redacted/scratchpad/fe8d65fe-ada1-4abc-80af-c51a9da5366b/scratchpad",
+      "hook_event_name": "SessionStart",
+      "source": "startup",
+      "model": "claude-opus-5-5"
+    },
+    {
+      "session_id": "fe8d65fe-ada1-4abc-80af-c51a9da5366b",
+      "transcript_path": "/redacted/.claude/projects/redacted/fe8d65fe-ada1-4abc-80af-c51a9da5366b.jsonl",
+      "cwd": "/redacted/project",
+      "scratchpad_dir": "/redacted/scratchpad/fe8d65fe-ada1-4abc-80af-c51a9da5366b/scratchpad",
+      "prompt_id": "7cbfb8df-b84f-4ba6-9a8c-0d0bf4f5d0de",
+      "hook_event_name": "SessionEnd",
+      "reason": "clear"
+    },
+    {
+      "session_id": "ce16dd9a-ad81-48bb-9590-87246dbc2929",
+      "transcript_path": "/redacted/.claude/projects/redacted/ce16dd9a-ad81-48bb-9590-87246dbc2929.jsonl",
+      "cwd": "/redacted/project",
+      "scratchpad_dir": "/redacted/scratchpad/ce16dd9a-ad81-48bb-9590-87246dbc2929/scratchpad",
+      "hook_event_name": "SessionStart",
+      "source": "clear"
+    },
+    {
+      "session_id": "ce16dd9a-ad81-48bb-9590-87246dbc2929",
+      "transcript_path": "/redacted/.claude/projects/redacted/ce16dd9a-ad81-48bb-9590-87246dbc2929.jsonl",
+      "cwd": "/redacted/project",
+      "scratchpad_dir": "/redacted/scratchpad/ce16dd9a-ad81-48bb-9590-87246dbc2929/scratchpad",
+      "prompt_id": "b5f990b7-0924-4e41-bd47-7d3e2f706ec8",
+      "hook_event_name": "SessionEnd",
+      "reason": "prompt_input_exit"
+    }
+  ]
+}

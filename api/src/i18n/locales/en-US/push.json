@@ -1,4 +1,15 @@
 {
-  "push.session.awaitingApproval": "{cli} is waiting for your confirmation",
-  "push.session.replied": "{cli} finished replying"
+  "push.device.added": "A paired device added a device: {device}",
+  "push.device.addedBy": "{by} added a device: {device}",
+  "push.device.addedByUnnamed": "{by} added a device",
+  "push.device.addedUnnamed": "A paired device added a device",
+  "push.reminder.approval": "Something is waiting for your confirmation",
+  "push.reminder.attention": "Something needs you",
+  "push.reminder.finished": "A reply is ready",
+  "push.reminder.limit": "Something hit a usage limit",
+  "push.reminder.stalled": "Something has been quiet for a while",
+  "push.reminder.title": "Hestia",
+  "push.session.awaitingApproval": "{cli} is waiting for you",
+  "push.session.replied": "{cli} is done",
+  "push.session.stalled": "{cli} is stuck: no progress for a while"
 }

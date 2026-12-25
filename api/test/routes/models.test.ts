@@ -1,20 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../../src/server.js';
-import { issueSessionToken } from '../../src/auth.js';
+import { issueSessionToken } from '../../src/auth/index.js';
 import { clearModelLists } from '../../src/routes/models.js';
-import type { LaunchProfileSnapshot, ManagedSession } from '../../src/types.js';
+import type { LaunchProfileSnapshot, ManagedSession } from '../../src/records/types.js';
 
-vi.mock('../../src/tmux.js', () => ({
-  sendText: vi.fn(async () => {}),
+vi.mock('../../src/multiplexer/index.js', () => ({
+  submitText: vi.fn(async () => {}),
   typeText: vi.fn(async () => {}),
   sendKey: vi.fn(async () => {}),
-  capturePane: vi.fn(async () => ''),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+  readScreen: vi.fn(async () => ''),
+  listSessionNames: vi.fn(async () => [] as string[]),
   CONTROL_KEYS: ['Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab', 'C-c'],
 }));
 
-vi.mock('../../src/registry.js', () => ({
+vi.mock('../../src/registry/index.js', () => ({
   getSession: vi.fn(),
   listSessions: vi.fn(),
   updateSession: vi.fn(),
@@ -22,8 +22,8 @@ vi.mock('../../src/registry.js', () => ({
   reconcile: vi.fn(async () => {}),
 }));
 
-const registry = await import('../../src/registry.js');
-const tmuxCli = await import('../../src/tmux.js');
+const registry = await import('../../src/registry/index.js');
+const multiplexer = await import('../../src/multiplexer/index.js');
 
 const PROFILE: LaunchProfileSnapshot = {
   id: 'native:claude', provider: 'claude', runtimeId: 'claude-code', source: 'native',
@@ -75,14 +75,14 @@ describe('POST /api/sessions/:id/model', () => {
     const session = makeSession();
     vi.mocked(registry.getSession).mockResolvedValue(session);
     let typed = false;
-    vi.mocked(tmuxCli.sendText).mockImplementation(async () => { typed = true; });
-    vi.mocked(tmuxCli.capturePane).mockImplementation(async () => typed
+    vi.mocked(multiplexer.submitText).mockImplementation(async () => { typed = true; });
+    vi.mocked(multiplexer.readScreen).mockImplementation(async () => typed
       ? '❯ /model sonnet\n  ⎿  Set model to Sonnet 5 and saved as your default for new sessions\n❯ \n'
       : '❯ \n');
     const res = await request(createApp()).post('/api/sessions/sess-1/model').set('Authorization', auth).send({ model: 'sonnet' });
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ model: 'sonnet', label: 'Sonnet 5', effort: null });
-    expect(tmuxCli.sendText).toHaveBeenCalledWith('hestia-sess-1', '/model sonnet');
+    expect(multiplexer.submitText).toHaveBeenCalledWith('hestia-sess-1', '/model sonnet');
     expect(registry.updateConversation).toHaveBeenCalledWith('sess-1', 'conversation-1', { model: expect.objectContaining({ model: 'sonnet', label: 'Sonnet 5' }) });
   });
 
@@ -91,7 +91,7 @@ describe('POST /api/sessions/:id/model', () => {
     const res = await request(createApp()).post('/api/sessions/sess-1/model').set('Authorization', auth).send({ model: 'sonnet' });
     expect(res.status).toBe(409);
     expect(res.body.code).toBe('cli_busy');
-    expect(tmuxCli.sendText).not.toHaveBeenCalled();
+    expect(multiplexer.submitText).not.toHaveBeenCalled();
   });
 
   it('refuses a model that is not listed', async () => {
@@ -99,14 +99,14 @@ describe('POST /api/sessions/:id/model', () => {
     const res = await request(createApp()).post('/api/sessions/sess-1/model').set('Authorization', auth).send({ model: 'claude-9' });
     expect(res.status).toBe(400);
     expect(res.body.code).toBe('model_unknown');
-    expect(tmuxCli.sendText).not.toHaveBeenCalled();
+    expect(multiplexer.submitText).not.toHaveBeenCalled();
   });
 
   it('passes on a refusal from the CLI', async () => {
     vi.mocked(registry.getSession).mockResolvedValue(makeSession());
     let typed = false;
-    vi.mocked(tmuxCli.sendText).mockImplementation(async () => { typed = true; });
-    vi.mocked(tmuxCli.capturePane).mockImplementation(async () => typed ? "❯ /model fable\n  ⎿  Model 'fable' not found\n" : '❯ \n');
+    vi.mocked(multiplexer.submitText).mockImplementation(async () => { typed = true; });
+    vi.mocked(multiplexer.readScreen).mockImplementation(async () => typed ? "❯ /model fable\n  ⎿  Model 'fable' not found\n" : '❯ \n');
     const res = await request(createApp()).post('/api/sessions/sess-1/model').set('Authorization', auth).send({ model: 'fable' });
     expect(res.status).toBe(409);
     expect(res.body.code).toBe('model_rejected');

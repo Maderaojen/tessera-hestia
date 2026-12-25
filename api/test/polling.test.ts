@@ -3,31 +3,41 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type PendingInteraction, type Turn } from '../src/types.js';
-import { toPublicManagedSession } from '../src/session-dto.js';
+import { type PendingInteraction, type Turn } from '../src/records/types.js';
+import { toPublicManagedSession } from '../src/session-dto/index.js';
 import type { CapabilityResult, TranscriptLookupResult } from '../src/providers/types.js';
 import { readClaudeInteraction } from '../src/providers/claude-interaction.js';
-import { POLL_INTERVAL_MS, RUNTIME_DEAD_STABILITY_MS, RUNTIME_STARTUP_GRACE_MS, RUNTIME_IDENTITY_WARN_AFTER_MS, TRANSCRIPT_NOT_FOUND_GRACE_MS } from '../src/config.js';
+import { POLL_IDLE_MAX_MS, POLL_INTERVAL_MS, RUNTIME_DEAD_STABILITY_MS, RUNTIME_STARTUP_GIVE_UP_MS, RUNTIME_STARTUP_GRACE_MS, RUNTIME_IDENTITY_WARN_AFTER_MS, TRANSCRIPT_NOT_FOUND_GRACE_MS } from '../src/config.js';
 import { recordSend } from '../src/sync/delivery.js';
 import { diffTurns, keepsEveryPart, revisedTurns, selectNewTurns } from '../src/sync/turns.js';
 
-const getPaneLiveness = vi.fn<() => Promise<'alive' | 'dead' | 'unknown'>>();
+const sessionLiveness = vi.fn<() => Promise<'alive' | 'dead' | 'unknown'>>();
 const sessionExists = vi.fn<() => Promise<boolean>>();
-const capturePane = vi.fn<() => Promise<string>>();
-const getPaneRuntimePid = vi.fn<() => Promise<number | null>>();
+const readScreen = vi.fn<() => Promise<string>>();
+const runtimePid = vi.fn<() => Promise<number | null>>();
+const sendEditKeys = vi.fn<() => Promise<void>>();
+// When each pane last printed (tmux's window activity, whole seconds), by tmux name; unset: a fixed long-ago second.
+const paneActivity = new Map<string, number>();
+const screenActivity = vi.fn(async (name: string) => paneActivity.get(name) ?? 1_000);
 // Which tmux sessions exist; by default every one the registry records.
-const listManagedSessionNames = vi.fn<(alsoOwned?: ReadonlySet<string>) => Promise<string[]>>();
-vi.mock('../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  sendCommandLine: vi.fn(async () => {}),
-  sendText: vi.fn(async () => {}),
+const listSessionNames = vi.fn<(alsoOwned?: ReadonlySet<string>) => Promise<string[]>>();
+vi.mock('../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  runCommandLine: vi.fn(async () => {}),
+  submitText: vi.fn(async () => {}),
   sendKey: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: (...args: unknown[]) => listManagedSessionNames(...(args as [ReadonlySet<string>?])),
-  getPaneLiveness: (...args: unknown[]) => getPaneLiveness(...(args as [])),
-  getPaneRuntimePid: (...args: unknown[]) => getPaneRuntimePid(...(args as [])),
+  sendEditKeys: (...args: unknown[]) => sendEditKeys(...(args as [])),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: (...args: unknown[]) => listSessionNames(...(args as [ReadonlySet<string>?])),
+  // A session the list misses: tmux confirms it gone (reconcileWithTmux).
+  sessionPresence: async () => 'gone',
+  sessionLiveness: (...args: unknown[]) => sessionLiveness(...(args as [])),
+  runtimePid: (...args: unknown[]) => runtimePid(...(args as [])),
   sessionExists: (...args: unknown[]) => sessionExists(...(args as [])),
-  capturePane: (...args: unknown[]) => capturePane(...(args as [])),
+  readScreen: (...args: unknown[]) => readScreen(...(args as [])),
+  screenActivity: (name: string) => screenActivity(name),
+  // The launch line's end mark: by default the line ran and returned.
+  commandLineEnded: vi.fn(async () => true),
 }));
 
 const findPendingInteraction = vi.fn<() => Promise<CapabilityResult<PendingInteraction | null>>>();
@@ -36,7 +46,15 @@ const parseMessages = vi.fn<() => Promise<{ role: 'user' | 'assistant'; text: st
 const locateSessionFile = vi.fn<() => Promise<TranscriptLookupResult>>();
 const isTurnComplete = vi.fn<() => Promise<CapabilityResult<boolean>>>();
 const parseCompactionSummaryTimes = vi.fn<() => Promise<string[]>>();
+const parseLocalCommandEnds = vi.fn<() => Promise<{ command: string | null; at: string }[]>>();
 const openTurnAtEnd = vi.fn<() => Promise<import('../src/providers/types.js').OpenTurn | null>>();
+// Codex-like: when the CLI started each turn (TranscriptAdapter.parseTurnStarts),
+// and the driver's input-box reading (RuntimeDriver.readInputReady). Opt-in.
+let turnStartReading = false;
+const parseTurnStarts = vi.fn<() => Promise<string[]>>();
+let inputReadyReading = false;
+const readInputReady = vi.fn<(pane: string) => boolean>();
+let unrecordedBangCommands = false;
 // Pane reading is opt-in per test: most tests exercise the transcript-only
 // behavior, which is also what an adapter without pane reading gets.
 let paneReading = false;
@@ -44,10 +62,13 @@ let continuationSupported = true;
 // Within pane reading, whether the adapter can also recognize an idle pane
 // (Claude can; this lets a test model one that can't).
 let paneIdleReading = true;
+// The Claude driver's input-box reading (providers/claude-input-box.ts), opt-in.
+let inputBoxReading = false;
 const paneShowsPermissionPrompt = vi.fn<(pane: string) => boolean>();
 const paneShowsBusy = vi.fn<(pane: string) => boolean>();
 const followContinuation = vi.fn<(file: string) => Promise<{ file: string; providerSessionId: string } | null>>();
 const paneShowsIdle = vi.fn<(pane: string) => boolean>();
+const paneShowsUnrecognizedPrompt = vi.fn<(pane: string) => boolean>();
 // One fake transcript adapter stands in for every runtime; each test drives
 // it through the mocks above.
 function fakeTranscript() {
@@ -59,6 +80,10 @@ function fakeTranscript() {
     findPendingInteraction: (...args: unknown[]) => findPendingInteraction(...(args as [])),
     isTurnComplete: (...args: unknown[]) => isTurnComplete(...(args as [])),
     parseCompactionSummaryTimes: () => parseCompactionSummaryTimes(),
+    parseLocalCommandEnds: () => parseLocalCommandEnds(),
+    ...(turnStartReading ? { parseTurnStarts: () => parseTurnStarts() } : {}),
+    ...(inputReadyReading ? { readInputReady: (pane: string) => readInputReady(pane) } : {}),
+    ...(unrecordedBangCommands ? { delivery: { bangUnrecorded: true, graceMs: 25_000 } } : {}),
     openTurnAtEnd: () => openTurnAtEnd(),
     ...(continuationSupported ? { followContinuation: (file: string) => followContinuation(file) } : {}),
     ...(paneReading ? {
@@ -66,6 +91,7 @@ function fakeTranscript() {
       paneShowsBusy: (pane: string) => paneShowsBusy(pane),
       ...(paneIdleReading ? { paneShowsIdle: (pane: string) => paneShowsIdle(pane) } : {}),
       readPaneInteraction: readClaudeInteraction,
+      paneShowsUnrecognizedPrompt: (pane: string) => paneShowsUnrecognizedPrompt(pane),
     } : {}),
   };
 }
@@ -73,15 +99,18 @@ function fakeTranscript() {
 type IdentityObservation = import('../src/runtimes/types.js').IdentityObservation;
 const observeIdentity = vi.fn<(input: { pid: number; profile: { home?: string } }) => Promise<IdentityObservation>>();
 vi.mock('../src/runtimes/index.js', async () => {
-  const { readAgyStartupPrompt } = await vi.importActual<typeof import('../src/runtimes/agy.js')>('../src/runtimes/agy.js');
-  const { readCodexStartupPrompt, readCodexResumeConflict } = await vi.importActual<typeof import('../src/runtimes/codex-cli.js')>('../src/runtimes/codex-cli.js');
+  const { agyLaunchScreens } = await vi.importActual<typeof import('../src/runtimes/agy.js')>('../src/runtimes/agy.js');
+  const { codexLaunchScreens } = await vi.importActual<typeof import('../src/runtimes/codex-cli.js')>('../src/runtimes/codex-cli.js');
+  const { readClaudeExitConfirm } = await vi.importActual<typeof import('../src/runtimes/claude-exit-menu.js')>('../src/runtimes/claude-exit-menu.js');
+  const { claudeReplyDraft } = await vi.importActual<typeof import('../src/runtimes/claude-draft.js')>('../src/runtimes/claude-draft.js');
+  const inputBox = await vi.importActual<typeof import('../src/providers/claude-input-box.js')>('../src/providers/claude-input-box.js');
   const providerForRuntime = (runtimeId: string) => runtimeId === 'claude-code' ? 'claude' : runtimeId === 'codex-cli' ? 'codex' : 'gemini';
   // The real catalog helpers (e.g. which provider has a usage source, read by
   // the session DTO); only the drivers polling calls are faked.
   const actual = await vi.importActual<typeof import('../src/runtimes/index.js')>('../src/runtimes/index.js');
   return {
     ...actual,
-    runtimeForProvider: (provider: string) => provider === 'claude' ? 'claude-code' : provider === 'codex' ? 'codex-cli' : 'gemini-cli',
+    runtimeForProvider: (provider: string) => provider === 'claude' ? 'claude-code' : provider === 'codex' ? 'codex-cli' : 'legacy-unknown',
     getRuntimeDriver: (runtimeId: string) => ({
       ...fakeTranscript(),
       provider: providerForRuntime(runtimeId),
@@ -90,12 +119,21 @@ vi.mock('../src/runtimes/index.js', async () => {
       identity: runtimeId === 'codex-cli'
         ? { kind: 'observed_after_start', observe: (input: { pid: number; profile: { home?: string } }) => observeIdentity(input) }
         : { kind: 'pinned_at_launch' },
-      ...(runtimeId === 'agy' ? { readStartupPrompt: readAgyStartupPrompt } : {}),
-      ...(runtimeId === 'codex-cli' ? { readStartupPrompt: readCodexStartupPrompt } : {}),
+      ...(runtimeId === 'agy' ? { launchScreens: agyLaunchScreens } : {}),
+      // Trust, update screens and the resume conflict, as the real driver.
+      ...(runtimeId === 'codex-cli' ? { launchScreens: codexLaunchScreens } : {}),
       // As the real drivers: Claude Code and Codex reopen a conversation in place.
       resume: runtimeId === 'claude-code' || runtimeId === 'codex-cli' ? { kind: 'in_place' } : { kind: 'unsupported', reason: 'not validated' },
-      ...(runtimeId === 'codex-cli' ? { resumeConflict: { detect: readCodexResumeConflict, dismissKey: 'Escape' } } : {}),
+      // As the real Claude driver: its question on exit while background work runs.
+      ...(runtimeId === 'claude-code' ? { exitConfirm: { read: readClaudeExitConfirm, cancelKey: 'Escape' } } : {}),
+      // As the real Claude driver, with pane reading: the reply being written.
+      ...(runtimeId === 'claude-code' && paneReading ? { replyDraft: claudeReplyDraft } : {}),
+      ...(runtimeId === 'claude-code' && inputBoxReading
+        ? { inputBox: { read: inputBox.readClaudeInputText, holdsCancelled: inputBox.cancelledTextInBox, clearKeys: inputBox.claudeClearInputKeys } }
+        : {}),
       buildResume: (providerSessionId: string) => ({ argv: [runtimeId, '--resume', providerSessionId], providerSessionId }),
+      // As the real Claude driver (the session DTO's offers read it).
+      buildExitPlan: () => runtimeId === 'claude-code' ? { status: 'supported', kind: 'text', text: '/exit' } : { status: 'unsupported' },
     }),
   };
 });
@@ -103,7 +141,7 @@ vi.mock('../src/runtimes/index.js', async () => {
 const pendingResult = (value: PendingInteraction | null = null) => ({ status: 'supported' as const, value });
 const completionResult = (value = true) => ({ status: 'supported' as const, value });
 
-vi.mock('../src/dialogue-store.js', () => ({
+vi.mock('../src/dialogue/store.js', () => ({
   upsertTurn: vi.fn(async () => {}),
 }));
 
@@ -116,6 +154,9 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     stat: vi.fn(async (file: string) => {
+      // Hestia's own state (the CLI hooks' files, cli-events/) is real.
+      const state = process.env.HESTIA_STATE_DIR;
+      if (state && file.startsWith(state)) return actual.stat(file);
       if (statFails || missingFiles.has(file)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
       return { mtimeMs: statMtime, size: statMtime };
     }),
@@ -123,8 +164,9 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 });
 
 let stateDir: string;
-let registry: typeof import('../src/registry.js');
-let polling: typeof import('../src/polling.js');
+let registry: typeof import('../src/registry/index.js');
+let polling: typeof import('../src/polling/index.js');
+let stopImport: typeof import('../src/sync/stopImport.js');
 
 beforeEach(async () => {
   vi.resetModules();
@@ -134,38 +176,52 @@ beforeEach(async () => {
   parseMessages.mockResolvedValue([]);
   parseCompactionSummaryTimes.mockReset();
   parseCompactionSummaryTimes.mockResolvedValue([]);
+  parseLocalCommandEnds.mockReset();
+  parseLocalCommandEnds.mockResolvedValue([]);
+  turnStartReading = false;
+  parseTurnStarts.mockReset();
+  parseTurnStarts.mockResolvedValue([]);
+  inputReadyReading = false;
+  readInputReady.mockReset();
+  unrecordedBangCommands = false;
   openTurnAtEnd.mockReset();
   openTurnAtEnd.mockResolvedValue(null);
-  getPaneLiveness.mockReset();
+  sessionLiveness.mockReset();
   sessionExists.mockReset();
   sessionExists.mockResolvedValue(true);
   isTurnComplete.mockReset();
   isTurnComplete.mockResolvedValue(completionResult()); // most tests aren't exercising the mid-turn gate itself
   // Safe default for every test that does not exercise liveness.
-  getPaneLiveness.mockResolvedValue('unknown');
-  getPaneRuntimePid.mockReset();
-  getPaneRuntimePid.mockResolvedValue(null);
-  listManagedSessionNames.mockReset();
-  listManagedSessionNames.mockImplementation(async (alsoOwned) => [...(alsoOwned ?? [])]);
+  sessionLiveness.mockResolvedValue('unknown');
+  runtimePid.mockReset();
+  runtimePid.mockResolvedValue(null);
+  listSessionNames.mockReset();
+  listSessionNames.mockImplementation(async (alsoOwned) => [...(alsoOwned ?? [])]);
   observeIdentity.mockReset();
   locateSessionFile.mockReset();
   paneReading = false;
+  inputBoxReading = false;
+  sendEditKeys.mockReset();
+  sendEditKeys.mockResolvedValue(undefined);
   continuationSupported = true;
-  capturePane.mockReset();
+  readScreen.mockReset();
   followContinuation.mockReset();
   followContinuation.mockResolvedValue(null);
-  capturePane.mockResolvedValue('');
+  readScreen.mockResolvedValue('');
   paneShowsPermissionPrompt.mockReset();
   paneShowsBusy.mockReset();
   paneIdleReading = true;
   paneShowsIdle.mockReset();
+  paneShowsUnrecognizedPrompt.mockReset();
   statMtime = 1;
   statFails = false;
   missingFiles.clear();
+  paneActivity.clear();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-polling-test-'));
   process.env.HESTIA_STATE_DIR = stateDir;
-  registry = await import('../src/registry.js');
-  polling = await import('../src/polling.js');
+  registry = await import('../src/registry/index.js');
+  polling = await import('../src/polling/index.js');
+  stopImport = await import('../src/sync/stopImport.js');
 });
 
 afterEach(async () => {
@@ -212,31 +268,16 @@ describe('polling.tick — explicit Claude resume recovery', () => {
       transcript: { state: 'resolved', file: `/private/claude/projects/proj/${sessionId}.jsonl`, identity: 'pinned_id' },
       turns: [existingTurn],
     });
-    await registry.updateSession(session.id, { status: 'dead' });
-    await registry.beginPendingResume(session.id, { attemptId: 'resume-attempt', conversationId, startedAt });
+    // A recovery claimed before 2026-12-13 (none is made now), still in flight.
+    await registry.updateSession(session.id, { status: 'launching', resumePending: { attemptId: 'resume-attempt', conversationId, startedAt } });
     if (simulateRestart) registry.__resetForTests(); // API process restart; only durable state remains
     return { id: session.id, conversationId, existingTurn };
   }
 
-  it('does not roll back a resume reservation while its HTTP request owns pre-dispatch', async () => {
-    const { id, conversationId } = await makePendingResume(false);
-    const current = await registry.getSession(id);
-    expect(current?.resumePending?.attemptId).toBe('resume-attempt');
-
-    await polling.tick();
-
-    expect(await registry.getSession(id)).toMatchObject({
-      status: 'launching', activeConversationId: conversationId,
-      resumePending: { attemptId: 'resume-attempt' },
-    });
-    expect(sessionExists).not.toHaveBeenCalled();
-    expect(getPaneLiveness).not.toHaveBeenCalled();
-  });
-
   it('commits an already-running resumed Claude without creating a segment or re-sending a command', async () => {
     const { id, conversationId, existingTurn } = await makePendingResume();
     sessionExists.mockResolvedValueOnce(true);
-    getPaneLiveness.mockResolvedValueOnce('alive');
+    sessionLiveness.mockResolvedValueOnce('alive');
 
     await polling.tick();
 
@@ -255,17 +296,19 @@ describe('polling.tick — explicit Claude resume recovery', () => {
     const recovered = await registry.getSession(id);
     expect(recovered).toMatchObject({ status: 'dead', activeConversationId: conversationId, resumePending: null });
     expect(recovered?.conversations?.[0]?.turns).toEqual([existingTurn]);
-    expect(getPaneLiveness).not.toHaveBeenCalled();
+    expect(sessionLiveness).not.toHaveBeenCalled();
   });
 
-  it('survives an API restart before Claude execs, then rolls back only after grace and stable dead liveness', async () => {
+  it('survives an API restart before Claude execs, and with no sign its line ran rolls back only after the give-up time and stable dead liveness', async () => {
     vi.useFakeTimers();
     try {
       const startedAt = new Date().toISOString();
       const startMs = Date.parse(startedAt);
       const { id, conversationId, existingTurn } = await makePendingResume(true, startedAt);
       sessionExists.mockResolvedValue(true);
-      getPaneLiveness.mockResolvedValue('dead'); // The pane is still at its shell after Enter.
+      sessionLiveness.mockResolvedValue('dead'); // The pane is still at its shell after Enter.
+      const multiplexer = await import('../src/multiplexer/index.js');
+      vi.mocked(multiplexer.commandLineEnded).mockResolvedValue(false); // and nothing says the line ran
 
       await polling.tick();
       expect(await registry.getSession(id)).toMatchObject({
@@ -273,21 +316,28 @@ describe('polling.tick — explicit Claude resume recovery', () => {
         resumePending: { attemptId: 'resume-attempt', startedAt },
       });
 
-      vi.setSystemTime(startMs + RUNTIME_STARTUP_GRACE_MS + 1);
+      // Past the grace a shell with no sign the line ran is a slow host, still waited on.
+      vi.setSystemTime(startMs + RUNTIME_STARTUP_GRACE_MS + RUNTIME_DEAD_STABILITY_MS + 1);
       await polling.tick();
       expect(await registry.getSession(id)).toMatchObject({
         status: 'launching', resumePending: { attemptId: 'resume-attempt' },
       });
 
-      vi.setSystemTime(startMs + RUNTIME_STARTUP_GRACE_MS + RUNTIME_DEAD_STABILITY_MS + 1);
+      vi.setSystemTime(startMs + RUNTIME_STARTUP_GIVE_UP_MS + 1);
+      await polling.tick();
+      expect(await registry.getSession(id)).toMatchObject({
+        status: 'launching', resumePending: { attemptId: 'resume-attempt' },
+      });
+
+      vi.setSystemTime(startMs + RUNTIME_STARTUP_GIVE_UP_MS + RUNTIME_DEAD_STABILITY_MS + 1);
       await polling.tick();
       expect(await registry.getSession(id)).toMatchObject({
         status: 'dead', activeConversationId: conversationId, resumePending: null,
       });
       expect((await registry.getSession(id))?.conversations?.[0]?.turns).toEqual([existingTurn]);
-      const tmuxCli = await import('../src/tmux.js');
-      expect(tmuxCli.sendCommandLine).not.toHaveBeenCalled();
+      expect(multiplexer.runCommandLine).not.toHaveBeenCalled();
     } finally {
+      vi.mocked((await import('../src/multiplexer/index.js')).commandLineEnded).mockResolvedValue(true);
       vi.useRealTimers();
     }
   });
@@ -295,7 +345,7 @@ describe('polling.tick — explicit Claude resume recovery', () => {
   it('keeps an unknown pending resume claimed and never tries to send the resume command again', async () => {
     const { id, conversationId } = await makePendingResume();
     sessionExists.mockResolvedValueOnce(true);
-    getPaneLiveness.mockResolvedValueOnce('unknown');
+    sessionLiveness.mockResolvedValueOnce('unknown');
 
     await polling.tick();
 
@@ -316,7 +366,7 @@ describe('polling.tick — explicit Claude resume recovery', () => {
     const recovered = await registry.getSession(id);
     expect(recovered?.conversations).toHaveLength(1);
     expect(recovered?.conversations?.[0]?.turns).toEqual([oldTurn, newTurn]);
-    const dialogueStore = await import('../src/dialogue-store.js');
+    const dialogueStore = await import('../src/dialogue/store.js');
     expect(dialogueStore.upsertTurn).toHaveBeenCalledTimes(1);
     expect(dialogueStore.upsertTurn).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: recovered?.activeConversationId }), newTurn);
   });
@@ -351,7 +401,7 @@ describe('polling.tick — after a moved transcript was followed by its session 
 
     expect(parseTurns).toHaveBeenCalledWith('/worktree/project/pinned-session.jsonl');
     expect((await registry.getSession(id))?.conversations?.[0]?.turns).toHaveLength(2);
-    const dialogueStore = await import('../src/dialogue-store.js');
+    const dialogueStore = await import('../src/dialogue/store.js');
     expect(dialogueStore.upsertTurn).not.toHaveBeenCalled();
   });
 });
@@ -393,13 +443,13 @@ describe('polling.tick — switching to an earlier conversation in the same tmux
 
   it('resumes the target once the running CLI has exited, reopening it in place instead of adding a segment', async () => {
     const { id, targetId, leavingId, oldTurn } = await beginSwitch();
-    const tmux = await import('../src/tmux.js');
-    getPaneLiveness.mockResolvedValueOnce('dead');
+    const tmux = await import('../src/multiplexer/index.js');
+    sessionLiveness.mockResolvedValueOnce('dead');
     await polling.tick();
-    expect(tmux.sendCommandLine).toHaveBeenCalledTimes(1);
-    expect(tmux.sendCommandLine).toHaveBeenCalledWith(registry.tmuxNameFor(id), ['claude', '--resume', OLD_ID]);
+    expect(tmux.runCommandLine).toHaveBeenCalledTimes(1);
+    expect(tmux.runCommandLine).toHaveBeenCalledWith(registry.tmuxNameFor(id), ['claude', '--resume', OLD_ID]);
 
-    getPaneLiveness.mockResolvedValueOnce('alive');
+    sessionLiveness.mockResolvedValueOnce('alive');
     await polling.tick();
 
     const result = await registry.getSession(id);
@@ -409,7 +459,7 @@ describe('polling.tick — switching to an earlier conversation in the same tmux
     const leaving = result?.conversations?.find((c) => c.id === leavingId);
     expect(target).toMatchObject({ endedAt: null, endReason: null, turns: [oldTurn] });
     expect(leaving).toMatchObject({ endedAt: expect.any(String), endReason: 'relaunch' });
-    expect(tmux.sendCommandLine).toHaveBeenCalledTimes(1);
+    expect(tmux.runCommandLine).toHaveBeenCalledTimes(1);
   });
 
   it('rebinds the session runtime to Claude after switching away from a running Codex, so liveness keeps being checked', async () => {
@@ -434,15 +484,15 @@ describe('polling.tick — switching to an earlier conversation in the same tmux
     });
     registry.releaseClearAttempt(session.id, 'switch-from-codex');
 
-    getPaneLiveness.mockResolvedValueOnce('dead');
+    sessionLiveness.mockResolvedValueOnce('dead');
     await polling.tick();
-    getPaneLiveness.mockResolvedValueOnce('alive');
+    sessionLiveness.mockResolvedValueOnce('alive');
     await polling.tick();
     expect(await registry.getSession(session.id)).toMatchObject({ provider: 'claude', runtimeId: 'claude-code', activeConversationId: targetId });
 
     // The resumed Claude exiting is noticed again (it was silently skipped
     // while the session still said codex-cli).
-    getPaneLiveness.mockResolvedValueOnce('dead');
+    sessionLiveness.mockResolvedValueOnce('dead');
     await polling.tick();
     const ended = await registry.getSession(session.id);
     expect(ended).toMatchObject({ provider: null, activeConversationId: null });
@@ -471,10 +521,10 @@ describe('polling.tick — switching to an earlier conversation in the same tmux
     registry.releaseClearAttempt(session.id, 'switch-from-codex');
     // Like tmux: a pane running claude is only 'alive' to someone looking
     // for claude; looking for codex it is an unknown process.
-    getPaneLiveness.mockResolvedValueOnce('dead');
+    sessionLiveness.mockResolvedValueOnce('dead');
     await polling.tick();
     expect((await registry.getSession(session.id))?.clearPending?.phase).toBe('launching');
-    getPaneLiveness.mockImplementation(async (...args: unknown[]) => {
+    sessionLiveness.mockImplementation(async (...args: unknown[]) => {
       const expected = args[1] as { commands: string[] };
       return expected.commands.includes('claude') ? 'alive' : 'unknown';
     });
@@ -486,39 +536,53 @@ describe('polling.tick — switching to an earlier conversation in the same tmux
 
   it('asks the user (awaiting_force) instead of waiting forever when the old CLI does not exit in time', async () => {
     const { id } = await beginSwitch('waiting_exit', new Date(Date.now() - 60_000).toISOString());
-    const tmux = await import('../src/tmux.js');
-    getPaneLiveness.mockResolvedValue('alive');
+    const tmux = await import('../src/multiplexer/index.js');
+    sessionLiveness.mockResolvedValue('alive');
     await polling.tick();
     expect((await registry.getSession(id))?.clearPending?.phase).toBe('awaiting_force');
     await polling.tick();
-    expect(tmux.sendCommandLine).not.toHaveBeenCalled();
+    expect(tmux.runCommandLine).not.toHaveBeenCalled();
+  });
+
+  it('meeting Claude\'s background-work question: leaves it with Esc at once and asks the user', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { id } = await beginSwitch();
+    const tmux = await import('../src/multiplexer/index.js');
+    sessionLiveness.mockResolvedValue('alive');
+    readScreen.mockResolvedValue(readFileSync(new URL('./fixtures/exit-menus/claude.background-work.2.1.310.txt', import.meta.url), 'utf8'));
+    await polling.tick();
+    const after = await registry.getSession(id);
+    expect(after?.clearPending?.phase).toBe('awaiting_force');
+    expect(after?.lastError).toMatch(/背景工作/);
+    expect(tmux.sendKey).toHaveBeenCalledWith(expect.any(String), 'Escape');
+    expect(tmux.runCommandLine).not.toHaveBeenCalled();
   });
 
   it('keeps waiting (no prompt yet) while the exit is still within its timeout', async () => {
     const { id } = await beginSwitch();
-    getPaneLiveness.mockResolvedValue('alive');
+    sessionLiveness.mockResolvedValue('alive');
     await polling.tick();
     expect((await registry.getSession(id))?.clearPending?.phase).toBe('waiting_exit');
   });
 
   it('launches after the user allowed the forced reset and the pane is back at a shell', async () => {
     const { id } = await beginSwitch('awaiting_force');
-    const tmux = await import('../src/tmux.js');
+    const tmux = await import('../src/multiplexer/index.js');
     await registry.setPendingExitPhase(id, 'switch-attempt', 'awaiting_force', 'waiting_exit');
-    getPaneLiveness.mockResolvedValueOnce('dead');
+    sessionLiveness.mockResolvedValueOnce('dead');
     await polling.tick();
-    expect(tmux.sendCommandLine).toHaveBeenCalledWith(registry.tmuxNameFor(id), ['claude', '--resume', OLD_ID]);
+    expect(tmux.runCommandLine).toHaveBeenCalledWith(registry.tmuxNameFor(id), ['claude', '--resume', OLD_ID]);
   });
 
   it('leaves the target ended and the tmux idle when the resumed Claude never comes up', async () => {
     const { id, targetId, leavingId } = await beginSwitch();
-    getPaneLiveness.mockResolvedValueOnce('dead');
+    sessionLiveness.mockResolvedValueOnce('dead');
     await polling.tick();
     const launching = await registry.getSession(id);
     await registry.updateSession(id, {
       clearPending: { ...launching!.clearPending!, launchStartedAt: new Date(Date.now() - RUNTIME_STARTUP_GRACE_MS - 1000).toISOString() },
     });
-    getPaneLiveness.mockResolvedValue('dead');
+    sessionLiveness.mockResolvedValue('dead');
     await polling.tick();
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + RUNTIME_DEAD_STABILITY_MS + 1000);
     await polling.tick();
@@ -581,12 +645,12 @@ describe('polling.tick — reopening a Codex conversation (identity observed aft
       phase: 'waiting_exit', launchStartedAt: null, exitProvider: 'claude', exitRequestedAt: new Date().toISOString(),
     });
     registry.releaseClearAttempt(session.id, 'switch-to-codex');
-    getPaneLiveness.mockResolvedValueOnce('dead');
+    sessionLiveness.mockResolvedValueOnce('dead');
     await polling.tick(); // the Claude has exited: the resume command goes out
-    const tmux = await import('../src/tmux.js');
-    expect(tmux.sendCommandLine).toHaveBeenCalledWith(registry.tmuxNameFor(session.id), argv);
-    getPaneLiveness.mockResolvedValue('alive');
-    getPaneRuntimePid.mockResolvedValue(4242);
+    const tmux = await import('../src/multiplexer/index.js');
+    expect(tmux.runCommandLine).toHaveBeenCalledWith(registry.tmuxNameFor(session.id), argv);
+    sessionLiveness.mockResolvedValue('alive');
+    runtimePid.mockResolvedValue(4242);
     return { id: session.id, targetId };
   }
 
@@ -606,13 +670,13 @@ describe('polling.tick — reopening a Codex conversation (identity observed aft
   it('leaves the "open in another app" screen with Escape and fails the switch, typing nothing', async () => {
     const { id, targetId } = await switchBackToCodex();
     observeIdentity.mockResolvedValue({ status: 'unobservable', reason: 'holds 0 thread locks (need exactly 1)' });
-    capturePane.mockResolvedValue(CONFLICT);
+    readScreen.mockResolvedValue(CONFLICT);
     await polling.tick();
-    const tmux = await import('../src/tmux.js');
+    const tmux = await import('../src/multiplexer/index.js');
     expect(tmux.sendKey).toHaveBeenCalledWith(registry.tmuxNameFor(id), 'Escape');
-    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(tmux.submitText).not.toHaveBeenCalled();
     const result = await registry.getSession(id);
-    expect(result).toMatchObject({ status: 'idle', provider: null, clearPending: null, lastError: expect.stringContaining('其他地方開啟') });
+    expect(result).toMatchObject({ status: 'idle', provider: null, clearPending: null, lastError: expect.stringContaining('別處開啟') });
     expect(result?.conversations?.find((c) => c.id === targetId)?.turns).toEqual([oldTurn]);
   });
 
@@ -633,11 +697,10 @@ describe('polling.tick — reopening a Codex conversation (identity observed aft
       providerSessionId: THREAD, turns: [oldTurn],
       transcript: { state: 'resolved', file: `/private/codex/sessions/2026/01/01/rollout-x-${THREAD}.jsonl`, identity: 'verified_metadata' },
     }, { providerSessionId: THREAD });
-    await registry.updateSession(session.id, { status: 'dead' });
-    await registry.beginPendingResume(session.id, { attemptId: 'resume-codex', conversationId, startedAt: new Date().toISOString() });
+    await registry.updateSession(session.id, { status: 'launching', resumePending: { attemptId: 'resume-codex', conversationId, startedAt: new Date().toISOString() } });
     registry.__resetForTests();
-    getPaneLiveness.mockResolvedValue('alive');
-    getPaneRuntimePid.mockResolvedValue(4242);
+    sessionLiveness.mockResolvedValue('alive');
+    runtimePid.mockResolvedValue(4242);
 
     observeIdentity.mockResolvedValue({ status: 'pending', reason: 'x' });
     await polling.tick();
@@ -678,8 +741,8 @@ describe('polling.tick — controlled Claude clear restart', () => {
 
   it('hands the decision to the user, without re-sending anything, when the old CLI has not exited in time', async () => {
     const { id } = await beginClear(); // startedAt is long past the exit timeout
-    const tmux = await import('../src/tmux.js');
-    getPaneLiveness.mockResolvedValue('alive');
+    const tmux = await import('../src/multiplexer/index.js');
+    sessionLiveness.mockResolvedValue('alive');
 
     await polling.tick();
     await polling.tick();
@@ -687,38 +750,38 @@ describe('polling.tick — controlled Claude clear restart', () => {
     // e.g. Codex 0.157.1 only interrupts on C-c while it works.
     const waiting = await registry.getSession(id);
     expect(waiting).toMatchObject({ status: 'launching', clearPending: { phase: 'awaiting_force' } });
-    expect(tmux.sendCommandLine).not.toHaveBeenCalled();
-    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(tmux.runCommandLine).not.toHaveBeenCalled();
+    expect(tmux.submitText).not.toHaveBeenCalled();
   });
 
   it('carries on once the old CLI is gone while awaiting the decision (exited by hand, or the pane was force-reset)', async () => {
     const { id } = await beginClear();
-    const tmux = await import('../src/tmux.js');
-    getPaneLiveness.mockResolvedValue('alive');
+    const tmux = await import('../src/multiplexer/index.js');
+    sessionLiveness.mockResolvedValue('alive');
     await polling.tick();
     expect((await registry.getSession(id))?.clearPending?.phase).toBe('awaiting_force');
 
-    getPaneLiveness.mockResolvedValue('dead');
+    sessionLiveness.mockResolvedValue('dead');
     await polling.tick();
     await polling.tick();
-    expect(tmux.sendCommandLine).toHaveBeenCalledTimes(1);
+    expect(tmux.runCommandLine).toHaveBeenCalledTimes(1);
   });
 
   it('waits for the old Claude to exit before launching, then starts a separate segment with the pinned new ID', async () => {
     const { id, oldConversationId, oldTurn } = await beginClear();
-    const tmux = await import('../src/tmux.js');
-    getPaneLiveness.mockResolvedValueOnce('dead');
+    const tmux = await import('../src/multiplexer/index.js');
+    sessionLiveness.mockResolvedValueOnce('dead');
 
     await polling.tick();
 
-    expect(tmux.sendCommandLine).toHaveBeenCalledTimes(1);
-    expect(tmux.sendCommandLine).toHaveBeenCalledWith(registry.tmuxNameFor(id), ['claude', '--session-id', 'b23782f4-715f-4abc-9233-2207319a1234']);
+    expect(tmux.runCommandLine).toHaveBeenCalledTimes(1);
+    expect(tmux.runCommandLine).toHaveBeenCalledWith(registry.tmuxNameFor(id), ['claude', '--session-id', 'b23782f4-715f-4abc-9233-2207319a1234']);
     expect(await registry.getSession(id)).toMatchObject({
       status: 'launching', provider: 'claude', activeConversationId: oldConversationId,
       clearPending: { phase: 'launching' },
     });
 
-    getPaneLiveness.mockResolvedValueOnce('alive');
+    sessionLiveness.mockResolvedValueOnce('alive');
     await polling.tick();
 
     const result = await registry.getSession(id);
@@ -729,25 +792,25 @@ describe('polling.tick — controlled Claude clear restart', () => {
     expect(old).toMatchObject({ endedAt: expect.any(String), endReason: 'clear', turns: [oldTurn] });
     expect(active).toMatchObject({ provider: 'claude', startReason: 'clear', providerSessionId: 'b23782f4-715f-4abc-9233-2207319a1234', turns: [] });
     expect(active?.id).not.toBe(oldConversationId);
-    expect(tmux.sendCommandLine).toHaveBeenCalledTimes(1);
+    expect(tmux.runCommandLine).toHaveBeenCalledTimes(1);
   });
 
   it('never sends the new Claude command while old-pane liveness is unknown or alive', async () => {
     const { id } = await beginClear();
-    const tmux = await import('../src/tmux.js');
-    getPaneLiveness.mockResolvedValueOnce('unknown');
+    const tmux = await import('../src/multiplexer/index.js');
+    sessionLiveness.mockResolvedValueOnce('unknown');
     await polling.tick();
-    expect(tmux.sendCommandLine).not.toHaveBeenCalled();
+    expect(tmux.runCommandLine).not.toHaveBeenCalled();
     expect((await registry.getSession(id))?.clearPending?.phase).not.toBe('launching');
 
-    getPaneLiveness.mockResolvedValueOnce('alive');
+    sessionLiveness.mockResolvedValueOnce('alive');
     await polling.tick();
-    expect(tmux.sendCommandLine).not.toHaveBeenCalled();
+    expect(tmux.runCommandLine).not.toHaveBeenCalled();
   });
 
   it('stops cleanly if the tmux disappears and preserves the original conversation for recovery', async () => {
     const { id, oldConversationId, oldTurn } = await beginClear();
-    const tmux = await import('../src/tmux.js');
+    const tmux = await import('../src/multiplexer/index.js');
     sessionExists.mockResolvedValue(false);
 
     await polling.tick();
@@ -755,22 +818,22 @@ describe('polling.tick — controlled Claude clear restart', () => {
     const result = await registry.getSession(id);
     expect(result).toMatchObject({ status: 'dead', provider: 'claude', activeConversationId: oldConversationId, clearPending: null });
     expect(result?.conversations?.find((conversation) => conversation.id === oldConversationId)?.turns).toEqual([oldTurn]);
-    expect(tmux.sendCommandLine).not.toHaveBeenCalled();
+    expect(tmux.runCommandLine).not.toHaveBeenCalled();
   });
 
   it('reconciles an already-running clear restart after API restart without replaying its launch', async () => {
     const { id, oldConversationId } = await beginClear('launching', '2026-01-02T00:00:00Z');
-    const tmux = await import('../src/tmux.js');
+    const tmux = await import('../src/multiplexer/index.js');
     registry.__resetForTests();
     sessionExists.mockResolvedValue(true);
-    getPaneLiveness.mockResolvedValue('alive');
+    sessionLiveness.mockResolvedValue('alive');
 
     await polling.tick();
 
     const result = await registry.getSession(id);
     expect(result).toMatchObject({ status: 'ready', activeConversationId: expect.any(String), clearPending: null });
     expect(result?.activeConversationId).not.toBe(oldConversationId);
-    expect(tmux.sendCommandLine).not.toHaveBeenCalled();
+    expect(tmux.runCommandLine).not.toHaveBeenCalled();
   });
 
   it('does not replay an uncertain launch after API restart and eventually leaves old history intact on confirmed failure', async () => {
@@ -779,13 +842,13 @@ describe('polling.tick — controlled Claude clear restart', () => {
       const start = new Date().toISOString();
       const startMs = Date.parse(start);
       const { id, oldConversationId, oldTurn } = await beginClear('launching', start);
-      const tmux = await import('../src/tmux.js');
+      const tmux = await import('../src/multiplexer/index.js');
       sessionExists.mockResolvedValue(true);
-      getPaneLiveness.mockResolvedValue('dead');
+      sessionLiveness.mockResolvedValue('dead');
       registry.__resetForTests();
 
       await polling.tick();
-      expect(tmux.sendCommandLine).not.toHaveBeenCalled();
+      expect(tmux.runCommandLine).not.toHaveBeenCalled();
       vi.setSystemTime(startMs + RUNTIME_STARTUP_GRACE_MS + 1);
       await polling.tick();
       vi.setSystemTime(startMs + RUNTIME_STARTUP_GRACE_MS + RUNTIME_DEAD_STABILITY_MS + 1);
@@ -794,7 +857,7 @@ describe('polling.tick — controlled Claude clear restart', () => {
       const result = await registry.getSession(id);
       expect(result).toMatchObject({ provider: null, status: 'idle', activeConversationId: null, clearPending: null });
       expect(result?.conversations?.find((conversation) => conversation.id === oldConversationId)?.turns).toEqual([oldTurn]);
-      expect(tmux.sendCommandLine).not.toHaveBeenCalled();
+      expect(tmux.runCommandLine).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -811,7 +874,7 @@ describe('polling.tick — observed Codex identity', () => {
     });
     await registry.updateSession(session.id, { status: 'ready', turnPhase: 'idle' });
     locateSessionFile.mockResolvedValue({ status: 'pending' });
-    getPaneRuntimePid.mockResolvedValue(4242);
+    runtimePid.mockResolvedValue(4242);
     return { id: session.id, conversationId: launched?.activeConversationId as string };
   }
 
@@ -831,7 +894,7 @@ describe('polling.tick — observed Codex identity', () => {
     // Agy 1.2.12 opens an old, unrelated conversation behind its trust prompt.
     const { id } = await makeUnboundCodex();
     observeIdentity.mockResolvedValue({ status: 'resolved', providerSessionId: CODEX_ID, evidence: 'process_thread_lock' });
-    capturePane.mockResolvedValue('  Trust this folder? Codex can read, edit, and run files here.\n\n› 1. Trust and continue\n  2. Quit\n\n  enter continue · esc quit\n');
+    readScreen.mockResolvedValue('  Trust this folder? Codex can read, edit, and run files here.\n\n› 1. Trust and continue\n  2. Quit\n\n  enter continue · esc quit\n');
 
     await polling.tick();
 
@@ -909,7 +972,7 @@ describe('polling.tick — persisted pending launch recovery', () => {
 
   it('commits the pending provider only after restart recovery confirms it alive', async () => {
     const { id } = await makePendingLaunch();
-    getPaneLiveness.mockResolvedValueOnce('alive');
+    sessionLiveness.mockResolvedValueOnce('alive');
 
     await polling.tick();
 
@@ -923,7 +986,7 @@ describe('polling.tick — persisted pending launch recovery', () => {
     const { id } = await makePendingLaunch();
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
-      getPaneLiveness.mockResolvedValue('dead');
+      sessionLiveness.mockResolvedValue('dead');
       await polling.tick();
       // One dead sample is not enough, even long past the startup grace.
       expect(await registry.getSession(id)).toMatchObject({ status: 'launching', launchPending: expect.any(Object) });
@@ -945,14 +1008,14 @@ describe('polling.tick — persisted pending launch recovery', () => {
       launchProfile: { id: 'native:codex', provider: 'codex', runtimeId: 'codex-cli', source: 'native', home: '/private/codex', delegate: { kind: 'native', executable: 'codex' } },
     });
     registry.releaseLaunchAttempt(session.id, dispatchedAt); // the request finished sending
-    getPaneLiveness.mockResolvedValue('dead');
+    sessionLiveness.mockResolvedValue('dead');
 
     await polling.tick();
     await polling.tick();
 
     expect(await registry.getSession(session.id)).toMatchObject({ status: 'launching', launchPending: expect.any(Object), lastError: null });
 
-    getPaneLiveness.mockResolvedValue('alive');
+    sessionLiveness.mockResolvedValue('alive');
     await polling.tick();
     expect(await registry.getSession(session.id)).toMatchObject({ status: 'ready', provider: 'codex', launchPending: null });
   });
@@ -965,10 +1028,10 @@ describe('polling.tick — persisted pending launch recovery', () => {
       previousStatus: 'idle', previousTurnPhase: 'idle',
       launchProfile: { id: 'native:codex', provider: 'codex', runtimeId: 'codex-cli', source: 'native', home: '/private/codex', delegate: { kind: 'native', executable: 'codex' } },
     });
-    getPaneLiveness.mockResolvedValue('alive');
+    sessionLiveness.mockResolvedValue('alive');
 
     await polling.tick();
-    expect(getPaneLiveness).not.toHaveBeenCalled();
+    expect(sessionLiveness).not.toHaveBeenCalled();
     expect(await registry.getSession(session.id)).toMatchObject({ status: 'launching' });
 
     registry.releaseLaunchAttempt(session.id, dispatchedAt);
@@ -978,7 +1041,7 @@ describe('polling.tick — persisted pending launch recovery', () => {
 
   it('keeps an unknown pending launch persisted without creating a conversation', async () => {
     const { id } = await makePendingLaunch();
-    getPaneLiveness.mockResolvedValueOnce('unknown');
+    sessionLiveness.mockResolvedValueOnce('unknown');
 
     await polling.tick();
 
@@ -1013,7 +1076,7 @@ describe('polling.tick — legacy runtime recovery', () => {
 
   it('attaches an empty runtime_recovery segment only after liveness is alive, keeps legacy turns, then resolves Claude by its pinned ID', async () => {
     const { id, launchedAt, oldTurn } = await makeLegacyRunningSession('claude');
-    getPaneLiveness.mockResolvedValueOnce('unknown').mockResolvedValueOnce('alive');
+    sessionLiveness.mockResolvedValueOnce('unknown').mockResolvedValueOnce('alive');
 
     await polling.tick();
     expect((await registry.getSession(id))?.activeConversationId).toBeNull();
@@ -1037,7 +1100,7 @@ describe('polling.tick — legacy runtime recovery', () => {
     const newTurn: Turn = { index: 2, user: { text: 'after upgrade', at: 'u2' }, assistant: { text: 'new answer', at: 'a2' } };
     parseTurns.mockResolvedValueOnce([oldTurn]).mockResolvedValueOnce([oldTurn, newTurn]);
     await registry.updateSession(id, { status: 'ready', turnPhase: 'replying' });
-    getPaneLiveness.mockResolvedValue('alive');
+    sessionLiveness.mockResolvedValue('alive');
     await polling.tick();
     await polling.tick();
     await polling.tick();
@@ -1051,7 +1114,7 @@ describe('polling.tick — legacy runtime recovery', () => {
 
   it('recovers a pre-feature launching session with no pending snapshot after positive liveness', async () => {
     const { id } = await makeLegacyRunningSession('claude', 'launching');
-    getPaneLiveness.mockResolvedValueOnce('alive');
+    sessionLiveness.mockResolvedValueOnce('alive');
 
     await polling.tick();
 
@@ -1062,7 +1125,7 @@ describe('polling.tick — legacy runtime recovery', () => {
 
   it('clears a pre-feature launching runtime with no pending snapshot when liveness confirms it dead', async () => {
     const { id, oldTurn } = await makeLegacyRunningSession('codex', 'launching');
-    getPaneLiveness.mockResolvedValueOnce('dead');
+    sessionLiveness.mockResolvedValueOnce('dead');
 
     await polling.tick();
 
@@ -1072,7 +1135,7 @@ describe('polling.tick — legacy runtime recovery', () => {
 
   it.each(['codex', 'gemini'] as const)('keeps recovered %s transcript ambiguous instead of importing unrelated history', async (provider) => {
     const { id, oldTurn } = await makeLegacyRunningSession(provider);
-    getPaneLiveness.mockResolvedValue('alive');
+    sessionLiveness.mockResolvedValue('alive');
     await polling.tick();
     await registry.updateSession(id, { status: 'ready', turnPhase: 'replying' });
     locateSessionFile.mockResolvedValue({ status: 'ambiguous' });
@@ -1150,7 +1213,7 @@ describe('polling.tick — pending interaction', () => {
       detectedAt: 't1',
     }));
 
-    const sessionStream = await import('../src/session-stream.js');
+    const sessionStream = await import('../src/streams/session-stream.js');
     let updateCount = 0;
     sessionStream.subscribe(id, (event) => {
       if (event.type === 'update') updateCount++;
@@ -1307,6 +1370,256 @@ describe('polling.tick — a turn opened on the CLI\'s own compaction summary', 
     for (let i = 0; i < 3; i++) await polling.tick();
 
     expect(await registry.getSession(id)).toMatchObject({ status: 'ready', turnPhase: 'replying' });
+  });
+});
+
+// 「slash我是覺得用完之後系統不應該跳出很久沒有回應這件事情。」A slash
+// command the CLI runs itself (/context, /compact, /status …) writes no reply:
+// the turn of such a send used to stay open until the stuck hint showed.
+describe('polling.tick — a slash command the CLI runs itself', () => {
+  const stored: Turn = { index: 1, user: { text: 'q', at: '2026-11-09T09:00:00.000Z' }, assistant: { text: 'a', at: '2026-11-09T09:00:05.000Z' } };
+
+  async function sendSlash(text: string, provider: 'claude' | 'codex' = 'claude'): Promise<{ id: string; sentAt: number }> {
+    const id = await makeWaitingSession(provider);
+    await setTranscript(id, '/fake/session.jsonl', [stored]);
+    const sentAt = Date.now() - 1_000;
+    const conversationId = (await registry.getSession(id))!.activeConversationId!;
+    await registry.updateConversation(id, conversationId, {
+      lastUserMessageAt: new Date(sentAt).toISOString(), lastUserMessageText: text,
+    });
+    findPendingInteraction.mockResolvedValue(pendingResult());
+    isTurnComplete.mockResolvedValue(completionResult(true));
+    parseTurns.mockResolvedValue([stored]);
+    return { id, sentAt };
+  }
+
+  it('a CLI that ends before it took a message leaves it with the user at once; one its transcript has is not kept', async () => {
+    for (const arrived of [false, true]) {
+      const { id, sentAt } = await sendSlash('接著做');
+      const conversationId = (await registry.getSession(id))!.activeConversationId!;
+      const at = new Date(sentAt).toISOString();
+      await registry.updateConversation(id, conversationId, { unconfirmedSends: [{ text: '接著做', at, flagged: false }] });
+      parseMessages.mockResolvedValue(arrived ? [{ role: 'user', text: '接著做', ts: new Date(sentAt + 100).toISOString() }] : []);
+      sessionLiveness.mockResolvedValueOnce('dead');
+      await polling.tick();
+      const after = await registry.getSession(id);
+      expect(after).toMatchObject({ provider: null, activeConversationId: null });
+      if (arrived) expect(after?.queuedSend ?? null).toBeNull();
+      else expect(after?.queuedSend).toMatchObject({ text: '接著做', stage: 'start_failed', reason: 'CLI 還沒收到這則訊息就結束了。' });
+      await registry.updateSession(id, { status: 'dead', queuedSend: null });
+    }
+  });
+
+  it('ends the turn once the CLI wrote the command\'s output, with no stuck hint and no turn added', async () => {
+    const { id, sentAt } = await sendSlash('/context');
+    parseLocalCommandEnds.mockResolvedValue([{ command: '/context', at: new Date(sentAt + 300).toISOString() }]);
+
+    for (let i = 0; i < 3; i++) await polling.tick();
+
+    const session = await registry.getSession(id);
+    expect(session).toMatchObject({ status: 'ready', turnPhase: 'idle', stuckSince: null });
+    expect(session?.turns).toEqual([stored]);
+  });
+
+  it('ends a command sent with arguments by its name', async () => {
+    const { id, sentAt } = await sendSlash('/compact keep the plan');
+    parseLocalCommandEnds.mockResolvedValue([{ command: '/compact', at: new Date(sentAt + 9_000).toISOString() }]);
+
+    for (let i = 0; i < 3; i++) await polling.tick();
+
+    expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'idle' });
+  });
+
+  it('keeps waiting for the reply to a command that prompts the model', async () => {
+    const { id } = await sendSlash('/hi 一號');
+
+    for (let i = 0; i < 3; i++) await polling.tick();
+
+    expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+  });
+
+  it('keeps waiting when the only finished command is an earlier one, or another', async () => {
+    const { id, sentAt } = await sendSlash('/context');
+    parseLocalCommandEnds.mockResolvedValue([
+      { command: '/context', at: new Date(sentAt - 60_000).toISOString() },
+      { command: '/model', at: new Date(sentAt + 300).toISOString() },
+    ]);
+
+    for (let i = 0; i < 3; i++) await polling.tick();
+
+    expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+  });
+
+  it('never ends a plain message on a command\'s output', async () => {
+    const { id, sentAt } = await sendSlash('看一下 /context 的結果');
+    parseLocalCommandEnds.mockResolvedValue([{ command: '/context', at: new Date(sentAt + 300).toISOString() }]);
+
+    for (let i = 0; i < 3; i++) await polling.tick();
+
+    expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+  });
+
+  // Codex 0.167.0 writes nothing to the rollout for /status or a /permissions
+  // menu answered or left with Esc (isolated tmux, 2026-11-14): no turn
+  // starts, and the pane is back at its input box (test/fixtures/slash-commands/codex.*).
+  describe('a command that leaves nothing in the transcript (Codex)', () => {
+    const statusPane = readFileSync(path.join(import.meta.dirname, 'fixtures/slash-commands/codex.status-after.0.167.0.txt'), 'utf8');
+    const menuPane = readFileSync(path.join(import.meta.dirname, 'fixtures/slash-commands/codex.permissions-menu.0.167.0.txt'), 'utf8');
+
+    async function codexSlash(text: string, pane: string) {
+      turnStartReading = true;
+      inputReadyReading = true;
+      readScreen.mockResolvedValue(pane);
+      const { readCodexInputReady } = await vi.importActual<typeof import('../src/runtimes/codex-cli.js')>('../src/runtimes/codex-cli.js');
+      readInputReady.mockImplementation(readCodexInputReady);
+      return sendSlash(text, 'codex');
+    }
+
+    it('ends the turn once the CLI has sat at its input box for a while with no turn started', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const { id } = await codexSlash('/status', statusPane);
+        await polling.tick();
+        await polling.tick();
+        expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+
+        vi.setSystemTime(Date.now() + 6_000);
+        await polling.tick();
+
+        expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'idle', stuckSince: null });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps waiting while its menu is open, and for a command that started a turn', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const menu = await codexSlash('/permissions', menuPane);
+        for (let i = 0; i < 2; i++) await polling.tick();
+        vi.setSystemTime(Date.now() + 6_000);
+        await polling.tick();
+        expect(await registry.getSession(menu.id)).toMatchObject({ turnPhase: 'replying' });
+
+        await registry.updateSession(menu.id, { status: 'dead' });
+        const prompt = await codexSlash('/prompts:review', statusPane);
+        parseTurnStarts.mockResolvedValue([new Date(prompt.sentAt + 200).toISOString()]);
+        for (let i = 0; i < 2; i++) await polling.tick();
+        vi.setSystemTime(Date.now() + 6_000);
+        await polling.tick();
+        expect(await registry.getSession(prompt.id)).toMatchObject({ turnPhase: 'replying' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  // Agy 1.5.23 runs `!` shell commands locally in tmux and writes nothing to
+  // SQLite (verified on `!gh api user` and `!ls`, 2026-12-03): delivery
+  // tracking skips them, stale flags self-heal, and the turn settles once no
+  // turn started and Agy is back at its idle input box.
+  describe('a `!` shell command that leaves nothing in the transcript (Agy)', () => {
+    const idlePane = readFileSync(path.join(import.meta.dirname, 'fixtures/launch-screens/agy/input_ready.1.5.3-after-reply.txt'), 'utf8');
+    const busyPane = readFileSync(path.join(import.meta.dirname, 'fixtures/launch-screens/agy/unknown.1.5.3-busy-streaming.txt'), 'utf8');
+
+    async function agyBang(text: string, pane: string) {
+      turnStartReading = true;
+      inputReadyReading = true;
+      unrecordedBangCommands = true;
+      readScreen.mockResolvedValue(pane);
+      const { readAgyInputReady } = await vi.importActual<typeof import('../src/runtimes/agy.js')>('../src/runtimes/agy.js');
+      readInputReady.mockImplementation(readAgyInputReady);
+      const session = await registry.createSession('/some/project', 'proj-1');
+      await registry.commitConversationLaunch(session.id, {
+        provider: 'gemini', runtimeId: 'agy', providerSessionId: 'f4ce1dff-6f84-46af-b4ac-b11c631d69cd',
+        providerLaunchedAt: new Date().toISOString(), launchProfile: null,
+      });
+      locateSessionFile.mockResolvedValue({ status: 'resolved', file: '/fake/session.db', identity: 'verified_metadata' });
+      await setTranscript(session.id, '/fake/session.db', [stored]);
+      const sentAt = Date.now() - 1_000;
+      const conversationId = (await registry.getSession(session.id))!.activeConversationId!;
+      await registry.updateSession(session.id, { status: 'ready', turnPhase: 'replying', lastUserMessageAt: new Date(sentAt).toISOString() });
+      await registry.updateConversation(session.id, conversationId, {
+        lastUserMessageAt: new Date(sentAt).toISOString(), lastUserMessageText: text,
+      });
+      findPendingInteraction.mockResolvedValue(pendingResult());
+      isTurnComplete.mockResolvedValue({ status: 'unknown' });
+      parseTurns.mockResolvedValue([stored]);
+      return { id: session.id, conversationId, sentAt };
+    }
+
+    it('ends the turn cleanly after the idle input box stays ready, and never tracks `!` in unconfirmedSends', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const { id, conversationId } = await agyBang('!ls', idlePane);
+        const { applyTurnEffects } = await import('../src/sync/turnEffects.js');
+        const before = (await registry.getSession(id))!;
+        await applyTurnEffects(before, { id: conversationId }, [
+          { kind: 'record_sent', text: '!ls', at: new Date().toISOString() },
+        ]);
+        expect((await registry.getSession(id))?.conversations?.[0]?.unconfirmedSends).toEqual([]);
+
+        await polling.tick();
+        await polling.tick();
+        expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+
+        vi.setSystemTime(Date.now() + 6_000);
+        await polling.tick();
+
+        const settled = await registry.getSession(id);
+        expect(settled).toMatchObject({ turnPhase: 'idle', stuckSince: null });
+        expect(settled?.turns).toEqual([stored]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps waiting while Agy is busy running the command, or if a turn started', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const busy = await agyBang('!sleep 10', busyPane);
+        for (let i = 0; i < 2; i++) await polling.tick();
+        vi.setSystemTime(Date.now() + 6_000);
+        await polling.tick();
+        expect(await registry.getSession(busy.id)).toMatchObject({ turnPhase: 'replying' });
+
+        await registry.updateSession(busy.id, { status: 'dead' });
+        const started = await agyBang('!gh api user', idlePane);
+        parseTurnStarts.mockResolvedValue([new Date(started.sentAt + 200).toISOString()]);
+        for (let i = 0; i < 2; i++) await polling.tick();
+        vi.setSystemTime(Date.now() + 6_000);
+        await polling.tick();
+        expect(await registry.getSession(started.id)).toMatchObject({ turnPhase: 'replying' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('clears a pre-existing flagged `!` send on Agy during reconcile without affecting Claude', async () => {
+      const { id, conversationId, sentAt } = await agyBang('!ls', idlePane);
+      const sentIso = new Date(sentAt - 60_000).toISOString();
+      await registry.updateConversation(id, conversationId, {
+        unconfirmedSends: [{ text: '!ls', at: sentIso, flagged: true }],
+        deliveryUnconfirmedText: '!ls',
+      });
+      await polling.tick();
+      const healed = await registry.getSession(id);
+      expect(healed?.conversations?.[0]?.unconfirmedSends).toEqual([]);
+      expect(healed?.deliveryUnconfirmedText).toBeNull();
+
+      // Claude Code records `!` commands in its transcript: never dropped.
+      await registry.updateSession(id, { status: 'dead' });
+      unrecordedBangCommands = false;
+      const claude = await sendSlash('!ls', 'claude');
+      const claudeConvId = (await registry.getSession(claude.id))!.activeConversationId!;
+      await registry.updateConversation(claude.id, claudeConvId, {
+        unconfirmedSends: [{ text: '!ls', at: sentIso, flagged: true }],
+        deliveryUnconfirmedText: '!ls',
+      });
+      await polling.tick();
+      const untouched = await registry.getSession(claude.id);
+      expect(untouched?.conversations?.[0]?.unconfirmedSends).toEqual([{ text: '!ls', at: sentIso, flagged: true }]);
+    });
   });
 });
 
@@ -1539,6 +1852,43 @@ describe('polling.tick — delivery-echo check', () => {
     const session = await registry.getSession(id);
     expect(session?.deliveryUnconfirmedText).toBeNull();
   });
+
+  it('keeps the send\'s delivery state: awaiting, unconfirmed past the grace, confirmed once it shows up', async () => {
+    const id = await makeSentSession('hello there', 30);
+    const conversationId = (await registry.getSession(id))?.activeConversationId as string;
+    const sentAt = (await registry.getSession(id))?.lastUserMessageAt as string;
+    const state = async () => (await registry.getSession(id))?.conversations?.find((conversation) => conversation.id === conversationId)?.deliveryState;
+    await registry.updateConversation(id, conversationId, { deliveryState: { state: 'awaiting', since: sentAt, sentAt } });
+    findPendingInteraction.mockResolvedValue(pendingResult());
+    parseTurns.mockResolvedValue([]);
+    parseMessages.mockResolvedValue([]);
+
+    await polling.tick();
+    expect(await state()).toEqual({ state: 'unconfirmed', since: expect.any(String), sentAt });
+
+    parseMessages.mockResolvedValue([{ role: 'user', text: 'hello there', ts: new Date().toISOString() }]);
+    await polling.tick();
+    expect(await state()).toEqual({ state: 'confirmed', since: expect.any(String), sentAt });
+  });
+
+  it('does not call a send unconfirmed while the pane shows the CLI busy since it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      paneReading = true;
+      paneShowsBusy.mockReturnValue(true);
+      const id = await makeSentSession('a long one', 5);
+      findPendingInteraction.mockResolvedValue(pendingResult());
+      parseTurns.mockResolvedValue([]);
+      parseMessages.mockResolvedValue([]);
+      await polling.tick();
+      vi.setSystemTime(Date.now() + 40_000);
+      await polling.tick();
+      await polling.tick();
+      expect((await registry.getSession(id))?.deliveryUnconfirmedText).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('polling.tick — start-up prompt', () => {
@@ -1552,23 +1902,23 @@ describe('polling.tick — start-up prompt', () => {
     });
     locateSessionFile.mockResolvedValue({ status: 'pending' });
 
-    capturePane.mockResolvedValue(TRUST);
+    readScreen.mockResolvedValue(TRUST);
     await polling.tick();
     const prompted = await registry.getSession(session.id);
-    expect(prompted?.startupPrompt).toEqual({ kind: 'workspace_trust', detectedAt: expect.any(String) });
+    expect(prompted?.startupPrompt).toEqual({ kind: 'workspace_trust', screenId: 'agy.workspace_trust', detectedAt: expect.any(String) });
     expect(toPublicManagedSession(prompted!).activity).toBe('awaiting_approval');
 
-    capturePane.mockResolvedValue('> \n? for shortcuts');
+    readScreen.mockResolvedValue('> \n? for shortcuts');
     await polling.tick();
     expect((await registry.getSession(session.id))?.startupPrompt).toBeNull();
   });
 
   it('never reads the pane of a runtime without a known start-up prompt', async () => {
     await makeWaitingSession('claude');
-    capturePane.mockClear();
+    readScreen.mockClear();
     locateSessionFile.mockResolvedValue({ status: 'pending' });
     await polling.tick();
-    expect(capturePane).not.toHaveBeenCalled();
+    expect(readScreen).not.toHaveBeenCalled();
   });
 });
 
@@ -1681,7 +2031,7 @@ describe('polling.tick — CLI-still-alive check', () => {
 
   it('leaves a session alone when the pane still runs the expected CLI', async () => {
     const id = await makeLaunchedSession();
-    getPaneLiveness.mockResolvedValue('alive');
+    sessionLiveness.mockResolvedValue('alive');
     findPendingInteraction.mockResolvedValue(pendingResult());
     parseTurns.mockResolvedValue([]);
 
@@ -1690,12 +2040,12 @@ describe('polling.tick — CLI-still-alive check', () => {
     const session = await registry.getSession(id);
     expect(session?.provider).toBe('claude');
     expect(session).toMatchObject({ status: 'ready', turnPhase: 'idle' });
-    expect(getPaneLiveness).toHaveBeenCalledWith(session?.tmuxName, { commands: ['claude'], wrappers: [] });
+    expect(sessionLiveness).toHaveBeenCalledWith(session?.tmuxName, { commands: ['claude'], wrappers: [] });
   });
 
   it('ends the active segment when the pane has reverted to a shell, preserving its turns', async () => {
     const id = await makeLaunchedSession();
-    getPaneLiveness.mockResolvedValue('dead');
+    sessionLiveness.mockResolvedValue('dead');
 
     await polling.tick();
 
@@ -1710,21 +2060,49 @@ describe('polling.tick — CLI-still-alive check', () => {
     expect(session?.conversations?.[0]?.endReason).toBe('cli_exit');
   });
 
+  // The user: 「CLI 結束時保留最後畫面」 — what it printed on its way out,
+  // read before anything relaunches into the pane (sync/exitScreen.ts).
+  it('keeps the terminal as the CLI left it on the conversation it ends', async () => {
+    const id = await makeLaunchedSession();
+    sessionLiveness.mockResolvedValue('dead');
+    readScreen.mockResolvedValue('\n$ claude --resume\nSessionEnd hook [x] failed: boom   \nResume this session with:\nclaude --resume abc\n$ \n\n');
+
+    await polling.tick();
+
+    const session = await registry.getSession(id);
+    expect(session?.conversations?.[0]?.exitScreen).toEqual({
+      at: expect.any(String),
+      text: '$ claude --resume\nSessionEnd hook [x] failed: boom\nResume this session with:\nclaude --resume abc\n$',
+    });
+  });
+
+  it('still ends the conversation when its terminal cannot be read', async () => {
+    const id = await makeLaunchedSession();
+    sessionLiveness.mockResolvedValue('dead');
+    readScreen.mockRejectedValue(new Error('no pane'));
+
+    await polling.tick();
+
+    const session = await registry.getSession(id);
+    expect(session?.conversations?.[0]).toMatchObject({ endReason: 'cli_exit' });
+    expect(session?.conversations?.[0]?.exitScreen).toBeUndefined();
+  });
+
   it('does not run the check while a session is still launching (avoids racing pane startup)', async () => {
     const id = await makeLaunchedSession('launching');
-    getPaneLiveness.mockResolvedValue('dead'); // would flag if the check ran
+    sessionLiveness.mockResolvedValue('dead'); // would flag if the check ran
 
     await polling.tick();
 
     const session = await registry.getSession(id);
     expect(session?.provider).toBe('claude');
     expect(session?.status).toBe('launching');
-    expect(getPaneLiveness).not.toHaveBeenCalled();
+    expect(sessionLiveness).not.toHaveBeenCalled();
   });
 
   it('does nothing when the pane command cannot be determined at all', async () => {
     const id = await makeLaunchedSession();
-    getPaneLiveness.mockResolvedValue('unknown');
+    sessionLiveness.mockResolvedValue('unknown');
 
     await polling.tick();
 
@@ -1738,7 +2116,7 @@ describe('polling.tick — CLI-still-alive check', () => {
     await registry.updateSession(id, { paneActivity: 'busy' });
     const other = await makeLaunchedSession();
     const otherName = (await registry.getSession(other))!.tmuxName;
-    listManagedSessionNames.mockResolvedValue([otherName]);
+    listSessionNames.mockResolvedValue([otherName]);
 
     await polling.tick();
 
@@ -1748,7 +2126,7 @@ describe('polling.tick — CLI-still-alive check', () => {
 
   it('ends nothing when tmux cannot list its sessions', async () => {
     const id = await makeLaunchedSession();
-    listManagedSessionNames.mockRejectedValue(new Error('lost server'));
+    listSessionNames.mockRejectedValue(new Error('lost server'));
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     await polling.tick();
@@ -1763,7 +2141,7 @@ describe('polling.tick — CLI-still-alive check', () => {
       provider: 'codex', providerSessionId: null, providerLaunchedAt: new Date().toISOString(), launchProfile: null,
     });
     await registry.updateSession(id, { status: 'ready', turnPhase: 'idle' });
-    getPaneLiveness.mockResolvedValue('unknown');
+    sessionLiveness.mockResolvedValue('unknown');
 
     await polling.tick();
 
@@ -1820,7 +2198,7 @@ describe('turns the parser now reads longer', () => {
   });
 });
 
-describe('polling.importTurnsAfterStop', () => {
+describe('importTurnsAfterStop', () => {
   const interrupted: Turn = {
     index: 1,
     user: { text: 'explain the build', at: '2026-01-01T00:00:01Z' },
@@ -1840,7 +2218,7 @@ describe('polling.importTurnsAfterStop', () => {
       .mockResolvedValueOnce([{ ...interrupted, assistant: { text: 'The build first', at: '2026-01-01T00:00:02Z' } }])
       .mockResolvedValue([interrupted]);
 
-    await polling.importTurnsAfterStop(id);
+    await stopImport.importTurnsAfterStop(id);
 
     const session = await registry.getSession(id);
     expect(session?.turns).toEqual([interrupted]);
@@ -1853,7 +2231,7 @@ describe('polling.importTurnsAfterStop', () => {
     await registry.updateSession(id, { status: 'ready', turnPhase: 'replying' });
     parseTurns.mockResolvedValue([interrupted]);
 
-    await polling.importTurnsAfterStop(id);
+    await stopImport.importTurnsAfterStop(id);
 
     expect(parseTurns).not.toHaveBeenCalled();
     expect((await registry.getSession(id))?.turns).toEqual([]);
@@ -1866,7 +2244,7 @@ describe('polling.importTurnsAfterStop', () => {
       const partial: Turn = { ...interrupted, assistant: { text: 'partial', at: '2026-01-01T00:00:02Z' } };
       parseTurns.mockResolvedValue([partial]);
 
-      const done = polling.importTurnsAfterStop(id);
+      const done = stopImport.importTurnsAfterStop(id);
       await vi.advanceTimersByTimeAsync(5_000);
       await done;
 
@@ -2095,7 +2473,7 @@ describe('polling.tick — permission prompt confirmed on the pane', () => {
 
   it('falls back to the transcript answer when the pane cannot be read', async () => {
     paneReading = true;
-    capturePane.mockRejectedValue(new Error('no pane'));
+    readScreen.mockRejectedValue(new Error('no pane'));
     const id = await makeWaitingSession();
     await setTranscript(id, '/fake/session.jsonl');
     findPendingInteraction.mockResolvedValue(pendingResult(toolUse));
@@ -2113,7 +2491,7 @@ describe('polling.tick — a prompt only the pane shows (Claude Code 2.1.284)', 
 
   async function waitingOn(screen: string): Promise<string> {
     paneReading = true;
-    capturePane.mockResolvedValue(prompt(screen));
+    readScreen.mockResolvedValue(prompt(screen));
     const id = await makeWaitingSession();
     await setTranscript(id, '/fake/session.jsonl');
     findPendingInteraction.mockResolvedValue(pendingResult(null));
@@ -2144,7 +2522,7 @@ describe('polling.tick — a prompt only the pane shows (Claude Code 2.1.284)', 
     const id = await waitingOn('q-multi-q1');
     await polling.tick();
 
-    capturePane.mockResolvedValue(prompt('q-multi-q3'));
+    readScreen.mockResolvedValue(prompt('q-multi-q3'));
     await polling.tick();
 
     expect((await registry.getSession(id))?.pendingInteraction?.screen?.title).toBe('你喜歡哪種動物？');
@@ -2154,12 +2532,43 @@ describe('polling.tick — a prompt only the pane shows (Claude Code 2.1.284)', 
     const id = await waitingOn('q-single');
     await polling.tick();
 
-    capturePane.mockResolvedValue(prompt('idle-after-question'));
+    readScreen.mockResolvedValue(prompt('idle-after-question'));
     await polling.tick();
 
     const session = await registry.getSession(id);
     expect(session?.turnPhase).not.toBe('awaiting_approval');
     expect(session?.pendingInteraction).toBeNull();
+  });
+
+  it('says the CLI waits on a menu it cannot read, with no screen to answer from, until it is gone', async () => {
+    const unknownMenu = prompt('perm-bash').replace('Do you want to proceed?', 'Shall Claude go ahead?').replace('Esc to cancel · Tab to amend', '');
+    paneReading = true;
+    readScreen.mockResolvedValue(unknownMenu);
+    paneShowsUnrecognizedPrompt.mockImplementation((pane) => pane === unknownMenu);
+    const id = await makeWaitingSession();
+    await setTranscript(id, '/fake/session.jsonl');
+    findPendingInteraction.mockResolvedValue(pendingResult(null));
+    isTurnComplete.mockResolvedValue(completionResult(false));
+
+    await polling.tick();
+
+    const waiting = await registry.getSession(id);
+    expect(waiting?.turnPhase).toBe('awaiting_approval');
+    expect(waiting?.pendingInteraction).toMatchObject({ kind: 'tool_permission', unrecognized: true, toolName: 'Bash command' });
+    expect(waiting?.pendingInteraction?.toolUseId).toMatch(/^pane-unrecognized:/);
+    expect(waiting?.pendingInteraction?.screen).toBeUndefined();
+
+    // The cursor moving is the same menu.
+    const firstId = waiting?.pendingInteraction?.toolUseId;
+    const moved = unknownMenu.replace(' ❯ 1. Yes', '   1. Yes').replace('   4. No', ' ❯ 4. No');
+    readScreen.mockResolvedValue(moved);
+    paneShowsUnrecognizedPrompt.mockImplementation((pane) => pane === moved);
+    await polling.tick();
+    expect((await registry.getSession(id))?.pendingInteraction?.toolUseId).toBe(firstId);
+
+    readScreen.mockResolvedValue(prompt('idle-after'));
+    await polling.tick();
+    expect((await registry.getSession(id))?.pendingInteraction).toBeNull();
   });
 });
 
@@ -2179,7 +2588,7 @@ describe('polling.tick — pane activity while waiting', () => {
   };
 
   it('records busy and idle from the pane, surfaced through the derived activity', async () => {
-    const { toPublicManagedSession } = await import('../src/session-dto.js');
+    const { toPublicManagedSession } = await import('../src/session-dto/index.js');
     const id = await makeObservedSession();
     showPane('busy');
     await polling.tick();
@@ -2201,7 +2610,7 @@ describe('polling.tick — pane activity while waiting', () => {
   it('only writes (and publishes) when the observation changes', async () => {
     const id = await makeObservedSession();
     showPane('busy');
-    const sessionStream = await import('../src/session-stream.js');
+    const sessionStream = await import('../src/streams/session-stream.js');
     let updateCount = 0;
     sessionStream.subscribe(id, (event) => {
       if (event.type === 'update') updateCount++;
@@ -2232,6 +2641,46 @@ describe('polling.tick — pane activity while waiting', () => {
     expect(session?.paneActivity).toBe('unknown');
   });
 
+  it('does not finalize by quiescence while the pane shows busy, then finalizes once it is no longer busy', async () => {
+    const id = await makeObservedSession();
+    isTurnComplete.mockResolvedValue({ status: 'unknown' });
+    const partial: Turn[] = [{ index: 1, user: { text: 'hi', at: 't1' }, assistant: { text: 'working…', at: 't2' } }];
+    parseTurns.mockResolvedValue(partial);
+    showPane('busy');
+
+    await polling.tick();
+    await polling.tick(); // quiet for STABLE_POLLS_BEFORE_FINAL, but pane is busy
+    let session = await registry.getSession(id);
+    expect(session).toMatchObject({ status: 'ready', turnPhase: 'replying', paneActivity: 'busy' });
+    expect(session?.turns).toEqual(partial);
+
+    showPane('idle');
+    await polling.tick();
+    session = await registry.getSession(id);
+    expect(session).toMatchObject({ status: 'ready', turnPhase: 'idle', turnEndedBy: 'quiescence', paneActivity: 'unknown' });
+  });
+
+  it('reads the reply being written off the same capture, and clears it once the turn is over', async () => {
+    const { currentReplyDraft } = await import('../src/sync/replyDraft.js');
+    const { stripAnsi } = await import('../src/providers/pane-ansi.js');
+    const frame = (n: number) => stripAnsi(readFileSync(new URL(`./fixtures/pane-scroll/claude-code/live-mixed-133x40.2.1.312/live-0${n}.txt`, import.meta.url), 'utf8'));
+    const id = await makeObservedSession();
+    showPane('busy');
+    readScreen.mockResolvedValue(frame(15)); // a tool running: nothing yet
+    await polling.tick();
+    expect(currentReplyDraft(id)).toBeNull();
+    readScreen.mockResolvedValue(frame(19));
+    await polling.tick();
+    expect(currentReplyDraft(id)).toMatchObject({ partial: false, text: expect.stringMatching(/^示範輸出/) });
+
+    isTurnComplete.mockResolvedValue(completionResult(true));
+    parseTurns.mockResolvedValue([{ index: 1, user: { text: 'hi', at: 't1' }, assistant: { text: 'done', at: 't2' } }]);
+    await polling.tick();
+    await polling.tick();
+    expect((await registry.getSession(id))?.turnPhase).toBe('idle');
+    expect(currentReplyDraft(id)).toBeNull();
+  });
+
   it('resets a stale observation when something else moved the session out of waiting', async () => {
     const id = await makeObservedSession();
     showPane('busy');
@@ -2258,7 +2707,7 @@ describe('polling.tick — pane activity while waiting', () => {
     const id = await makeObservedSession();
     showPane('busy');
     await polling.tick();
-    capturePane.mockRejectedValue(new Error('no pane'));
+    readScreen.mockRejectedValue(new Error('no pane'));
     await polling.tick();
     expect((await registry.getSession(id))?.paneActivity).toBe('unknown');
 
@@ -2275,7 +2724,7 @@ describe('polling.tick — pane activity while waiting', () => {
     isTurnComplete.mockResolvedValue(completionResult(false));
     await polling.tick();
     expect((await registry.getSession(id))?.paneActivity ?? 'unknown').toBe('unknown');
-    expect(capturePane).not.toHaveBeenCalled();
+    expect(readScreen).not.toHaveBeenCalled();
   });
 });
 
@@ -2322,7 +2771,85 @@ describe('polling.tick — finalizing on an idle pane', () => {
     expect(session?.lastError).toBeNull();
     expect(session?.stuckSince).toBeNull();
     expect(session?.paneActivity).toBe('unknown');
+    // Not the transcript's word: no "reply finished" notification for it.
+    expect(session?.turnEndedBy).toBe('pane');
   }));
+
+  // 2026-11-11: a long last reply leaves the transcript quiet for 25 s
+  // while the pane looks idle; the pane ended the turn 0.2 s before the
+  // reply landed, and the ticket changes in it were never read. With the
+  // CLI's hook there, its word decides.
+  describe("with the CLI's lifecycle hook", () => {
+    async function hookLines(lines: Record<string, unknown>[]): Promise<void> {
+      const { appendFile, mkdir } = await import('node:fs/promises');
+      const dir = path.join(stateDir, 'cli-events', 'claude');
+      await mkdir(dir, { recursive: true });
+      await appendFile(path.join(dir, 'pinned-session.jsonl'), lines.map((line) => `${JSON.stringify(line)}\n`).join(''));
+    }
+    const later = (ms: number) => new Date(Date.now() + ms).toISOString();
+    // The send that opened the turn, where the app records it.
+    async function sentNow(id: string): Promise<void> {
+      const session = await registry.getSession(id);
+      await registry.updateConversation(id, session!.activeConversationId!, { lastUserMessageAt: new Date().toISOString() });
+    }
+
+    it("the pane can't end a turn the hook says is going; the hook's Stop ends it", () => withFakeDate(async () => {
+      const { PANE_IDLE_FINALIZE_MS, PANE_IDLE_FINALIZE_QUIET_MS } = await import('../src/config.js');
+      const id = await makeStuckSession();
+      await sentNow(id);
+      await hookLines([{ at: later(100), hook_event_name: 'UserPromptSubmit', prompt_id: 'p1' }]);
+      await polling.tick();
+      await polling.tick();
+      vi.setSystemTime(Date.now() + Math.max(PANE_IDLE_FINALIZE_MS, PANE_IDLE_FINALIZE_QUIET_MS) + 10_000);
+      await polling.tick();
+      expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+
+      await hookLines([{ at: new Date().toISOString(), hook_event_name: 'Stop', prompt_id: 'p1', stop_hook_active: false, last_assistant_message: 'done' }]);
+      await polling.tick();
+      const session = await registry.getSession(id);
+      expect(session).toMatchObject({ turnPhase: 'idle', turnEndedBy: 'hook' });
+      expect(session?.cliTurnEndedAt).toBeTruthy();
+    }));
+
+    it("the hook's Stop ends the turn even while the transcript still says it isn't done", async () => {
+      const id = await makeStuckSession();
+      await sentNow(id);
+      paneShowsIdle.mockReturnValue(false);
+      paneShowsBusy.mockReturnValue(true);
+      await hookLines([
+        { at: later(100), hook_event_name: 'UserPromptSubmit', prompt_id: 'p1' },
+        { at: later(200), hook_event_name: 'Stop', prompt_id: 'p1', last_assistant_message: 'done' },
+      ]);
+      await polling.tick();
+      expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'idle', turnEndedBy: 'hook' });
+    });
+
+    it("an older turn's Stop doesn't end the turn just sent", async () => {
+      const id = await makeStuckSession();
+      await sentNow(id);
+      paneShowsIdle.mockReturnValue(false);
+      paneShowsBusy.mockReturnValue(true);
+      await hookLines([
+        { at: later(-60_000), hook_event_name: 'UserPromptSubmit', prompt_id: 'p0' },
+        { at: later(-30_000), hook_event_name: 'Stop', prompt_id: 'p0', last_assistant_message: 'old' },
+      ]);
+      await polling.tick();
+      expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+    });
+
+    it('a Stop told after the app had ended the turn is noted while idle', async () => {
+      const id = await makeStuckSession();
+      await registry.updateSession(id, { turnPhase: 'idle', turnEndedBy: 'pane' });
+      await hookLines([
+        { at: later(100), hook_event_name: 'UserPromptSubmit', prompt_id: 'p1' },
+        { at: later(300), hook_event_name: 'Stop', prompt_id: 'p1', last_assistant_message: 'done' },
+      ]);
+      await polling.tick();
+      const session = await registry.getSession(id);
+      expect(session).toMatchObject({ turnPhase: 'idle', turnEndedBy: 'pane' });
+      expect(session?.cliTurnEndedAt).toBeTruthy();
+    });
+  });
 
   it('unlocks even when there is no complete turn to import', () => withFakeDate(async () => {
     const id = await makeStuckSession();
@@ -2394,7 +2921,7 @@ describe('polling.tick — finalizing on an idle pane', () => {
     await polling.tick();
     await polling.tick(); // no idle wait needed
     const session = await registry.getSession(id);
-    expect(session).toMatchObject({ status: 'ready', turnPhase: 'idle' });
+    expect(session).toMatchObject({ status: 'ready', turnPhase: 'idle', turnEndedBy: 'transcript' });
     expect(session?.turns).toEqual(turns);
   });
 
@@ -2425,12 +2952,36 @@ describe('diffTurns — the last stored reply growing in place', () => {
     expect(changes.grownLast).toEqual({ ...stored[0], assistant: { text: 'started\n\nand kept going', at: '2026-01-01T00:00:01Z' } });
   });
 
+  it('takes the grown reply\'s end time, keeping when it began', () => {
+    const stored = [turn(2, '2026-01-01T00:00:01Z', 'started')];
+    const parsed = [{ ...stored[0]!, assistant: { text: 'started\n\nand later', at: '2026-01-01T00:00:01Z', endedAt: '2026-01-01T00:20:00Z' } }];
+    expect(diffTurns(parsed, { turns: stored, transcriptTurnOffset: 0 }).grownLast?.assistant)
+      .toEqual({ text: 'started\n\nand later', at: '2026-01-01T00:00:01Z', endedAt: '2026-01-01T00:20:00Z' });
+  });
+
   it('refreshes the last stored turn once it is marked interrupted, even with its text unchanged', () => {
     const stored = [turn(4, '2026-01-01T00:00:01Z', 'partial')];
     const parsed = [{ ...stored[0]!, assistant: { ...stored[0]!.assistant, interrupted: true as const } }];
     expect(diffTurns(parsed, { turns: stored, transcriptTurnOffset: 0 }).grownLast).toEqual(parsed[0]);
     // Already stored as interrupted: nothing to do.
     expect(diffTurns(parsed, { turns: parsed, transcriptTurnOffset: 0 }).grownLast).toBeNull();
+  });
+
+  it('clears a transient interrupted flag once the transcript reads the reply as finished', () => {
+    const falselyInterrupted: Turn = {
+      index: 45,
+      user: { text: 'q45', at: '2026-01-01T00:00:01Z' },
+      assistant: { text: '', at: '2026-01-01T00:01:09Z', interrupted: true },
+    };
+    const finished: Turn = {
+      index: 45,
+      user: { text: 'q45', at: '2026-01-01T00:00:01Z' },
+      assistant: { text: 'all done', at: '2026-01-01T00:28:00Z' },
+    };
+    expect(diffTurns([finished], { turns: [falselyInterrupted], transcriptTurnOffset: 0 }).grownLast).toEqual(finished);
+    // Also heals stored turns on startup backfill even when text already landed.
+    const staleFlag: Turn = { ...finished, assistant: { ...finished.assistant, interrupted: true } };
+    expect(revisedTurns([finished], [staleFlag])).toEqual([finished]);
   });
 
   it('refreshes the last stored turn when a mid-reply follow-up joined it', () => {
@@ -2471,7 +3022,7 @@ describe('polling.tick — a stored reply that keeps growing', () => {
     const session = await registry.getSession(id);
     expect(session?.turns).toEqual([grown]);
     expect(session).toMatchObject({ status: 'ready', turnPhase: 'idle' });
-    const dialogueStore = await import('../src/dialogue-store.js');
+    const dialogueStore = await import('../src/dialogue/store.js');
     expect(dialogueStore.upsertTurn).toHaveBeenCalledWith(expect.anything(), expect.anything(), grown);
     const summary = toPublicManagedSession(session!).conversations.at(-1)!;
     expect(summary.turnsCount).toBe(1);
@@ -2639,7 +3190,7 @@ describe('polling.tick — stuck hint and control keys', () => {
       await polling.tick();
 
       vi.setSystemTime(Date.now() + 25_000);
-      polling.noteControlKey(id);
+      (await import('../src/sync/tracker.js')).noteControlKey(id);
       vi.setSystemTime(Date.now() + 10_000); // 35s of quiet file, but only 10s since the key
       await polling.tick();
       expect((await registry.getSession(id))?.stuckSince ?? null).toBeNull();
@@ -2762,7 +3313,7 @@ describe('conversation sync — edge paths', () => {
   });
 });
 
-describe('polling.importTurnsAfterStop — edge paths', () => {
+describe('importTurnsAfterStop — edge paths', () => {
   const t1: Turn = { index: 1, user: { text: '請開始', at: '2026-01-01T00:00:01Z' }, assistant: { text: 'started', at: '2026-01-01T00:00:02Z' } };
 
   async function stoppedWith(stored: Turn[]): Promise<string> {
@@ -2777,7 +3328,7 @@ describe('polling.importTurnsAfterStop — edge paths', () => {
     const interrupted: Turn = { ...t1, assistant: { text: 'started\n\nmore', at: t1.assistant.at, interrupted: true } };
     parseTurns.mockResolvedValue([interrupted]);
 
-    await polling.importTurnsAfterStop(id);
+    await stopImport.importTurnsAfterStop(id);
 
     expect((await registry.getSession(id))?.turns).toEqual([interrupted]);
   });
@@ -2787,7 +3338,7 @@ describe('polling.importTurnsAfterStop — edge paths', () => {
     try {
       const id = await stoppedWith([t1]);
       parseTurns.mockResolvedValue([t1]);
-      const done = polling.importTurnsAfterStop(id);
+      const done = stopImport.importTurnsAfterStop(id);
       await vi.advanceTimersByTimeAsync(5_000);
       await done;
       expect((await registry.getSession(id))?.turns).toEqual([t1]);
@@ -2799,7 +3350,7 @@ describe('polling.importTurnsAfterStop — edge paths', () => {
   it('does nothing without a resolved transcript', async () => {
     const id = await makeWaitingSession();
     await registry.updateSession(id, { status: 'ready', turnPhase: 'idle' });
-    await polling.importTurnsAfterStop(id);
+    await stopImport.importTurnsAfterStop(id);
     expect(parseTurns).not.toHaveBeenCalled();
   });
 });
@@ -2851,5 +3402,307 @@ describe('startPolling', () => {
     await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 5);
     expect(runTick).toHaveBeenCalledTimes(2);
     error.mockRestore();
+  });
+
+  it('waits longer between passes that found nothing going, and a wake cuts the wait short', async () => {
+    const cadence = await import('../src/host-load/poll-cadence.js');
+    vi.useFakeTimers();
+    const ended: number[] = [];
+    const runTick = vi.fn(async () => {
+      cadence.notePass(true);
+      ended.push(Date.now());
+    });
+    const handle = polling.startPolling(runTick);
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      // Before: 75 passes a minute, whatever they found.
+      expect(runTick.mock.calls.length).toBeLessThanOrEqual(30);
+      const gaps = ended.slice(1).map((at, index) => at - ended[index]!);
+      expect(Math.max(...gaps)).toBe(POLL_IDLE_MAX_MS);
+      // Mid-wait, input goes in: the next pass is POLL_INTERVAL_MS after the last one ended, not later.
+      await vi.advanceTimersToNextTimerAsync(); // just as a pass ends
+      const last = ended.at(-1)!;
+      expect(Date.now()).toBe(last);
+      const before = runTick.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(100);
+      cadence.wakePoller();
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS - 100);
+      expect(runTick.mock.calls.length).toBe(before + 1);
+      expect(ended.at(-1)! - last).toBe(POLL_INTERVAL_MS);
+    } finally {
+      handle.stop();
+      cadence.__resetPollCadenceForTests();
+    }
+  });
+
+  it('waits longer between ticks at a slower pace, and never more than three times as long', async () => {
+    const { setPollPace } = await import('../src/host-load/report.js');
+    vi.useFakeTimers();
+    const runTick = vi.fn(async () => {});
+    setPollPace(2);
+    const handle = polling.startPolling(runTick);
+    try {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+      expect(runTick).toHaveBeenCalledTimes(0);
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+      expect(runTick).toHaveBeenCalledTimes(1);
+      setPollPace(10);
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 2);
+      expect(runTick).toHaveBeenCalledTimes(2); // the one already waiting kept its delay
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 3);
+      expect(runTick).toHaveBeenCalledTimes(3);
+    } finally {
+      handle.stop();
+      setPollPace(1);
+    }
+  });
+});
+
+// 測試：巡邏閒置時放慢（Q-T1063）
+// While every session is settled, nobody looks at any and no pane printed,
+// passes come further apart (host-load/poll-cadence.ts); anything going
+// brings the pace back. Each pass costs one list-panes and one ps whatever
+// the sessions (test/tmux-rounds.test.ts), so passes a minute are the
+// poller's tmux and ps processes a minute, halved.
+describe('polling.tick — idle backoff', () => {
+  let cadence: typeof import('../src/host-load/poll-cadence.js');
+
+  beforeEach(async () => {
+    cadence = await import('../src/host-load/poll-cadence.js');
+    parseTurns.mockResolvedValue([]);
+    findPendingInteraction.mockResolvedValue(pendingResult());
+  });
+
+  async function makeIdleSession(): Promise<string> {
+    const id = await makeWaitingSession();
+    await setTranscript(id, '/fake/session.jsonl');
+    await registry.updateSession(id, { status: 'ready', turnPhase: 'idle' });
+    return id;
+  }
+
+  /** The wait the poller takes after the last pass (startPolling, pace 1). */
+  const nextWait = () => Math.max(POLL_INTERVAL_MS, cadence.idleDelayMs());
+
+  /** Passes over a minute of the poller's own waits, from its state now. */
+  async function passesInAMinute(): Promise<{ passes: number; waits: number[] }> {
+    const waits: number[] = [];
+    let elapsed = 0;
+    while (elapsed < 60_000) {
+      await polling.tick();
+      waits.push(nextWait());
+      elapsed += nextWait();
+    }
+    return { passes: waits.length, waits };
+  }
+
+  it('eleven idle sessions nobody looks at: the passes come further apart, up to POLL_IDLE_MAX_MS', async () => {
+    for (let index = 0; index < 11; index += 1) await makeIdleSession();
+    const { passes, waits } = await passesInAMinute();
+    // Before: one pass every POLL_INTERVAL_MS, 75 a minute (150 tmux and ps processes).
+    expect(waits.at(-1)).toBe(POLL_IDLE_MAX_MS);
+    expect(waits.every((each) => each <= POLL_IDLE_MAX_MS)).toBe(true);
+    expect(passes).toBeLessThanOrEqual(30);
+    expect(listSessionNames).toHaveBeenCalledTimes(passes); // one list of the panes a pass
+  });
+
+  it('keeps the pace while a session is replying', async () => {
+    await makeIdleSession();
+    await makeWaitingSession();
+    const { waits } = await passesInAMinute();
+    expect(new Set(waits)).toEqual(new Set([POLL_INTERVAL_MS]));
+  });
+
+  it('a pane that prints brings the pace back at the next pass, and an idle CLI typed into from the terminal is replying within POLL_IDLE_MAX_MS', async () => {
+    const id = await makeIdleSession();
+    const session = await registry.getSession(id);
+    for (let pass = 0; pass < 12; pass += 1) await polling.tick();
+    expect(nextWait()).toBe(POLL_IDLE_MAX_MS);
+
+    // Typed in the terminal: the pane prints and the transcript gets the message.
+    paneActivity.set(session!.tmuxName, 2_000);
+    statMtime = 2;
+    parseMessages.mockResolvedValue([{ role: 'user', text: 'from the terminal', ts: new Date().toISOString() }]);
+    await polling.tick(); // the next pass, at most POLL_IDLE_MAX_MS later
+    expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+    expect(nextWait()).toBe(POLL_INTERVAL_MS);
+  });
+
+  it('a pane printing on its own while idle (a background task\'s clock) keeps the pace', async () => {
+    const id = await makeIdleSession();
+    const session = await registry.getSession(id);
+    for (let pass = 0; pass < 12; pass += 1) {
+      paneActivity.set(session!.tmuxName, 1_000 + pass);
+      await polling.tick();
+    }
+    expect(nextWait()).toBe(POLL_INTERVAL_MS);
+  });
+
+  it('a screen showing a session ends the backoff at once and keeps the pace while it does', async () => {
+    const id = await makeIdleSession();
+    for (let pass = 0; pass < 12; pass += 1) await polling.tick();
+    expect(nextWait()).toBe(POLL_IDLE_MAX_MS);
+    const push = await import('../src/push/index.js');
+    push.notePresence('viewer-1', id);
+    expect(nextWait()).toBe(POLL_INTERVAL_MS);
+    for (let pass = 0; pass < 12; pass += 1) await polling.tick();
+    expect(nextWait()).toBe(POLL_INTERVAL_MS);
+    // It left the chat: the passes come further apart again.
+    push.notePresence('viewer-1', null);
+    for (let pass = 0; pass < 12; pass += 1) await polling.tick();
+    expect(nextWait()).toBe(POLL_IDLE_MAX_MS);
+  });
+
+  it('a transcript still settling keeps the pace', async () => {
+    await makeIdleSession();
+    for (let pass = 0; pass < 12; pass += 1) await polling.tick();
+    expect(nextWait()).toBe(POLL_IDLE_MAX_MS);
+    statMtime = 2; // written to without the pane printing in the same second
+    await polling.tick();
+    expect(nextWait()).toBe(POLL_INTERVAL_MS);
+  });
+});
+
+describe('polling.tick — what it reports of itself (host-load/report.ts)', () => {
+  it('says how long each pass took and over how many sessions', async () => {
+    const { subscribe, unsubscribe } = await import('node:diagnostics_channel');
+    const { POLL_TICK_CHANNEL } = await import('../src/host-load/report.js');
+    const seen: unknown[] = [];
+    const listener = (message: unknown) => seen.push(message);
+    subscribe(POLL_TICK_CHANNEL, listener);
+    try {
+      await registry.createSession('/some/project', 'proj-1');
+      await polling.tick();
+    } finally {
+      unsubscribe(POLL_TICK_CHANNEL, listener);
+    }
+    expect(seen).toEqual([{ ms: expect.any(Number), sessions: 1, busy: 1, viewed: 0, terminalViews: 0 }]);
+  });
+
+  // Q-T1268: what the pass found going, so a sample's processes can be read
+  // against it (a quiet host's target, extensions/upkeep).
+  it('says how many sessions had something going, and how many were on a screen', async () => {
+    const { subscribe, unsubscribe } = await import('node:diagnostics_channel');
+    const { POLL_TICK_CHANNEL } = await import('../src/host-load/report.js');
+    const push = await import('../src/push/index.js');
+    const seen: unknown[] = [];
+    const listener = (message: unknown) => seen.push(message);
+    parseTurns.mockResolvedValue([]);
+    findPendingInteraction.mockResolvedValue(pendingResult());
+    const idle = async () => {
+      const id = await makeWaitingSession();
+      await setTranscript(id, '/fake/session.jsonl');
+      await registry.updateSession(id, { status: 'ready', turnPhase: 'idle' });
+      return id;
+    };
+    const viewed = await idle();
+    await idle();
+    await idle();
+    await makeWaitingSession();
+    for (let pass = 0; pass < 3; pass += 1) await polling.tick();
+    push.notePresence('viewer-1', viewed);
+    subscribe(POLL_TICK_CHANNEL, listener);
+    try {
+      await polling.tick();
+    } finally {
+      unsubscribe(POLL_TICK_CHANNEL, listener);
+      push.notePresence('viewer-1', null);
+    }
+    expect(seen).toEqual([{ ms: expect.any(Number), sessions: 4, busy: 1, viewed: 1, terminalViews: 0 }]);
+  });
+});
+
+// Claude Code 2.1.314: an Esc before any reply takes the send back — its
+// text goes back into the CLI's box, the transcript keeps only its user
+// record, with no interrupt marker (fixtures/cancelled-send).
+describe('a send the CLI took back', () => {
+  const FIXTURES = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures/cancelled-send');
+  const HOLDS_CANCELLED = readFileSync(path.join(FIXTURES, 'claude.early-esc.2.1.314.ansi.txt'), 'utf-8');
+  const EMPTY = readFileSync(path.join(FIXTURES, 'claude.late-esc.2.1.314.ansi.txt'), 'utf-8');
+  const TEXT = '給我一段200字中文';
+
+  // Sent from the app 10 seconds ago; its user record is all the transcript has since.
+  async function makeSent(phase: 'replying' | 'idle'): Promise<{ id: string; sentAt: string }> {
+    paneReading = true;
+    inputBoxReading = true;
+    const id = await makeWaitingSession();
+    await setTranscript(id, '/fake/session.jsonl');
+    const sentAt = new Date(Date.now() - 10_000).toISOString();
+    const session = await registry.getSession(id);
+    await registry.updateConversation(id, session!.activeConversationId!, {
+      lastUserMessageText: TEXT, lastUserMessageAt: sentAt, unconfirmedSends: recordSend(undefined, TEXT, sentAt),
+    }, { turnPhase: phase });
+    findPendingInteraction.mockResolvedValue(pendingResult());
+    parseTurns.mockResolvedValue([]);
+    parseMessages.mockResolvedValue([{ role: 'user', text: TEXT, ts: new Date(Date.parse(sentAt) + 100).toISOString() }]);
+    paneShowsBusy.mockReturnValue(false);
+    paneShowsIdle.mockReturnValue(true);
+    paneShowsPermissionPrompt.mockReturnValue(false);
+    paneShowsUnrecognizedPrompt.mockReturnValue(false);
+    return { id, sentAt };
+  }
+
+  // The box shows the text until the edit keys are pressed.
+  function boxHoldsTextUntilCleared(): void {
+    let cleared = false;
+    sendEditKeys.mockImplementation(async () => { cleared = true; });
+    readScreen.mockImplementation(async () => (cleared ? EMPTY : HOLDS_CANCELLED));
+  }
+
+  it('Esc in the terminal: ends the turn once two polls see the text back in the box, empties it, offers the send back', async () => {
+    const { id, sentAt } = await makeSent('replying');
+    boxHoldsTextUntilCleared();
+
+    await polling.tick();
+    expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+    await polling.tick();
+
+    const session = await registry.getSession(id);
+    expect(session).toMatchObject({ turnPhase: 'idle', turnEndedBy: 'cancelled', stuckSince: null });
+    expect(sendEditKeys).toHaveBeenCalled();
+    expect(session?.conversations?.[0]?.unconfirmedSends).toEqual([{ text: TEXT, at: sentAt, flagged: true, cancelled: true }]);
+    expect(toPublicManagedSession(session!).undeliveredMessages).toEqual([{ text: TEXT, sentAt, cancelled: true }]);
+  });
+
+  it('stays replying while the box holds anything else, or the transcript has a reply', async () => {
+    const { id } = await makeSent('replying');
+    readScreen.mockResolvedValue(HOLDS_CANCELLED.replace(TEXT, '我在終端機打的字'));
+    await polling.tick();
+    await polling.tick();
+    expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+
+    readScreen.mockResolvedValue(HOLDS_CANCELLED);
+    parseMessages.mockResolvedValue([
+      { role: 'user', text: TEXT, ts: new Date(Date.now() - 9_000).toISOString() },
+      { role: 'assistant', text: '好的', ts: new Date(Date.now() - 8_000).toISOString() },
+    ]);
+    await polling.tick();
+    await polling.tick();
+    expect(await registry.getSession(id)).toMatchObject({ turnPhase: 'replying' });
+    expect(sendEditKeys).not.toHaveBeenCalled();
+  });
+
+  it('the stop button: settles the send as cancelled instead of waiting for a marker that never comes', async () => {
+    const { id, sentAt } = await makeSent('idle');
+    boxHoldsTextUntilCleared();
+
+    await stopImport.importTurnsAfterStop(id);
+
+    const session = await registry.getSession(id);
+    expect(session).toMatchObject({ turnPhase: 'idle' });
+    expect(sendEditKeys).toHaveBeenCalled();
+    expect(session?.conversations?.[0]?.unconfirmedSends).toEqual([{ text: TEXT, at: sentAt, flagged: true, cancelled: true }]);
+    const events = readFileSync(path.join(stateDir, 'session-events.jsonl'), 'utf-8').trim().split('\n').map((line) => JSON.parse(line) as { action: string; result: string });
+    expect(events.filter((event) => event.action === 'stop' || event.action === 'send_cancelled').map((event) => [event.action, event.result]))
+      .toEqual([['send_cancelled', 'ok'], ['stop', 'cancelled']]);
+  });
+
+  it('is never confirmed by the user record the CLI left behind', async () => {
+    const { id, sentAt } = await makeSent('replying');
+    boxHoldsTextUntilCleared();
+    await polling.tick();
+    await polling.tick();
+    statMtime += 1;
+    await polling.tick();
+    expect((await registry.getSession(id))?.conversations?.[0]?.unconfirmedSends).toEqual([{ text: TEXT, at: sentAt, flagged: true, cancelled: true }]);
   });
 });

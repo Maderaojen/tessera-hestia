@@ -1,3 +1,6 @@
+import { findClaudeInputBox } from './claude-input-box.js';
+import { runsOf, stripAnsi, type Run } from './pane-ansi.js';
+
 // Claude Code's prompt suggestion: after a reply it may guess the user's
 // next message and draw it inside the empty input box as dim ghost text.
 // Verified against Claude Code 2.1.296 by capturing real panes with
@@ -20,57 +23,10 @@
 // The app never presses any of those: it offers the text in its own
 // composer instead.
 
-// Only SGR (…m) moves the dim state; other CSI sequences and OSC strings
-// (hyperlinks) are dropped. ESC is matched as \x1b.
-// eslint-disable-next-line no-control-regex -- the real escape bytes are what this matches.
-const ESCAPE = /\x1b\[([0-9;:]*)([A-Za-z])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
-// eslint-disable-next-line no-control-regex -- see ESCAPE.
-const ANY_ESCAPE = /\x1b\[[0-9;:]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
-
-const RULE = /^─{20,}(?: .+ ─+)?\s*$/;
-const PROMPT = /^❯(?:[ \u00a0]|$)/;
 // Placeholders Claude Code draws dim in the same spot (2.1.296 bundle:
 // `Try "${example}"`, and the queued-message hints).
 const PLACEHOLDERS = [/^Try ".*"$/, /^Press (?:up|Enter) to /];
 const MAX_LENGTH = 2000;
-
-type Run = { text: string; dim: boolean };
-
-/** The pane with every escape sequence removed. */
-export function stripAnsi(text: string): string {
-  return text.replace(ANY_ESCAPE, '');
-}
-
-// The dim state at the start of `line` is carried in from the line above
-// (a capture can leave a run open across a newline), hence `dimAtStart`.
-function runsOf(line: string, dimAtStart: boolean): { runs: Run[]; dimAtEnd: boolean } {
-  const runs: Run[] = [];
-  let dim = dimAtStart;
-  let last = 0;
-  for (const match of line.matchAll(ESCAPE)) {
-    if (match.index > last) runs.push({ text: line.slice(last, match.index), dim });
-    last = match.index + match[0].length;
-    if (match[2] === 'm') dim = nextDim(dim, match[1] ?? '');
-  }
-  if (last < line.length) runs.push({ text: line.slice(last), dim });
-  return { runs, dimAtEnd: dim };
-}
-
-function nextDim(dim: boolean, params: string): boolean {
-  const codes = params === '' ? [0] : params.split(/[;:]/).map((code) => (code === '' ? 0 : Number(code)));
-  let result = dim;
-  for (let i = 0; i < codes.length; i += 1) {
-    const code = codes[i];
-    if (code === 38 || code === 48 || code === 58) {
-      // Extended colour: 5;n or 2;r;g;b — its numbers are not attributes.
-      i += codes[i + 1] === 5 ? 2 : codes[i + 1] === 2 ? 4 : 1;
-      continue;
-    }
-    if (code === 0 || code === 22) result = false;
-    else if (code === 2) result = true;
-  }
-  return result;
-}
 
 // A dim-only line's text, '' for a blank one, null as soon as anything on
 // it isn't dim.
@@ -92,18 +48,9 @@ const WIDE = /[⺀-鿿豈-﫿＀-￯]/;
  */
 export function readClaudeSuggestion(ansiPane: string): string | null {
   const raw = ansiPane.split('\n');
-  const plain = raw.map((line) => stripAnsi(line).replace(/\s+$/, ''));
-  // The input box is the last "❯" line with a rule right above it and one
-  // somewhere below (claude.ts paneShowsIdle reads it the same way).
-  let at = -1;
-  for (let i = plain.length - 1; i > 0; i -= 1) {
-    if (PROMPT.test(plain[i]!) && RULE.test(plain[i - 1]!) && plain.slice(i + 1).some((line) => RULE.test(line))) {
-      at = i;
-      break;
-    }
-  }
-  if (at === -1) return null;
-  const closing = plain.findIndex((line, i) => i > at && RULE.test(line));
+  const box = findClaudeInputBox(raw.map(stripAnsi));
+  if (!box) return null;
+  const { at, closing } = box;
 
   let dim = runsOf(raw[at - 1]!, false).dimAtEnd;
   const parts: string[] = [];
@@ -129,4 +76,31 @@ export function readClaudeSuggestion(ansiPane: string): string | null {
   }, '');
   if (!suggestion || PLACEHOLDERS.some((pattern) => pattern.test(suggestion))) return null;
   return suggestion.slice(0, MAX_LENGTH);
+}
+
+/**
+ * Whether Claude Code's input box holds no typed text, from a capture with
+ * attributes (`capture-pane -e`): blank, or only dim text (a suggestion, a
+ * placeholder). false as soon as any of it isn't dim; null when the box
+ * isn't on screen. Read the way readClaudeSuggestion reads the box
+ * (2.1.310 captures, test/fixtures/outside-panes/).
+ */
+export function readClaudeInputEmpty(ansiPane: string): boolean | null {
+  const raw = ansiPane.split('\n');
+  const box = findClaudeInputBox(raw.map(stripAnsi));
+  if (!box) return null;
+  const { at, closing } = box;
+  let dim = runsOf(raw[at - 1]!, false).dimAtEnd;
+  for (let i = at; i < closing; i += 1) {
+    const { runs, dimAtEnd } = runsOf(raw[i]!, dim);
+    dim = dimAtEnd;
+    if (i === at) {
+      const marker = runs.findIndex((run) => run.text.includes('❯'));
+      if (marker === -1) return null;
+      const rest = runs[marker]!.text.slice(runs[marker]!.text.indexOf('❯') + 1);
+      runs.splice(0, marker + 1, ...(rest ? [{ text: rest, dim: runs[marker]!.dim }] : []));
+    }
+    if (dimText(runs) === null) return false;
+  }
+  return true;
 }

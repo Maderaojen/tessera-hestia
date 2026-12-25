@@ -1,0 +1,3 @@
+只回覆 OK 兩個字，不要讀圖
+
+/private/tmp/claude-501/-Users-jen-mbpr-work-2026-tessera-hestia/66c37188-d9a0-41ba-8747-b9df8a503fa9/scratchpad/repro/img1.png

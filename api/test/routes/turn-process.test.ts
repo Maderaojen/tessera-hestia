@@ -3,18 +3,18 @@ import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import * as auth from '../../src/auth.js';
+import * as auth from '../../src/auth/index.js';
 import { createApp } from '../../src/server.js';
 import { clearProcessCache } from '../../src/process/cache.js';
-import type { ConversationSegment, ManagedSession } from '../../src/types.js';
+import type { ConversationSegment, ManagedSession } from '../../src/records/types.js';
 
-vi.mock('../../src/registry.js', () => ({
+vi.mock('../../src/registry/index.js', () => ({
   getSession: vi.fn(),
   getConversation: vi.fn(),
   listSessions: vi.fn(async () => []),
   reconcile: vi.fn(async () => {}),
 }));
-const registry = await import('../../src/registry.js');
+const registry = await import('../../src/registry/index.js');
 
 const TOOL_TOKEN = 'tool-token-for-tests';
 let dir: string;

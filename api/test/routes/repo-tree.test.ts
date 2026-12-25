@@ -5,23 +5,23 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../../src/server.js';
-import { issueSessionToken } from '../../src/auth.js';
-import type { Project } from '../../src/project-store.js';
+import { issueSessionToken } from '../../src/auth/index.js';
+import type { Project } from '../../src/project-store/index.js';
 import type { RepoTreeEntry } from '../../src/contract/repo.js';
 
 // The project's file tree and file contents (phase 2), end to end against
 // a real repo in a temp folder (git 2.43+ on the test host).
 
-vi.mock('../../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+vi.mock('../../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
   CONTROL_KEYS: ['Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab'],
 }));
 
 const store = vi.hoisted(() => ({ project: null as Project | null }));
-vi.mock('../../src/project-store.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/project-store.js')>();
+vi.mock('../../src/project-store/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/project-store/index.js')>();
   return { ...actual, getProject: vi.fn(async (id: string) => (store.project?.id === id ? store.project : undefined)) };
 });
 
@@ -94,7 +94,7 @@ beforeEach(() => {
   auth = `Bearer ${issueSessionToken()}`;
   store.project = {
     id: 'p1', name: 'proj', createdAt: '2026-10-01T00:00:00.000Z', deletedAt: null,
-    paths: [work, plain].map((p, i) => ({ path: p, primary: i === 0, addedAt: '2026-10-01T00:00:00.000Z' })),
+    root: work, links: [{ path: plain, addedAt: '2026-10-01T00:00:00.000Z' }], nextSessionNumber: 1,
   };
 });
 
@@ -209,5 +209,26 @@ describe('GET /api/projects/:id/repo/file', () => {
     expect((await api(`/api/projects/p1/repo/file?${q({ root: plain, path: 'sub/.aws/config' })}`)).body.code).toBe('path_sensitive');
     expect((await api(`/api/projects/p1/repo/tree?${q({ root: plain, dir: 'sub/.aws' })}`)).body.code).toBe('path_sensitive');
     expect((await api(`/api/projects/p1/repo/file?${q({ root: plain, path: 'sub/.env.example' })}`)).body.text).toBe('SECRET=\n');
+  });
+});
+
+// A project in a folder the system guards (macOS's 文件…) whose question
+// nobody has answered: the git panel says so, as the folder picker does,
+// instead of a read that holds one of the backend's file threads for good.
+describe('a project in a guarded folder, still being asked about', () => {
+  it('answers path_permission_pending with the folder', async () => {
+    const { PermissionPending, useProtectedFolders } = await import('../../src/host-platform/protected-folders.js');
+    useProtectedFolders({
+      folderOf: (target) => (target.startsWith(base) ? base : null),
+      read: async (_target, read) => read(),
+      ensure: async (target) => { if (target.startsWith(base)) throw new PermissionPending(base); },
+    });
+    try {
+      const res = await api(`/api/projects/p1/repo/tree?${q({ root: work })}`);
+      expect(res.status).toBe(503);
+      expect(res.body).toMatchObject({ code: 'path_permission_pending', params: { folder: base } });
+    } finally {
+      useProtectedFolders(null);
+    }
   });
 });

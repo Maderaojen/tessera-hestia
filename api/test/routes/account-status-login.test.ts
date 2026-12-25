@@ -4,11 +4,10 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import * as auth from '../../src/auth.js';
+import * as auth from '../../src/auth/index.js';
 import { LoginFlows } from '../../src/account-status/login.js';
-import type { AccountRef } from '../../src/account-status/types.js';
+import type { AccountRef } from '../../src/account-readers/types.js';
 import { API_CAPABILITIES } from '../../src/contract/index.js';
-import { API_FEATURES } from '../../src/routes/meta.js';
 import { createAccountStatusRouter } from '../../src/routes/account-status.js';
 
 // The re-login routes behind the same gate as server.ts's requireAuth (a
@@ -61,7 +60,6 @@ const start = () => asUser(request(app).post(`/account-status/${encodeURICompone
 describe('/account-status re-login', () => {
   it('is a capability', () => {
     expect(API_CAPABILITIES).toContain('account_login');
-    expect(API_FEATURES).toContain('account_login');
   });
 
   it('refuses the local tool token on every route', async () => {

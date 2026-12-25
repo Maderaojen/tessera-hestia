@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { childEnv } from '../child-env.js';
-import { getLaunchProfileCatalog } from '../launch-profiles.js';
+import { childEnv } from '../programs/child-env.js';
+import { getLaunchProfileCatalog } from '../launch-profiles/index.js';
 import { codexSandboxState, setCodexSandboxState } from '../runtimes/codex-sandbox-state.js';
 
 // Checks whether Codex's workspace-write sandbox can run a command on this

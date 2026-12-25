@@ -6,7 +6,7 @@
   "fork.prepare.briefFailed": "Couldn't write the brief: {error}",
   "fork.prepare.parentGone": "The main line's session no longer exists",
   "fork.push.launchFailed": "Didn't start: {detail}",
-  "fork.push.sessionDeletedWorktreeKept": "The session was deleted, but its worktree is still at {worktree}; remove it from this conversation's branch lines or from Worktrees in the Git panel",
+  "fork.push.sessionDeletedWorktreeKept": "The session was deleted; its workspace is still at {worktree}. Remove it from this conversation's branch lines or the workspace list in the Git panel",
   "fork.push.title": "Branch line: {title}",
   "fork.title.branchOf": "{title} (branch line)"
 }

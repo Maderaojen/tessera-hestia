@@ -103,7 +103,7 @@ describe('proposals (llmInitiated ask)', () => {
     const engine = makeEngine();
     await letLlm(engine, 'ask');
     const proposed = await startOk(engine, 'llm');
-    expect(proposed).toMatchObject({ state: 'proposed', startup: null, quotaAtStart: null, depth: 1 });
+    expect(proposed).toMatchObject({ state: 'proposed', startup: null, quotaAtStart: null, depth: 1, childSessionId: null });
     expect(world.notices.at(-1)?.body).toContain('等你核准');
     for (let i = 0; i < 3; i++) await engine.advance();
     expect(world.workspaces).toEqual([]);
@@ -126,8 +126,8 @@ describe('proposals (llmInitiated ask)', () => {
     await engine.advance(); // the trust prompt
     expect(world.trustAnswers).toEqual(['child-1']);
     expect((await engine.get(proposed.id))?.reports.at(-1)?.text).toContain('核准');
-    // Only once.
-    expect(await engine.approve(proposed.id)).toMatchObject({ ok: false, code: 'delegation_state' });
+    // Only once: approved again, made already (ADR 0123).
+    expect(await engine.approve(proposed.id)).toMatchObject({ ok: true, already: true });
   });
 
   it('runs the checks again when approved', async () => {
@@ -150,6 +150,9 @@ describe('proposals (llmInitiated ask)', () => {
     const proposed = await startOk(engine, 'llm');
     const declined = await engine.decline(proposed.id);
     expect(declined.ok && declined.delegation).toMatchObject({ state: 'stopped', stateReason: 'declined', outbox: [{ event: 'declined', to: 'parent' }] });
+    // Declined again (ADR 0123): made already, told once; approving it now is refused.
+    expect(await engine.decline(proposed.id)).toMatchObject({ ok: true, already: true });
+    expect(await engine.approve(proposed.id)).toMatchObject({ ok: false, code: 'delegation_state' });
     parentQuiet();
     await engine.advance();
     expect(sentToParent()).toHaveLength(1);

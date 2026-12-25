@@ -1,7 +1,8 @@
-import type { DelegationWorkspace } from '../../src/contract/delegation.js';
+import type { SpawnWorkspace } from '../../src/contract/workspace.js';
 import type { ScreenReading } from '../../src/launch-guard/decide.js';
 import type { PermissionMode } from '../../src/contract/permissions.js';
-import type { ChildView, DelegationPorts, ParentView, ProfileInfo, SendOutcome } from '../../src/delegation/ports.js';
+import type { ChildView, DelegationPorts, ParentView } from '../../src/delegation/ports.js';
+import type { ProfileInfo, SendOutcome } from '../../src/spawn/ports.js';
 import { capForLlm } from '../../src/permission-modes/policy.js';
 
 // An in-memory app for delegation/ tests: the delegating session, the
@@ -26,7 +27,7 @@ export type World = {
   // What planWorkspace answers for the delegating session's folder.
   repo: boolean;
   workspaceError: string | null;
-  workspaces: DelegationWorkspace[];
+  workspaces: SpawnWorkspace[];
   briefs: Map<string, string>;
   createdSessions: { sessionId: string; cwd: string; projectId: string; delegationId: string; alias: string }[];
   launches: { sessionId: string; profileId: string; permissionMode?: PermissionMode }[];
@@ -73,6 +74,8 @@ export type World = {
   // The delegating conversation's turns (Turn.index, request), and what was asked of it.
   upstreamTurns: { index: number; request: string }[];
   upstreamReads: { sessionId: string; conversationId: string; upTo: number | null }[];
+  // Folders the delegating session's project may be read under (folderInProject).
+  projectFolders: string[];
 };
 
 export function newWorld(): World {
@@ -122,6 +125,7 @@ export function newWorld(): World {
     limitWaits: new Map(),
     upstreamTurns: [{ index: 1, request: '先看一下狀態' }, { index: 2, request: '把狀態加上 --json，交給 Codex 做' }],
     upstreamReads: [],
+    projectFolders: [],
   };
 }
 
@@ -139,6 +143,7 @@ export function fakePorts(world: World): DelegationPorts {
         branch, baseCommit: 'base0001', headAtDelivery: null,
       }
       : { isolation: 'shared', repoRoot: world.repo ? '/work/hestia' : null, path: parentCwd, worktree: null, branch: null, baseCommit: null, headAtDelivery: null }),
+    folderInProject: async (_projectId, folder) => (world.projectFolders.includes(folder) ? folder : null),
     ensureWorkspace: async (workspace) => {
       if (world.workspaceError) throw new Error(world.workspaceError);
       world.workspaces.push(workspace);
@@ -208,7 +213,7 @@ export function fakePorts(world: World): DelegationPorts {
     },
     checkDelivered: async () => world.delivery,
     readScreen: async () => world.screen,
-    skipUpdate: async () => 'answered',
+    answerScreen: async () => 'answered',
     firstReplyAfter: async () => world.firstReply,
     continuityBusy: async (id) => world.continuityBusy || world.busySessions.has(id),
     limitWaitUntil: async (id) => world.limitWaits.get(id) ?? null,

@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,16 +7,13 @@ import { forkPorts } from '../../src/fork/wiring.js';
 import { branchExists } from '../../src/git/worktree.js';
 import { jsonFileStore } from '@maderaojen/json-file-store';
 import { fakePorts, newWorld } from './fake-ports.js';
+import { git } from '../support/git-repo.js';
 
 // A branch line's worktree against a real git repo in a temp folder: made,
 // briefed, and on close removed only when its branch is merged and clean.
 
 let root: string;
 let repo: string;
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'init.defaultBranch=main', ...args], { cwd, encoding: 'utf8' }).trim();
-}
 
 const exists = (target: string) => stat(target).then(() => true, () => false);
 

@@ -1,7 +1,7 @@
 # ADR 0007: Session state machine (CLI lifecycle × the phase of this turn)
 
 - Status: Implemented
-- Updated: 2026-10-15
+- Updated: 2026-10-30
 - 中文: [0007-session-state-machine.md](0007-session-state-machine.md)
 
 The user agreed to all four open points as proposed. All three parts are implemented: part 1 (the pure function); part 2 (splitting the data: `status` keeps only the lifecycle, a new `turnPhase`, migration on read, compatibility fields in the public API); part 3 (unifying the frontend: status lights follow `activity`, a new "possibly stuck" light, and the stop button and the resume-conversation confirmation text follow `turnPhase`).
@@ -78,6 +78,8 @@ Transition table:
 | `replying` | The transcript changes again | `replying` | Clear the stuck hint |
 | `replying` / `awaiting_approval` | Stop pressed | `idle` | Send Esc, import the interrupted turn in the background; record an event (whether the interrupt marker was seen) |
 | `replying` / `awaiting_approval` | `/resume` (manual unlock) | `idle` | Clear the pending tool, clear hints |
+| `replying` / `awaiting_approval` | The CLI takes the send back (an Esc before any reply: the text goes back into its input box, the transcript has no reply) | `idle` | Clear the pending tool, clear hints; mark the send taken back and list it for the user; record an event |
+| `idle` (after a stop) | The same | `idle` | Mark the send taken back and list it for the user |
 | Any | `runtime` leaves `ready` | `idle` | Clear the pending tool, hints and observations |
 
 Any combination not in the table makes no transition, and tests check each one.
@@ -91,6 +93,8 @@ Note: "the app sends a message" is accepted in every phase, not only `idle`. The
 `registry.applyTurnTransition(sessionId, conversationId, result)`: applies the function's result, writes once, pushes SSE once. Nothing else writes `turn.phase`, `pendingInteraction` or the stuck hint directly. Writes of `runtime` stay in the existing launch / clear / resume / reconciliation functions, but the allowed transitions are checked in one place.
 
 Implementation (part 2): the write entry point is `applyTurnEffects` in `sync/turnEffects.ts` (`turnPhase` changes only through `enter_phase`); every write of `status` goes through `lifecycleTransition` in `registry.ts`, checked against `LIFECYCLE_TRANSITIONS`, and an unexpected transition only logs a warning and is applied anyway. `runtime_left_ready` is sent by `applyRuntimeLeftReady` when the CLI exits, when reconciliation finds tmux gone, and when `/clear` or a conversation switch begins.
+
+Entering `idle` also records what ended the turn (`turnEndedBy`, 2026-10-25): the transcript saying so itself (`transcript`), quiet for a CLI whose transcript can't tell (`quiescence`), the safety net of an idle pane while the transcript is still mid-turn (`pane`), the stop button (`stop`), the manual unlock (`manual_resume`), or the CLI taking the send back (`cancelled`, 2026-10-30). Only the first two count as a finished reply, and only those are notified.
 
 ### 4. Separate the uses of `lastUserMessageAt`
 

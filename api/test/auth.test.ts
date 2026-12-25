@@ -4,16 +4,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-let auth: typeof import('../src/auth.js');
+let auth: typeof import('../src/auth/index.js');
+let lockout: typeof import('../src/auth/lockout.js');
+let pairing: typeof import('../src/auth/pairing.js');
 let passwordHash: string;
 
 beforeEach(async () => {
   vi.resetModules();
-  const fresh = await import('../src/auth.js');
+  const fresh = await import('../src/auth/index.js');
   passwordHash = fresh.hashPassword('correct-horse-battery-staple');
   process.env.AUTH_USERNAME = 'alice';
   process.env.AUTH_PASSWORD_HASH = passwordHash;
   auth = fresh;
+  lockout = await import('../src/auth/lockout.js');
+  pairing = await import('../src/auth/pairing.js');
 });
 
 afterEach(() => {
@@ -53,7 +57,7 @@ describe('verifyCredentials', () => {
     vi.resetModules();
     delete process.env.AUTH_USERNAME;
     delete process.env.AUTH_PASSWORD_HASH;
-    const unconfigured = await import('../src/auth.js');
+    const unconfigured = await import('../src/auth/index.js');
     expect(await unconfigured.verifyCredentials('', '')).toBeNull();
     expect(await unconfigured.verifyCredentials('alice', 'anything')).toBeNull();
   });
@@ -190,10 +194,12 @@ describe('login tokens across a restart', () => {
 
   // What main.ts does at startup, in a fresh copy of the module: nothing
   // in memory survives, only what's on disk.
-  async function restart(): Promise<typeof import('../src/auth.js')> {
+  async function restart(): Promise<typeof import('../src/auth/index.js')> {
     await auth.__sessionTokensWrittenForTests();
     vi.resetModules();
-    auth = await import('../src/auth.js');
+    auth = await import('../src/auth/index.js');
+    lockout = await import('../src/auth/lockout.js');
+    pairing = await import('../src/auth/pairing.js');
     await auth.loadSessionTokens(file);
     return auth;
   }
@@ -356,11 +362,37 @@ describe('login tokens across a restart', () => {
     expect(auth.isValidToken(token)).toBe(true);
   });
 
+  it('keeps a login’s device name and who let it in across a restart', async () => {
+    const approver = auth.issueSessionToken(undefined, { device: 'iPhone · Hestia App' });
+    const code = pairing.issuePairingCode({ kind: 'approval', ...auth.granterForRequest({ headers: { authorization: `Bearer ${approver}` }, socket: {} } as never)! });
+    const token = auth.redeemPairingCode(code, 'Mac · Hestia App')!;
+    await restart();
+    const listed = auth.listLoginSessions(token, { username: 'alice', localOnly: false }).find((session) => session.current)!;
+    expect(listed.device).toBe('Mac · Hestia App');
+    expect(listed.grantedBy).toEqual({ kind: 'approval', device: 'iPhone · Hestia App', at: expect.any(Number), signedIn: true });
+  });
+
+  it('drops a malformed name or grant on its own, keeping the login', async () => {
+    const token = auth.issueSessionToken();
+    await auth.__sessionTokensWrittenForTests();
+    const stored = JSON.parse(await readFile(file, 'utf8')) as { tokens: Record<string, unknown>[] };
+    stored.tokens[0].device = 42;
+    stored.tokens[0].grantedBy = { kind: 'magic', session: 'x', device: null, at: 1 };
+    await writeFile(file, JSON.stringify(stored));
+    await restart();
+    expect(auth.isValidToken(token)).toBe(true);
+    const listed = auth.listLoginSessions(token, { username: 'alice', localOnly: false })[0];
+    expect(listed).not.toHaveProperty('device');
+    expect(listed).not.toHaveProperty('grantedBy');
+  });
+
   // So a test that only issues tokens never writes to a real state dir,
   // and nothing can overwrite the saved tokens before they were read.
   it('writes nothing until loadSessionTokens has run', async () => {
     vi.resetModules();
-    auth = await import('../src/auth.js');
+    auth = await import('../src/auth/index.js');
+    lockout = await import('../src/auth/lockout.js');
+    pairing = await import('../src/auth/pairing.js');
     auth.issueSessionToken();
     await auth.__sessionTokensWrittenForTests();
     await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
@@ -377,65 +409,65 @@ describe('login lockout', () => {
   });
 
   it('is not locked before any failures', () => {
-    expect(auth.isLoginLocked('1.2.3.4')).toBe(false);
+    expect(lockout.isLoginLocked('1.2.3.4')).toBe(false);
   });
 
   it('locks a source after the failure threshold, but leaves other sources alone', () => {
-    for (let i = 0; i < 5; i++) auth.recordLoginFailure('1.2.3.4');
-    expect(auth.isLoginLocked('1.2.3.4')).toBe(true);
-    expect(auth.isLoginLocked('5.6.7.8')).toBe(false);
+    for (let i = 0; i < 5; i++) lockout.recordLoginFailure('1.2.3.4');
+    expect(lockout.isLoginLocked('1.2.3.4')).toBe(true);
+    expect(lockout.isLoginLocked('5.6.7.8')).toBe(false);
   });
 
   it('a success clears the failure count, so lockout no longer applies', () => {
-    for (let i = 0; i < 4; i++) auth.recordLoginFailure('1.2.3.4');
-    auth.recordLoginSuccess('1.2.3.4');
-    auth.recordLoginFailure('1.2.3.4');
-    expect(auth.isLoginLocked('1.2.3.4')).toBe(false);
+    for (let i = 0; i < 4; i++) lockout.recordLoginFailure('1.2.3.4');
+    lockout.recordLoginSuccess('1.2.3.4');
+    lockout.recordLoginFailure('1.2.3.4');
+    expect(lockout.isLoginLocked('1.2.3.4')).toBe(false);
   });
 
   it('the lockout expires after its window passes', () => {
-    for (let i = 0; i < 5; i++) auth.recordLoginFailure('1.2.3.4');
-    expect(auth.isLoginLocked('1.2.3.4')).toBe(true);
+    for (let i = 0; i < 5; i++) lockout.recordLoginFailure('1.2.3.4');
+    expect(lockout.isLoginLocked('1.2.3.4')).toBe(true);
     vi.advanceTimersByTime(15 * 60 * 1000 + 1);
-    expect(auth.isLoginLocked('1.2.3.4')).toBe(false);
+    expect(lockout.isLoginLocked('1.2.3.4')).toBe(false);
   });
 
   it('forgets sources that failed a little and then went quiet, so the map cannot grow forever', () => {
-    for (let i = 0; i < 200; i++) auth.recordLoginFailure(`10.0.${Math.floor(i / 250)}.${i % 250}`);
-    auth.recordLoginSuccess('10.0.0.0'); // keep the global cap out of this test
-    expect(auth.__loginAttemptSourcesForTests()).toBe(199);
+    for (let i = 0; i < 200; i++) lockout.recordLoginFailure(`10.0.${Math.floor(i / 250)}.${i % 250}`);
+    lockout.recordLoginSuccess('10.0.0.0'); // keep the global cap out of this test
+    expect(lockout.__loginAttemptSourcesForTests()).toBe(199);
     vi.advanceTimersByTime(15 * 60 * 1000 + 1);
-    auth.isLoginLocked('anyone');
-    expect(auth.__loginAttemptSourcesForTests()).toBe(0);
+    lockout.isLoginLocked('anyone');
+    expect(lockout.__loginAttemptSourcesForTests()).toBe(0);
   });
 
   it('an old failure below the threshold no longer counts toward a lockout', () => {
-    for (let i = 0; i < 4; i++) auth.recordLoginFailure('1.2.3.4');
+    for (let i = 0; i < 4; i++) lockout.recordLoginFailure('1.2.3.4');
     vi.advanceTimersByTime(15 * 60 * 1000 + 1);
-    auth.recordLoginFailure('1.2.3.4');
-    expect(auth.isLoginLocked('1.2.3.4')).toBe(false);
+    lockout.recordLoginFailure('1.2.3.4');
+    expect(lockout.isLoginLocked('1.2.3.4')).toBe(false);
   });
 
   it('refuses everyone once too many failures pile up across sources, until they age out', () => {
     // 10 sources, one failure each: none is locked on its own.
-    for (let i = 0; i < 10; i++) auth.recordLoginFailure(`198.51.100.${i}`);
-    expect(auth.isLoginLocked('203.0.113.1')).toBe(true);
-    expect(auth.isLoginLocked('198.51.100.0')).toBe(true);
+    for (let i = 0; i < 10; i++) lockout.recordLoginFailure(`198.51.100.${i}`);
+    expect(lockout.isLoginLocked('203.0.113.1')).toBe(true);
+    expect(lockout.isLoginLocked('198.51.100.0')).toBe(true);
     vi.advanceTimersByTime(15 * 60 * 1000 + 1);
-    expect(auth.isLoginLocked('203.0.113.1')).toBe(false);
+    expect(lockout.isLoginLocked('203.0.113.1')).toBe(false);
   });
 
   it('stays open just under the global cap', () => {
-    for (let i = 0; i < 9; i++) auth.recordLoginFailure(`198.51.100.${i}`);
-    expect(auth.isLoginLocked('203.0.113.1')).toBe(false);
+    for (let i = 0; i < 9; i++) lockout.recordLoginFailure(`198.51.100.${i}`);
+    expect(lockout.isLoginLocked('203.0.113.1')).toBe(false);
   });
 
   it('a success takes that source\'s failures back out of the global count', () => {
-    for (let i = 0; i < 5; i++) auth.recordLoginFailure(`198.51.100.${i}`);
-    for (let i = 0; i < 4; i++) auth.recordLoginFailure('203.0.113.7');
-    auth.recordLoginSuccess('203.0.113.7');
-    for (let i = 0; i < 4; i++) auth.recordLoginFailure(`192.0.2.${i}`);
-    expect(auth.isLoginLocked('203.0.113.1')).toBe(false);
+    for (let i = 0; i < 5; i++) lockout.recordLoginFailure(`198.51.100.${i}`);
+    for (let i = 0; i < 4; i++) lockout.recordLoginFailure('203.0.113.7');
+    lockout.recordLoginSuccess('203.0.113.7');
+    for (let i = 0; i < 4; i++) lockout.recordLoginFailure(`192.0.2.${i}`);
+    expect(lockout.isLoginLocked('203.0.113.1')).toBe(false);
   });
 });
 
@@ -474,9 +506,9 @@ describe('loginSource', () => {
     vi.useFakeTimers();
     try {
       for (let n = 0; n < 5; n++) {
-        auth.recordLoginFailure(auth.loginSource(request({ 'x-forwarded-for': `10.9.9.${n}, 100.64.0.5`, 'x-real-ip': `10.8.8.${n}` })));
+        lockout.recordLoginFailure(auth.loginSource(request({ 'x-forwarded-for': `10.9.9.${n}, 100.64.0.5`, 'x-real-ip': `10.8.8.${n}` })));
       }
-      expect(auth.isLoginLocked(auth.loginSource(request({ 'x-forwarded-for': '10.9.9.99, 100.64.0.5' })))).toBe(true);
+      expect(lockout.isLoginLocked(auth.loginSource(request({ 'x-forwarded-for': '10.9.9.99, 100.64.0.5' })))).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -486,10 +518,12 @@ describe('loginSource', () => {
 
 describe('absolute session lifetime', () => {
   it('expires after 90 days even with regular activity', () => {
+    // The clock held from before the token is issued: a token issued a
+    // millisecond after `now` would be 1ms short of 90 days at the end.
     const now = Date.now();
-    const token = auth.issueSessionToken();
-    const clock = vi.spyOn(Date, 'now');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
     try {
+      const token = auth.issueSessionToken();
       for (const days of [20, 40, 60, 80]) {
         clock.mockReturnValue(now + days * 86400000);
         expect(auth.accountForToken(token, true)).not.toBeNull();
@@ -548,6 +582,45 @@ describe('stream parent identity', () => {
   });
 });
 
+
+describe('who let a login in', () => {
+  const alice = { username: 'alice', localOnly: false };
+  const asRequest = (token: string) => ({ headers: { authorization: `Bearer ${token}` }, socket: {} }) as never;
+
+  it('a login with a name is listed with it; one without has none', () => {
+    const named = auth.issueSessionToken(alice, { device: 'Pixel · Hestia App' });
+    const plain = auth.issueSessionToken(alice);
+    expect(auth.listLoginSessions(named, alice).find((s) => s.current)).toMatchObject({ device: 'Pixel · Hestia App' });
+    const old = auth.listLoginSessions(plain, alice).find((s) => s.current)!;
+    expect(old).not.toHaveProperty('device');
+    expect(old).not.toHaveProperty('grantedBy');
+  });
+
+  it('the granting device’s name comes from its login, else from what it says now', () => {
+    const named = auth.issueSessionToken(alice, { device: 'iPhone · Hestia App' });
+    const unnamed = auth.issueSessionToken(alice);
+    expect(auth.granterForRequest(asRequest(named), 'something else')?.device).toBe('iPhone · Hestia App');
+    expect(auth.granterForRequest(asRequest(unnamed), 'Mac · Hestia App')?.device).toBe('Mac · Hestia App');
+    expect(auth.granterForRequest(asRequest(unnamed))?.device).toBeNull();
+    expect(auth.granterForRequest({ headers: {}, socket: {} } as never)).toBeNull();
+  });
+
+  it('keeps the granter’s name after its login ends, and says it ended; never gives out its digest', () => {
+    const inviter = auth.issueSessionToken(alice, { device: 'iPhone · Hestia App' });
+    const granter = auth.granterForRequest(asRequest(inviter))!;
+    const token = auth.redeemPairingCode(pairing.issuePairingCode({ kind: 'invite', ...granter }), 'Pixel · Hestia App')!;
+    auth.revokeToken(inviter);
+    expect(auth.isValidToken(token)).toBe(true);
+    const listed = auth.listLoginSessions(token, alice).find((s) => s.current)!;
+    expect(listed.grantedBy).toEqual({ kind: 'invite', device: 'iPhone · Hestia App', at: expect.any(Number), signedIn: false });
+    expect(JSON.stringify(listed)).not.toContain(granter.session);
+  });
+
+  it('`hestia pair`’s code lets nobody in on anyone’s behalf', () => {
+    const token = auth.redeemPairingCode(pairing.issuePairingCode(), 'iPhone')!;
+    expect(auth.listLoginSessions(token, alice).find((s) => s.current)).not.toHaveProperty('grantedBy');
+  });
+});
 
 describe('session revocation ownership', () => {
   it('cannot list or revoke another account sessions', () => {

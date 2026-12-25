@@ -1,9 +1,13 @@
 {
+  "account.probe.agySignedOut": "Agy isn't signed in. Run agy in a terminal to sign in first",
+  "account.probe.agyUnreadable": "Couldn't read the usage Agy reported",
+  "account.probe.claudeNoAnswer": "Claude didn't report its usage",
+  "account.probe.claudeUnreadable": "Couldn't read the usage Claude reported",
   "account.probe.commandNotFound": "Command not found: {command}",
-  "account.probe.loginRequired": "The CLI asks to log in",
-  "account.probe.trustUnanswered": "The CLI's folder trust prompt couldn't be answered automatically",
-  "account.probe.unsupported": "Reading usage isn't supported for this provider yet",
+  "account.probe.loginRequired": "The CLI asks you to sign in",
+  "account.probe.unsupported": "Usage can't be read for this kind of account",
   "account.window.fiveHour": "5 hours",
+  "account.window.fiveHourOf": "5 hours ({qualifier})",
   "account.window.minutes": "{minutes} minutes",
   "account.window.sevenDay": "7 days",
   "account.window.sevenDayOf": "7 days ({qualifier})"

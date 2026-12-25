@@ -1,0 +1,24 @@
+# shellcheck shell=bash
+# The tmux install.sh puts in this user's own folder when the machine has
+# none, or one older than TMUX_PIN_MINIMUM — no root (user-tools.sh,
+# docs/plans/install-no-root.md). The one place these are written: change
+# a version here, with the SHA-256s of that micromamba release (its
+# micromamba-<platform>.sha256 files), and every install moves to it.
+#
+# tmux comes from conda-forge, installed by mamba's micromamba (one static
+# binary). conda-forge spells tmux 3.8 as 3.8_, hence the exact spec.
+
+# The oldest machine tmux used as it is (tmux new-session -e needs 3.0).
+TMUX_PIN_MINIMUM=3.0
+# What `tmux -V` says of the pinned one.
+TMUX_PIN_VERSION=3.8
+TMUX_PIN_CONDA_SPEC='tmux==3.8_'
+TMUX_PIN_CHANNEL=conda-forge
+
+MICROMAMBA_PIN_VERSION=2.10.0-0
+MICROMAMBA_PIN_URL_BASE=https://github.com/mamba-org/micromamba-releases/releases/download
+# One per conda platform (platform_conda_subdir), '-' written as '_'.
+MICROMAMBA_PIN_SHA256_linux_64=701f39c06f8e6a670a0e186c8479b9e5c0502a2f0cda6cef65d83bdd2875e8bd
+MICROMAMBA_PIN_SHA256_linux_aarch64=3bb56786e21b9b24024f599fe9185b4a59dc3f9f59937a42311ee583adbbb23c
+MICROMAMBA_PIN_SHA256_osx_64=8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172
+MICROMAMBA_PIN_SHA256_osx_arm64=c547639f5caf742236641c362746abb4a3505774753ecd08fe341643670c4c01

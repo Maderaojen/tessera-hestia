@@ -1,11 +1,19 @@
 import type { LimitHit } from '../contract/continuity.js';
 import type { InteractionScreen } from '../contract/sessions.js';
-import type { PendingInteraction, Provider, Turn } from '../types.js';
+import type { SubagentSummary } from '../contract/subagents.js';
+import type { PendingInteraction, Provider, Turn } from '../records/types.js';
 import type { Msg } from './msg.js';
 import type { ObservedPermissionModes } from './permission-mode.js';
 
 export type LocateOpts = {
   cwd: string;
+  /**
+   * Where the session was before its folder was renamed or its project's
+   * root changed (ManagedSession.priorCwds): a transcript that recorded one
+   * of these as its folder is still the session's (Codex's session_meta.cwd
+   * is never rewritten; docs/plans/project-roots.md B5).
+   */
+  priorCwds?: readonly string[];
   providerSessionId: string | null;
   launchedAfter: string; // ISO timestamp
   conversationRoot?: string;
@@ -15,28 +23,13 @@ export type TranscriptLookupResult =
   | { status: 'resolved'; file: string; identity: 'pinned_id' | 'verified_metadata' | 'claude_clear_heuristic' }
   | { status: 'pending' | 'not_found' | 'ambiguous' };
 
-export type SubagentStatus = 'running' | 'completed' | 'failed' | 'stopped';
-
-// One subagent the CLI delegated to from this conversation, as its main
-// transcript records it. The subagent's own messages live elsewhere and
-// are only read on request (readSubagentMessages).
-export type SubagentSummary = {
-  agentId: string;
-  description: string;
-  subagentType: string | null;
-  background: boolean;
-  status: SubagentStatus;
-  startedAt: string | null;
-  endedAt: string | null;
-  // The CLI's own one-line summary from the ending notification, if any.
-  summary: string | null;
-  // The model it runs on, when the CLI records it (Codex does).
-  model?: string | null;
-};
-
 // A turn still going at the end of the transcript (TranscriptAdapter.openTurnAtEnd).
 // `at` is the opening message's time, for a `user` turn whose message has one.
 export type OpenTurn = { openedBy: 'user' | 'cli'; at: string | null };
+
+// A slash command the CLI ran itself, done (TranscriptAdapter.parseLocalCommandEnds).
+// `command`: "/x" as the transcript names it, or null where it doesn't.
+export type LocalCommandEnd = { command: string | null; at: string };
 
 // A background subagent the main transcript says is still out (started or
 // set running again, no end recorded since): the cheap signal the poller
@@ -66,11 +59,38 @@ export type CapabilityResult<T> =
   | { status: 'unknown' };
 
 /**
+ * How a CLI's sends show up in what Hestia can read, for the delivery check
+ * (sync/delivery.ts): one per CLI, on its
+ * adapter (TranscriptAdapter.delivery). The decisions themselves
+ * (providers/delivery-rules.ts tracksSend, runsLocally) read only this.
+ */
+export type DeliveryRules = {
+  /**
+   * `!` shell commands run in the terminal and are never written to the
+   * transcript (Agy 1.5.23): such a send isn't tracked (never "possibly
+   * undelivered"), and a turn waiting on one settles once no turn started
+   * and the pane is back at its input box (polling/index.ts). False for a CLI
+   * that records them (Claude Code, providers/claude-bash.ts; Codex,
+   * providers/codex-bash.ts).
+   */
+  readonly bangUnrecorded: boolean;
+  /**
+   * How long a send may go with no evidence of it (in the transcript, or the
+   * pane seen busy since) before it is unconfirmed: shown as possibly
+   * undelivered. A mid-reply send's clock starts when the reply is over.
+   */
+  readonly graceMs: number;
+};
+
+/**
  * A CLI's transcript format: where a conversation's transcript lives and how
  * to read it. Everything about running the CLI itself (argv, process
  * identity, exit, session identity) belongs to its runtime driver
  * (runtimes/types.ts RuntimeDriver).
  */
+/** One compaction of a conversation (TranscriptAdapter.parseCompactions). */
+export type TranscriptCompaction = { id: string; at: string; summary: string | null };
+
 export type TranscriptAdapter = {
   name: Provider;
   locateSessionFile(opts: LocateOpts): Promise<TranscriptLookupResult>;
@@ -92,16 +112,37 @@ export type TranscriptAdapter = {
   // of what arrived. Optional: a CLI that writes the message at once needs
   // none.
   parseTurnStarts?(sessionFilePath: string): Promise<string[]>;
+  // Messages the CLI holds in its own input queue (sent while a reply was
+  // being written) and has not written as messages yet, oldest first, with
+  // when each was queued. Evidence such a send is still coming, so the turn
+  // waiting for it isn't ended by the reply before it. Optional: a CLI that
+  // records no queue gives none, and the poller can't tell.
+  parseQueuedPrompts?(sessionFilePath: string): Promise<{ text: string; at: string | null }[]>;
   parseTurns(sessionFilePath: string): Promise<Turn[]>;
   // When the CLI wrote its own compaction summaries: records shaped like a
   // user message that nobody sent (Claude Code's isCompactSummary), never
   // among parseMessages. Lets a turn that was opened on one — by a Hestia
-  // that still read it as a message — end on its own (polling.ts). Optional:
+  // that still read it as a message — end on its own (polling/index.ts). Optional:
   // a CLI that records compaction apart from its messages (Codex's
   // `compacted` item) needs none.
   parseCompactionSummaryTimes?(sessionFilePath: string): Promise<string[]>;
+  // Each place the CLI compacted the conversation, oldest first: when, and
+  // the summary it wrote for the model to go on from (null when the CLI has
+  // since cleared it, a later summary in its place). Optional: a CLI whose
+  // transcript doesn't say gives none.
+  parseCompactions?(sessionFilePath: string): Promise<TranscriptCompaction[]>;
+  // When each slash command the CLI ran itself (not one that prompts the
+  // model) was done, by name where the transcript names it (null: some
+  // command, unnamed). Such a command writes no reply, so the turn of a send
+  // that was one ends here (polling/index.ts, sync/turns.ts). Optional: a CLI that
+  // records none leaves it to the pane, where it can be read.
+  parseLocalCommandEnds?(sessionFilePath: string): Promise<LocalCommandEnd[]>;
+  // How this CLI's sends show up, for the delivery check: everything about
+  // delivery that differs between CLIs (providers/delivery-rules.ts).
+  // Absent: the usual rules (RECORDED_BANG_DELIVERY).
+  delivery?: DeliveryRules;
   // Structural "is the model still mid-turn" check, used to gate
-  // finalizing a turn in polling.ts — a transcript can sit unchanged for
+  // finalizing a turn in polling/index.ts — a transcript can sit unchanged for
   // several seconds between two tool calls in the same turn (waiting on a
   // slow tool, or just the model thinking), which the file-quiescence
   // heuristic alone can't tell apart from "actually done". The result is
@@ -135,6 +176,11 @@ export type TranscriptAdapter = {
   // transcript while a prompt waits (Claude Code 2.1.284). Absent means the
   // CLI's prompts can't be read from its pane.
   readPaneInteraction?(paneText: string): PaneInteraction | null;
+  // The CLI evidently waits on a choice the reading above doesn't know (a
+  // menu under its cursor, not busy, not at its input box): the app can't
+  // show its options, only say so and offer the terminal and its keys.
+  // Absent: no such reading (the screen is then only the stuck hint's).
+  paneShowsUnrecognizedPrompt?(paneText: string): boolean;
   // The next message the CLI itself suggests, drawn as dim ghost text in its
   // empty input box (Claude Code's prompt suggestion), read from a capture
   // that keeps attributes (`capture-pane -e`): without them it looks exactly
@@ -178,4 +224,7 @@ export type TranscriptAdapter = {
   // records it (permission-mode.ts). Read every poll from the cached
   // transcript. Absent means this CLI's mode can't be read.
   readPermissionModes?(sessionFilePath: string): Promise<ObservedPermissionModes>;
+  // The model the CLI last answered with, as it names it (cli-model.ts);
+  // null when none is recorded yet. Absent means this CLI's can't be read.
+  readModel?(sessionFilePath: string): Promise<string | null>;
 };

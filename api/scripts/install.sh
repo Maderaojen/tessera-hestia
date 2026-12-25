@@ -110,7 +110,11 @@ INTERACTIVE=1
 [ -t 0 ] || INTERACTIVE=0
 OPT_USERNAME="" OPT_PORT="" OPT_CORS="" OPT_STATE_DIR="" OPT_SESSION_PREFIX="" OPT_SERVICE_NAME="" OPT_COMMAND_NAME=""
 TS_HTTPS_PORT=443
-PASSWORD_STDIN=0 TAILSCALE=0 SERVICE=1 BUILD=1 DEPS_ONLY=0 UNINSTALL=0 PURGE=0 BUNDLED_NODE=0 UPDATE_NODE=0 STATUS=0 LINGER=1
+WITH_JANUS=0
+# --with-web: a source checkout builds its web/ too, which the backend then
+# serves for `hestia web`. A release bundle has it.
+WITH_WEB=0
+PASSWORD_STDIN=0 TAILSCALE=0 TAILSCALE_SET=0 TAILSCALE_DEFAULT=0 SERVICE=1 BUILD=1 DEPS_ONLY=0 UNINSTALL=0 PURGE=0 BUNDLED_NODE=0 UPDATE_NODE=0 UPDATE_TAILSCALE=0 STATUS=0 LINGER=1
 
 need_arg() { [ $# -ge 2 ] && [ -n "$2" ] || die "$(msg install.option.needsValue option "$1")"; }
 while [ $# -gt 0 ]; do
@@ -124,7 +128,10 @@ while [ $# -gt 0 ]; do
     --cors-origins) need_arg "$@"; OPT_CORS="$2"; shift ;;
     --state-dir) need_arg "$@"; OPT_STATE_DIR="$2"; shift ;;
     --session-prefix) need_arg "$@"; OPT_SESSION_PREFIX="$2"; shift ;;
-    --tailscale) TAILSCALE=1 ;;
+    --with-janus) WITH_JANUS=1 ;;
+    --with-web) WITH_WEB=1 ;;
+    --tailscale) TAILSCALE=1; TAILSCALE_SET=1 ;;
+    --no-tailscale) TAILSCALE=0; TAILSCALE_SET=1 ;;
     --tailscale-https-port) need_arg "$@"; TS_HTTPS_PORT="$2"; shift ;;
     --service-name) need_arg "$@"; OPT_SERVICE_NAME="$2"; shift ;;
     --command-name) need_arg "$@"; OPT_COMMAND_NAME="$2"; shift ;;
@@ -132,6 +139,7 @@ while [ $# -gt 0 ]; do
     --no-linger) LINGER=0 ;;
     --bundled-node) BUNDLED_NODE=1 ;;
     --update-node) UPDATE_NODE=1 ;;
+    --update-tailscale) UPDATE_TAILSCALE=1 ;;
     --skip-build) BUILD=0 ;;
     --deps-only) DEPS_ONLY=1 ;;
     --uninstall) UNINSTALL=1 ;;
@@ -144,6 +152,13 @@ while [ $# -gt 0 ]; do
 done
 # The password would otherwise be read from the same stdin as the answers.
 [ "$PASSWORD_STDIN" = 1 ] && INTERACTIVE=0
+# Tailscale is the way in to recommend (docs/plans/connect-flow.md stage 4):
+# a person at a terminal gets it unless they say --no-tailscale; a run
+# with no one to ask (-y, a release upgrade) keeps doing what it was told.
+if [ "$TAILSCALE_SET" = 0 ] && [ "$INTERACTIVE" = 1 ]; then
+  TAILSCALE=1
+  TAILSCALE_DEFAULT=1
+fi
 
 # This user's own Node.js, when the machine's is missing or too old (see
 # download_node): beside the program in HESTIA_HOME, which the one-line
@@ -159,10 +174,15 @@ NODE_HOME="${HESTIA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/hestia}/node"
 # the same functions, and the rest of this script calls only these
 # (test/install-script.test.ts holds both to this list):
 #
-#   platform_service_configure NAME   SERVICE_NAME, SERVICE_FILE from --service-name
+#   platform_service_configure NAME   SERVICE_NAME, SERVICE_FILE, SERVICE_BASE_NAME (the name
+#                                     without its platform prefix or suffix, for .env)
 #   platform_service_available        whether a service can be installed now
 #   platform_service_unavailable_warn why not (a warning)
 #   platform_service_working_dir      the code folder the installed service runs
+#   platform_service_launcher         the program the service runs node under, built when
+#                                     needed (macOS: a signed app the folder permissions
+#                                     belong to; SERVICE_LAUNCHER_EXE, SERVICE_LAUNCHER_APP,
+#                                     both empty where there is none)
 #   platform_service_install          write the service and (re)start it
 #   platform_service_status           one line: is it installed, is it running
 #   platform_service_remove           stop and remove it (--uninstall)
@@ -172,9 +192,15 @@ NODE_HOME="${HESTIA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/hestia}/node"
 #   platform_node_os                  the OS part of nodejs.org's file names
 #   platform_sha256_available         whether a SHA-256 checker is there
 #   platform_sha256_check             check "HASH  FILE" lines on stdin, quietly
+#   platform_conda_subdir             conda's name for this OS and CPU (linux-64, osx-arm64)
 #   platform_tailscale_pick           set TS_CMD to a tailscale that answers
 #   platform_tailscale_provide        make one answer, or die saying how
 #   platform_tailscale_serve_failed   what to do when `tailscale serve` failed
+#   platform_tailscale_update [1]     update the Tailscale this script installed
+#   platform_folder_access_offer NODE STATE  ask to let the service read guarded folders (macOS)
+#   platform_has_desktop              whether a browser here is in front of the person
+#                                     (a desktop session, not over SSH): `hestia web` opens it
+#                                     (1: asked for; say so when there is none)
 #
 # A module may use everything this script defines before sourcing it (msg,
 # say, note, ok, warn, die, link, confirm, run_quiet, have, ts_json, the
@@ -188,9 +214,22 @@ choose_platform() {
   esac
 }
 HESTIA_PLATFORM="$(choose_platform)" || exit 1
+# The backend's heap ceiling in MB (node --max-old-space-size; the service
+# file each platform module writes): its own heap only, never the service's
+# other processes. Upkeep's memory line follows whatever ceiling the
+# backend runs with (extensions/upkeep/budget.ts rssRestartMb). 768 since
+# 2026-12-10 (Q-T1054): heap used was 180–360 MB on dev with 10 sessions,
+# so twice the most seen; 1536 left room for a cache that outgrew its count.
+SERVICE_HEAP_CEILING_MB=768
 # shellcheck source=install/platform-linux.sh
 . "$API_DIR/scripts/install/platform-$HESTIA_PLATFORM.sh"
-platform_service_configure "${OPT_SERVICE_NAME:-$DEFAULT_UNIT_NAME}"
+# tmux (and next Node.js) in this user's own folders when the machine's
+# won't do: ensure_user_tmux.
+# shellcheck source=install/user-tools.sh
+. "$API_DIR/scripts/install/user-tools.sh"
+# The Node.js release download_node takes, with its SHA-256s.
+# shellcheck source=install/node.pin
+. "$API_DIR/scripts/install/node.pin"
 [[ "$TS_HTTPS_PORT" =~ ^[0-9]+$ ]] && [ "$TS_HTTPS_PORT" -ge 1 ] && [ "$TS_HTTPS_PORT" -le 65535 ] || die "$(msg install.option.badTailscalePort port "$TS_HTTPS_PORT")"
 
 # ask QUESTION DEFAULT — the answer, or DEFAULT when not asking.
@@ -248,6 +287,21 @@ command_name() {
 }
 COMMAND_NAME="$(command_name)"
 LINK="$BIN_DIR/$COMMAND_NAME"
+
+# service_unit_name — the service's name: --service-name, else what the
+# last install wrote to .env (HESTIA_SERVICE_NAME), else hestia-api. An
+# install from before HESTIA_SERVICE_NAME was written has none; the dev
+# installs scripts/split-dev.sh and scripts/bootstrap-host.sh made then
+# always paired --command-name hestia-dev with --service-name
+# hestia-dev-api, so that command name stands for that service (as
+# host-platform/shared.ts installedServiceName reads it), and a re-run
+# never moves a dev install onto production's service.
+service_unit_name() {
+  local name="${OPT_SERVICE_NAME:-$(env_get HESTIA_SERVICE_NAME)}"
+  if [ -z "$name" ] && [ "$(env_get HESTIA_COMMAND_NAME)" = hestia-dev ]; then name=hestia-dev-api; fi
+  printf '%s' "${name:-$DEFAULT_UNIT_NAME}"
+}
+platform_service_configure "$(service_unit_name)"
 
 # The state dir the API picks when nothing names one (config.ts
 # resolveHostPaths, maderaHome): MADERA_HOME/hestia, else the XDG one.
@@ -557,6 +611,39 @@ serve_ports_for() {
     .map(([hostPort]) => hostPort.split(':').pop()).join(' ')" || true
 }
 
+# The machine's signpost: one fixed port that
+# says where its Hestia installs are, answered by any of them. The number is
+# api/src/contract/signpost.ts SIGNPOST_PORT (install-script.test.ts checks).
+SIGNPOST_PORT=8159
+SIGNPOST_URL="http://127.0.0.1:$SIGNPOST_PORT"
+
+# Serves the signpost on the tailnet. Never over something else's serve, and
+# no reason to stop: without it the apps try the installer's usual ports.
+serve_signpost() {
+  local target
+  target="$(serve_target "$SIGNPOST_PORT")"
+  [ "$target" != "$SIGNPOST_URL" ] || return 0
+  if [ -n "$target" ]; then
+    warn "$(msg install.tailscale.signpostTaken port "$SIGNPOST_PORT" target "$target")"
+  elif ! ts serve --bg --https="$SIGNPOST_PORT" "$SIGNPOST_URL" >>"$LOG_FILE" 2>&1; then
+    warn "$(msg install.tailscale.signpostFailed port "$SIGNPOST_PORT")"
+  fi
+}
+
+# unregister_signpost STATE_DIR — this install no longer listed; the serve
+# goes with the machine's last one.
+unregister_signpost() {
+  local dir command
+  dir="$(dirname "$1")/hestia-installs"
+  command="$(env_get HESTIA_COMMAND_NAME)"
+  [ -d "$dir" ] || return 0
+  rm -f "$dir/${command:-hestia}.json"
+  rmdir "$dir" 2>/dev/null || return 0
+  if platform_tailscale_pick && [ "$(serve_target "$SIGNPOST_PORT")" = "$SIGNPOST_URL" ]; then
+    ts serve --https="$SIGNPOST_PORT" off >/dev/null || true
+  fi
+}
+
 # tailnet_url [PORT] — this machine's https address on the tailnet for the
 # HTTPS port PORT (default --tailscale-https-port).
 tailnet_url() {
@@ -580,7 +667,7 @@ served_url() {
 # What is installed here, read back from .env, the unit, the API and
 # Tailscale: shown by --status, and before a re-run asks what to change.
 show_status() {
-  local user port host api_url cors state_dir prefix service health node_bin ts_state="" base=""
+  local user port host api_url cors state_dir prefix service health node_bin tmux_dir ts_state="" base=""
   user="$(env_get AUTH_USERNAME)"
   port="$(env_get PORT)"; port="${port:-$DEFAULT_PORT}"
   host="$(env_get HOST)"; host="${host:-$DEFAULT_HOST}"
@@ -596,6 +683,7 @@ show_status() {
     health="$(msg install.status.unhealthy)"
   fi
   node_bin="$(env_get HESTIA_NODE_BIN)"
+  tmux_dir="$(env_get HESTIA_TMUX_DIR)"
   [ -n "$node_bin" ] || node_bin="$(cat "$API_DIR/.node-bin" 2>/dev/null || true)"
   if platform_tailscale_pick; then
     ts_state="$(ts status --json 2>/dev/null | ts_json '(d) => d.BackendState')" || true
@@ -609,20 +697,23 @@ show_status() {
   say "$(msg install.status.stateDir dir "${state_dir:-$(msg install.status.notInEnvParens)}" prefix "${prefix:-$(msg install.status.notInEnv)}")"
   say "$(msg install.status.frontends cors "$cors")"
   [ -n "$node_bin" ] && say "$(msg install.status.node path "$node_bin")"
+  if [ -n "$tmux_dir" ]; then
+    say "$(msg install.status.tmuxOwn path "$tmux_dir/tmux" version "$(tmux_version_of "$tmux_dir/tmux")")"
+  fi
   if [ -z "${TS_CMD[*]}" ]; then
     say "$(msg install.status.tailscaleMissing)"
   elif [ "$ts_state" != Running ]; then
     say "$(msg install.status.tailscaleLoggedOut state "${ts_state:-$(msg install.common.unknown)}")"
   elif [ -n "$base" ]; then
     say "$(msg install.status.tailscale url "$base")"
-    say "$(msg install.status.pairing)"
+    say "$(msg install.status.pairing command "$COMMAND_NAME")"
   else
     say "$(msg install.status.tailscaleNotServing)"
   fi
 }
 
 # verify_password — reads a password on the terminal and checks it against
-# AUTH_PASSWORD_HASH (scrypt, as api/src/auth.ts stores it). The password
+# AUTH_PASSWORD_HASH (scrypt, as api/src/auth/index.ts stores it). The password
 # goes to node on stdin, never in argv.
 verify_password() {
   local attempt
@@ -668,6 +759,7 @@ uninstall() {
     state_dir="$(resolved_paths "" "" 2>/dev/null | sed -n 1p || true)"
   fi
   state_dir="${state_dir:-$(default_state_dir)}"
+  unregister_signpost "$state_dir"
   if [ "$PURGE" = 1 ]; then
     local refusal
     if ! refusal="$(purge_allowed "$state_dir")"; then
@@ -686,14 +778,22 @@ uninstall() {
     say "$(msg install.uninstall.keptFiles env "$ENV_FILE" dir "$state_dir")"
   fi
   say "$(msg install.uninstall.tmuxLeft)"
+  remove_user_tmux_link
   # The program itself is left in place: this script is running from it.
   [ "$IS_RELEASE" = 1 ] && say "$(msg install.uninstall.programLeft dir "$API_DIR" command "rm -rf $(printf '%q' "$API_DIR")")"
   return 0
 }
 
-if [ "$UNINSTALL" = 1 ] || [ "$STATUS" = 1 ]; then
+if [ "$UNINSTALL" = 1 ] || [ "$STATUS" = 1 ] || [ "$UPDATE_TAILSCALE" = 1 ]; then
   # Reading tailscale's JSON needs a node; the machine may have none.
   [ -x "$NODE_HOME/current/bin/node" ] && PATH="$NODE_HOME/current/bin:$PATH"
+fi
+# Only this user's own Tailscale, nothing else of the install: the command
+# the host-maintenance extension tells the user to run.
+if [ "$UPDATE_TAILSCALE" = 1 ]; then
+  have node || die "$(msg install.status.noNode)"
+  platform_tailscale_update 1 || exit 1
+  exit 0
 fi
 if [ "$STATUS" = 1 ]; then
   [ -f "$ENV_FILE" ] || die "$(msg install.status.notInstalled env "$ENV_FILE")"
@@ -719,7 +819,6 @@ else
 fi
 
 step "$(msg install.check.title)"
-[ "$DEPS_ONLY" = 1 ] || have tmux || die "$(msg install.check.noTmux)"
 
 # node_ok NODE — whether NODE satisfies api/package.json's engines
 # (">=X.Y.Z"); node itself does the comparison, so there's no version
@@ -736,19 +835,32 @@ node_ok() {
 }
 
 # A Node.js of this user's own, when the machine has none recent enough:
-# the official build for this platform (Linux, macOS) of the newest release
-# of the major version the engines field asks for, checked against
-# nodejs.org's SHASUMS256.txt. The system's node, if any, is left alone.
-# The newest release of the major version engines.node asks for, e.g. v22.23.4.
-latest_node_version() {
-  have curl || die "$(msg install.node.noCurl)"
-  local major version
+# the official build for this platform (Linux, macOS) of the release this
+# installer pins (install/node.pin: the version and each platform's
+# SHA-256, written there, never read from nodejs.org at install time), of
+# the major version the engines field asks for. The system's node, if
+# any, is left alone. A newer Node.js comes with a newer release of Hestia
+# (bump-node-pin.sh).
+# The pinned release, e.g. v24.22.3; it must be of engines.node's major.
+pinned_node_version() {
+  local major
   major="$(sed -n 's/.*"node": *">= *\([0-9]*\).*/\1/p' "$API_DIR/package.json" | head -n 1)"
   [ -n "$major" ] || die "$(msg install.node.noEngines)"
-  # index.json lists the newest release first.
-  version="$(curl -fsSL --max-time 30 https://nodejs.org/dist/index.json | grep -oE "\"version\":\"v$major\\.[0-9]+\\.[0-9]+\"" | head -n 1 | cut -d '"' -f 4 || true)"
-  [ -n "$version" ] || die "$(msg install.node.noVersion major "$major")"
-  printf '%s\n' "$version"
+  [[ "${NODE_PIN_VERSION:-}" =~ ^v${major}\.[0-9]+\.[0-9]+$ ]] || die "$(msg install.node.noVersion major "$major")"
+  printf '%s\n' "$NODE_PIN_VERSION"
+}
+
+# node_newer A B — whether Node.js version A (vX.Y.Z) is newer than B.
+node_newer() {
+  local a="${1#v}" b="${2#v}" i x y
+  for i in 1 2 3; do
+    x="${a%%.*}" y="${b%%.*}"
+    [ "${x:-0}" -gt "${y:-0}" ] 2>/dev/null && return 0
+    [ "${x:-0}" -lt "${y:-0}" ] 2>/dev/null && return 1
+    a="${a#*.}" b="${b#*.}"
+    [ "$i" -lt 3 ] || break
+  done
+  return 1
 }
 
 # Downloads that release into NODE_HOME and points current at it. The
@@ -764,12 +876,18 @@ download_node() {
     *) die "$(msg install.node.unsupportedCpu arch "$(uname -m)" major "$(printf '%s' "${version#v}" | cut -d . -f 1)")" ;;
   esac
   file="node-$version-$(platform_node_os)-$arch.tar.gz"
+  # Only the pinned release, and only with its pinned SHA-256.
+  local pin_var sum
+  pin_var="NODE_PIN_SHA256_$(platform_node_os)_$arch"
+  sum="${!pin_var:-}"
+  if [ "$version" != "${NODE_PIN_VERSION:-}" ] || ! [[ "$sum" =~ ^[0-9a-f]{64}$ ]]; then
+    die "$(msg install.node.unsupportedCpu arch "$(uname -m)" major "$(printf '%s' "${version#v}" | cut -d . -f 1)")"
+  fi
   tmp="$(mktemp -d)"
   note "$(msg install.node.downloading version "$version")"
-  curl -fsSL "https://nodejs.org/dist/$version/$file" -o "$tmp/$file" \
-    && curl -fsSL "https://nodejs.org/dist/$version/SHASUMS256.txt" -o "$tmp/SHASUMS256.txt" \
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "https://nodejs.org/dist/$version/$file" -o "$tmp/$file" \
     || { rm -rf "$tmp"; die "$(msg install.node.downloadFailed)"; }
-  (cd "$tmp" && grep " $file\$" SHASUMS256.txt | platform_sha256_check) \
+  (cd "$tmp" && printf '%s  %s\n' "$sum" "$file" | platform_sha256_check) \
     || { rm -rf "$tmp"; die "$(msg install.node.badChecksum)"; }
   rm -rf "${NODE_HOME:?}/$version"
   mkdir -p "$NODE_HOME/$version"
@@ -826,20 +944,20 @@ else
   # docs/reference/host-platform-caveats.md). A newer release is only
   # mentioned, and not being able to look it up is no reason to stop.
   if ! { [ -x "$NODE_HOME/current/bin/node" ] && node_ok "$NODE_HOME/current/bin/node"; }; then
-    download_node "$(latest_node_version)"
+    download_node "$(pinned_node_version)"
   else
     node_have="$("$NODE_HOME/current/bin/node" --version)"
     if [ "$UPDATE_NODE" = 1 ]; then
-      node_latest="$(latest_node_version)"
-      if [ "$node_latest" = "$node_have" ]; then
+      node_latest="$(pinned_node_version)"
+      if ! node_newer "$node_latest" "$node_have"; then
         ok "$(msg install.node.upToDate version "$node_have")"
       else
         note "$(msg install.node.updating version "$node_have" latest "$node_latest")"
         download_node "$node_latest"
       fi
     else
-      node_latest="$(latest_node_version 2>/dev/null || true)"
-      if [ -n "$node_latest" ] && [ "$node_latest" != "$node_have" ]; then
+      node_latest="$(pinned_node_version 2>/dev/null || true)"
+      if [ -n "$node_latest" ] && node_newer "$node_latest" "$node_have"; then
         note "$(msg install.node.updateAvailable version "$node_have" latest "$node_latest")"
       fi
     fi
@@ -852,10 +970,17 @@ else
 fi
 have npm || die "$(msg install.node.noNpmAtAll)"
 ok "$(msg install.check.node version "$("$NODE_BIN" --version)" path "$NODE_BIN" npm "$(npm --version)")"
-ok "$(tmux -V)"
+# The machine's tmux when it is recent enough, else this user's own copy
+# (no root); its folder goes first on the PATH the service is given, and
+# into .env for the hestia command (HESTIA_TMUX_DIR).
+TMUX_DIR="" TMUX_BIN=""
+if [ "$DEPS_ONLY" = 0 ]; then
+  ensure_user_tmux "$(env_get HESTIA_TMUX_DIR)"
+  ok "$(msg install.check.tmux version "$(tmux_version_of "$TMUX_BIN")" path "$TMUX_BIN")"
+fi
 
 found_cli=""
-for cli in claude codex gemini agy; do
+for cli in claude codex agy; do
   have "$cli" && found_cli="$found_cli $cli"
 done
 if [ -n "$found_cli" ]; then
@@ -868,6 +993,10 @@ fi
 # only update the program, asking nothing else. Options given on the
 # command line mean the caller already said what to change.
 KEEP_SETTINGS=0
+# Whether there is someone to ask at all (a terminal, no --yes): keeping
+# the settings asks nothing about them, but a question that isn't one of
+# them still may (platform_folder_access_offer).
+CAN_ASK="$INTERACTIVE"
 if [ "$DEPS_ONLY" = 0 ] && [ -n "$(env_get AUTH_PASSWORD_HASH)" ] && [ "$INTERACTIVE" = 1 ] \
   && [ -z "$OPT_USERNAME$OPT_PORT$OPT_CORS$OPT_STATE_DIR$OPT_SESSION_PREFIX$OPT_COMMAND_NAME" ]; then
   step "$(msg install.rerun.title)"
@@ -876,7 +1005,8 @@ if [ "$DEPS_ONLY" = 0 ] && [ -n "$(env_get AUTH_PASSWORD_HASH)" ] && [ "$INTERAC
   if confirm "$(msg install.rerun.keep)" y; then
     KEEP_SETTINGS=1
     INTERACTIVE=0
-    # Keep serving it on the tailnet the way it already is.
+    # Keep serving it on the tailnet the way it already is (and not, when it wasn't).
+    [ "$TAILSCALE_SET" = 1 ] || { TAILSCALE=0; TAILSCALE_DEFAULT=0; }
     kept_host="$(env_get HOST)"; kept_port="$(env_get PORT)"
     ts_port="$(platform_tailscale_pick && serve_ports_for "$(local_api_url "${kept_host:-$DEFAULT_HOST}" "${kept_port:-$DEFAULT_PORT}")" | awk '{print $1}' || true)"
     if [ -n "$ts_port" ]; then TAILSCALE=1; TS_HTTPS_PORT="$ts_port"; fi
@@ -906,17 +1036,33 @@ fi
 
 # A release bundle comes built: only its runtime dependencies are needed.
 # A source checkout builds, which takes the dev dependencies too.
+# Its web/ (beside api/; never in the public repo) only with --with-web:
+# its dependencies are large. Built as the production web is (no Cloudflare
+# environment, no internal pages), into web/dist/client, where the backend
+# looks (src/local-web/webDir.ts).
+WEB_SOURCE="$(dirname "$API_DIR")/web"
+if [ "$WITH_WEB" = 1 ] && [ "$IS_RELEASE" = 0 ] && [ "$BUILD" = 1 ] && [ ! -f "$WEB_SOURCE/package.json" ]; then
+  die "$(msg install.web.noSource dir "$WEB_SOURCE")"
+fi
 if [ "$BUILD" = 0 ]; then
   step "$(msg install.build.title)"
   note "$(msg install.build.skipped)"
 elif [ "$IS_RELEASE" = 1 ]; then
   step "$(msg install.build.depsTitle)"
-  run_quiet "$(msg install.build.runtimeDeps)" npm --prefix "$API_DIR" ci --omit=dev --no-audit --no-fund
+  # No install scripts: none of the runtime dependencies has one (the
+  # release's package-lock.json; esbuild's is a dev dependency), and a
+  # compromised one would otherwise run at install.
+  run_quiet "$(msg install.build.runtimeDeps)" npm --prefix "$API_DIR" ci --omit=dev --ignore-scripts --no-audit --no-fund
 else
   step "$(msg install.build.title)"
   run_quiet "$(msg install.build.deps)" npm --prefix "$API_DIR" ci --no-audit --no-fund
   run_quiet "$(msg install.build.compile)" npm --prefix "$API_DIR" run build
+  if [ "$WITH_WEB" = 1 ]; then
+    run_quiet "$(msg install.web.deps)" npm --prefix "$WEB_SOURCE" ci --no-audit --no-fund
+    run_quiet "$(msg install.web.build)" env -u CLOUDFLARE_ENV -u HESTIA_INTERNAL npm --prefix "$WEB_SOURCE" run build
+  fi
 fi
+[ "$WITH_WEB" = 0 ] || [ "$IS_RELEASE" = 0 ] || note "$(msg install.web.inRelease)"
 [ -f "$API_DIR/dist/src/main.js" ] || die "$(msg install.build.missing path "$API_DIR/dist/src/main.js")"
 [ -f "$API_DIR/dist/scripts/write-env.js" ] || die "$(msg install.build.missing path "$API_DIR/dist/scripts/write-env.js")"
 [ -d "$API_DIR/node_modules/express" ] || die "$(msg install.build.missing path node_modules)"
@@ -924,6 +1070,14 @@ if [ "$DEPS_ONLY" = 1 ]; then
   ok "$(msg install.build.depsReady)"
   rm -f "$LOG_FILE"
   exit 0
+fi
+
+if [ "$WITH_JANUS" = 1 ]; then
+  if bash "$API_DIR/scripts/install/janus.sh" >>"$LOG_FILE" 2>&1; then
+    ok "$(msg install.janus.ready)"
+  else
+    warn "$(msg install.janus.failed log "$LOG_FILE")"
+  fi
 fi
 
 # ---- settings and credentials ----------------------------------------------
@@ -1029,7 +1183,7 @@ place_env_file "$STATE_DIR_EFFECTIVE"
 
 settings=(AUTH_USERNAME="$USERNAME" PORT="$PORT" HOST="$HOST_ADDR" CORS_ALLOWED_ORIGINS="$CORS"
   HESTIA_STATE_DIR="$STATE_DIR_EFFECTIVE" HESTIA_SESSION_PREFIX="$SESSION_PREFIX" HESTIA_ENV_VERSION="$ENV_VERSION"
-  HESTIA_NODE_BIN="$NODE_BIN" HESTIA_COMMAND_NAME="$COMMAND_NAME")
+  HESTIA_NODE_BIN="$NODE_BIN" HESTIA_TMUX_DIR="$TMUX_DIR" HESTIA_COMMAND_NAME="$COMMAND_NAME" HESTIA_SERVICE_NAME="$SERVICE_BASE_NAME")
 if [ -n "$PASSWORD" ]; then
   printf '%s\n' "$PASSWORD" | "$NODE_BIN" "$API_DIR/dist/scripts/write-env.js" "$ENV_FILE" --password-stdin "${settings[@]}"
 else
@@ -1054,7 +1208,10 @@ wait_for_health() {
   ' "$LOCAL_API_URL"
 }
 
-FOREGROUND_CMD="cd $(printf '%q' "$API_DIR") && node --env-file=.env dist/src/main.js"
+# With this user's own tmux first on PATH, as the service has it.
+FOREGROUND_PATH=""
+[ -z "$TMUX_DIR" ] || FOREGROUND_PATH="PATH=$(printf '%q' "$TMUX_DIR"):\$PATH "
+FOREGROUND_CMD="cd $(printf '%q' "$API_DIR") && ${FOREGROUND_PATH}node --env-file=.env dist/src/main.js"
 SERVICE_RUNNING=0
 if [ "$SERVICE" = 0 ]; then
   step "$(msg install.service.title)"
@@ -1066,6 +1223,7 @@ elif ! platform_service_available; then
   link "$FOREGROUND_CMD"
 else
   step "$(msg install.service.title)"
+  platform_service_launcher
   platform_service_install
   if wait_for_health; then
     SERVICE_RUNNING=1
@@ -1075,6 +1233,8 @@ else
   fi
   # Still up after logout, and at boot, where the platform can do that.
   platform_keep_running
+  # The folders the system guards (macOS: Full Disk Access, the person's to grant).
+  platform_folder_access_offer "$NODE_BIN" "${STATE_DIR:-$(default_state_dir)}"
 fi
 
 # ---- command link ----------------------------------------------------------
@@ -1105,9 +1265,30 @@ esac
 # ---- tailscale -------------------------------------------------------------
 
 BASE_URL=""
+# Recommended, not taken for granted: on a Mac (whose Tailscale is an app
+# this script can't install) the person installs it now and comes back,
+# or says they'll do without — then other devices come in over SSH.
+if [ "$TAILSCALE" = 1 ] && [ "$TAILSCALE_DEFAULT" = 1 ] && [ "$HESTIA_PLATFORM" = darwin ] && ! platform_tailscale_pick; then
+  step "$(msg install.tailscale.title)"
+  while ! platform_tailscale_pick; do
+    say "$(msg install.tailscale.recommendMac)"
+    answer=""
+    read -r -p "  $(msg install.tailscale.recommendAsk)" answer || answer=n
+    case "$answer" in
+      n|N|no|No) TAILSCALE=0; note "$(msg install.tailscale.skipped)"; break ;;
+    esac
+  done
+fi
 if [ "$TAILSCALE" = 1 ]; then
   step "$(msg install.tailscale.title)"
-  platform_tailscale_pick || platform_tailscale_provide
+  if platform_tailscale_pick; then
+    # One installed earlier by this script is brought up to date on every
+    # run; not reaching the download site is no reason to stop.
+    ( platform_tailscale_update ) || warn "$(msg install.tailscale.updateFailed)"
+    platform_tailscale_pick || platform_tailscale_provide
+  else
+    platform_tailscale_provide
+  fi
   tailscale_login
   existing="$(serve_target "$TS_HTTPS_PORT")"
   if [ -n "$existing" ] && [ "$existing" != "$LOCAL_API_URL" ]; then
@@ -1140,8 +1321,11 @@ if [ "$TAILSCALE" = 1 ]; then
   [ -t 1 ] && [ "$serve_prompted" = 0 ] && printf '\r\033[K'
   cat "$serve_log" >>"$LOG_FILE"
   if wait "$serve_pid"; then
+    # Serving it on the tailnet doesn't turn 遠端控制 on: that is asked at
+    # the end (remote_control_ask), and a new install keeps it off.
     BASE_URL="$(tailnet_url)" || warn "$(msg install.tailscale.noName)"
     [ -n "$BASE_URL" ] && ok "$(msg install.tailscale.served url "$BASE_URL")"
+    serve_signpost
   else
     sed 's/^/      /' "$serve_log" >&2
     platform_tailscale_serve_failed
@@ -1169,26 +1353,82 @@ fi
 # The command a person runs later to connect a phone (pair and ssh-authorize in one).
 PAIR_CMD="$RUN_CMD connect"
 
+# The web this backend serves, if any (src/local-web/webDir.ts decides, as
+# the backend does): this machine's browser opens it with `hestia web`.
+WEB_DIR_FOUND="$("$NODE_BIN" --input-type=module -e '
+  const [script, apiDir, configured] = process.argv.slice(1);
+  const { findWebDir } = await import(script);
+  process.stdout.write(findWebDir(apiDir, configured) ?? "");
+' "$API_DIR/dist/src/local-web/webDir.js" "$API_DIR" "$(env_get HESTIA_WEB_DIR)" 2>/dev/null || true)"
+
+# 遠端控制 (src/remote-control/): on, off, or missing (the backend hasn't
+# written it yet). Off on a new install; an upgrade keeps what it was.
+remote_control_state() {
+  "$NODE_BIN" "$API_DIR/dist/scripts/remote-control.js" "$STATE_DIR_EFFECTIVE" status 2>>"$LOG_FILE" || echo missing
+}
+
+# Asked once, at the end, when someone is at the terminal (not with -y):
+# 「要用手機控制這台電腦嗎？」 — a yes turns remote control on, then the QR
+# code follows; a no leaves it off and says where to turn it on later.
+remote_control_on=0
+AWAY_SAID=0
 step "$(msg install.done.title)"
-if [ -n "$BASE_URL" ] && [ "$SERVICE_RUNNING" = 1 ]; then
+if [ "$SERVICE_RUNNING" = 1 ]; then
+  case "$(remote_control_state)" in
+    on) remote_control_on=1 ;;
+    *)
+      # 什麼時候連不到 first, so the yes or no knows it (src/cli/away.ts);
+      # the pairing after a yes doesn't say it again (HESTIA_AWAY_SAID).
+      if [ "$INTERACTIVE" = 1 ]; then
+        say ""
+        "$NODE_BIN" "$API_DIR/dist/scripts/remote-control.js" "$STATE_DIR_EFFECTIVE" away 2>>"$LOG_FILE" && AWAY_SAID=1
+      fi
+      if [ "$INTERACTIVE" = 1 ] && confirm "$(msg install.remoteControl.ask)" n; then
+        if "$NODE_BIN" "$API_DIR/dist/scripts/remote-control.js" "$STATE_DIR_EFFECTIVE" on >>"$LOG_FILE" 2>&1; then
+          remote_control_on=1
+          ok "$(msg install.remoteControl.on)"
+        else
+          warn "$(msg install.remoteControl.notSaved)"
+        fi
+      fi
+      ;;
+  esac
+fi
+if [ -n "$BASE_URL" ] && [ "$SERVICE_RUNNING" = 1 ] && [ "$remote_control_on" = 1 ]; then
   ok "$(msg install.done.url url "$BASE_URL")"
   say ""
   # A fresh pairing code and its QR code, from the running API — without
   # waiting for the scan, so the rest of this summary still shows.
-  if ! "$NODE_BIN" --env-file="$ENV_FILE" "$API_DIR/dist/src/cli/main.js" pair --no-wait; then
+  if ! HESTIA_AWAY_SAID="$AWAY_SAID" "$NODE_BIN" --env-file="$ENV_FILE" "$API_DIR/dist/src/cli/main.js" pair --no-wait; then
     warn "$(msg install.done.pairFailed command "$PAIR_CMD")"
   fi
   say ""
   note "$(msg install.done.localNetwork)"
+elif [ "$SERVICE_RUNNING" = 1 ] && [ "$remote_control_on" = 0 ]; then
+  note "$(msg install.remoteControl.later command "$PAIR_CMD")"
 elif [ -n "$BASE_URL" ]; then
   ok "$(msg install.done.url url "$BASE_URL")"
   note "$(msg install.done.pairLater command "$PAIR_CMD")"
 else
   note "$(msg install.done.localOnly address "$HOST_ADDR:$PORT")"
+  # No address on the tailnet: whether other devices have SSH, or no way in at all, and what to do.
+  "$NODE_BIN" --env-file="$ENV_FILE" "$API_DIR/dist/src/cli/main.js" connect --check || true
+fi
+
+# This machine's own browser: opened, signed in, when a person is at this
+# machine's desktop (not over SSH, not a -y upgrade); otherwise the command.
+if [ -n "$WEB_DIR_FOUND" ] && [ "$SERVICE_RUNNING" = 1 ] && [ "$INTERACTIVE" = 1 ] && platform_has_desktop; then
+  say ""
+  "$NODE_BIN" --env-file="$ENV_FILE" "$API_DIR/dist/src/cli/main.js" web \
+    || warn "$(msg install.done.webFailed command "$RUN_CMD web")"
+elif [ -z "$WEB_DIR_FOUND" ] && [ "$IS_RELEASE" = 0 ] && [ -f "$WEB_SOURCE/package.json" ]; then
+  say ""
+  note "$(msg install.done.webBuild command "$0 --with-web")"
 fi
 
 say ""
 say "${C_BOLD}$(msg install.done.commands)${C_RESET}"
+[ -n "$WEB_DIR_FOUND" ] && say "  $(msg install.done.web command "${C_CYAN}$RUN_CMD web${C_RESET}")"
 [ -n "$BASE_URL" ] && say "  $(msg install.done.newPhone command "${C_CYAN}$PAIR_CMD${C_RESET}")"
 say "  $(msg install.done.status command "${C_CYAN}$0 --status${C_RESET}")"
 [ "$SERVICE_RUNNING" = 1 ] && say "  $(msg install.done.log command "${C_CYAN}$(platform_service_follow_command)${C_RESET}")"

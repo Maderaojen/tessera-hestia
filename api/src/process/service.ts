@@ -1,5 +1,5 @@
-import type { PublicConversation } from '../session-dto.js';
-import { activeTurnPhase, type ConversationSegment, type ManagedSession, type Turn } from '../types.js';
+import type { PublicConversation } from '../session-dto/index.js';
+import { activeTurnPhase, type ConversationSegment, type ManagedSession, type Turn } from '../records/types.js';
 import { recordedRuntime } from '../runtimes/resolve.js';
 import type { PublicTurn, TurnProcessBrief } from '../contract/index.js';
 import { readTranscriptProcess, type ProcessProvider, type TranscriptProcess } from './cache.js';
@@ -40,6 +40,7 @@ export async function readConversationProcess(session: ManagedSession, conversat
   if (process.status === 'missing' && provider === 'claude' && conversation.providerSessionId) {
     const lookup = await recordedRuntime(session, conversation)?.locateSessionFile({
       cwd: session.cwd,
+      priorCwds: session.priorCwds,
       providerSessionId: conversation.providerSessionId,
       launchedAfter: conversation.startedAt,
       conversationRoot: conversation.launchProfile?.conversationRoot,

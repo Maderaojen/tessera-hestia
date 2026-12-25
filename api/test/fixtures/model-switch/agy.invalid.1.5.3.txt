@@ -1,0 +1,40 @@
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.3
+  me@example.com (Google AI Pro)
+  Gemini 3.8 Flash (Medium)
+  ~/work/project
+
+────────────────────────────────────────────────────────────
+> Using your file-writing tool (not the shell), create note2.txt containing the word hi. Then run the shell command:
+  touch t2.txt
+
+● Edited 1 file (note2.txt)
+● Ran (touch t2.txt) (ctrl+o to expand)
+
+  I have created note2.txt containing the word "hi" using the file-writing tool, and then executed touch t2.txt to
+  create t2.txt.
+
+> /model
+  ⎿  Model set to Gemini 3.8 Flash (Medium)
+
+> /model
+  ⎿  Invalid model "nosuchmodel-xyz" (available: gemini-4-argon-medium, gemini-4-argon-high, gemini-4-argon-low,
+     gemini-4-hydrogen-high, gemini-4-hydrogen-xhigh, gemini-4-hydrogen-medium, gemini-4-hydrogen-low,
+     gemini-3.8-flash-high, gemini-3.8-flash-medium, gemini-3.8-flash-low, claude-opus-5-5-low, claude-opus-5-5-medium,
+     claude-opus-5-5-high, claude-sonnet-5-5-low, claude-sonnet-5-5-medium, claude-sonnet-5-5-high,
+     gpt-oss-120b-medium)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                 accept-edits · Gemini 3.8 Flash · medium
+
+
+
+

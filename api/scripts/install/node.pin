@@ -1,0 +1,19 @@
+# shellcheck shell=bash
+# The Node.js install.sh downloads into this user's own folder when the
+# machine has none recent enough (or with --bundled-node / --update-node):
+# this release, checked against these SHA-256s, written here, not read
+# from nodejs.org at install time. The one place they are written; every
+# install of a release moves to it with that release's installer.
+#
+# To move to a newer release (its major is .nvmrc's, api/package.json's
+# engines.node): api/scripts/install/bump-node-pin.sh [vX.Y.Z]
+# (the newest of the major when not given), which rewrites this file from
+# nodejs.org's SHASUMS256.txt (checked with the Node.js release keys when
+# gpg has them); then commit it.
+
+NODE_PIN_VERSION=v24.22.3
+# One per nodejs.org platform (platform_node_os, the CPU), '-' written as '_'.
+NODE_PIN_SHA256_darwin_arm64=ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd
+NODE_PIN_SHA256_darwin_x64=977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7
+NODE_PIN_SHA256_linux_arm64=261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8
+NODE_PIN_SHA256_linux_x64=061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2

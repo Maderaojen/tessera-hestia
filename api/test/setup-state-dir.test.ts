@@ -10,3 +10,4 @@ describe('test state isolation', () => {
     expect(DIALOGUE_ROOT.startsWith(os.tmpdir())).toBe(true);
   });
 });
+

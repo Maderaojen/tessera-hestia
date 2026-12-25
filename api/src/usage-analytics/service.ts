@@ -1,6 +1,7 @@
 import { realpath } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
+import { sourceOfAccountId } from '../accounts/ids.js';
 import type { UsageQuery, UsageTotals, UsageGroup, UsageScanStatus, UsageCoverage, UsageSummary, UsageFacets, UsageDayDetail } from '../contract/usage-analytics.js';
 import { estimateCost, PRICING_VERSION } from './pricing.js';
 import { scanSource } from './scanner.js';
@@ -43,6 +44,8 @@ export function createUsageAnalytics(options: UsageAnalyticsOptions) {
         available = new Set();
         const seenRoots = new Set<string>();
         const sources: Source[] = [];
+        const known = db.sources();
+        const changedSources: Source[] = [];
         for (const candidate of discovery.sources) {
           try {
             const canonical = await realpath(candidate.root);
@@ -52,13 +55,16 @@ export function createUsageAnalytics(options: UsageAnalyticsOptions) {
             // Root identity stays fixed when a profile is renamed. Do not
             // rewrite old account attribution using today's label or email.
             const id = createHash('sha256').update(rootKey).digest('hex');
-            const historical = db.sources().find((s) => s.id === id);
+            const historical = known.find((s) => s.id === id);
             const source = historical ? { ...historical, root: canonical } : { ...candidate, id, root: canonical };
-            db.saveSource(source); sources.push(source); available!.add(source.id);
+            if (JSON.stringify(source) !== JSON.stringify(historical)) changedSources.push(source);
+            sources.push(source); available!.add(source.id);
           } catch { currentWarnings.add('source_unavailable'); }
         }
         const bindings = await options.readBindings?.() ?? [];
-        db.saveBindings(bindings.filter((binding) => binding.accountId !== null));
+        // One write for what changed among the sources and bindings; an
+        // unchanged minute writes none of them.
+        db.transaction(() => { for (const source of changedSources) db.saveSource(source); db.saveBindings(bindings.filter((binding) => binding.accountId !== null)); });
         const savedBindings = db.bindings();
         let completedSources = 0;
         for (const source of sources) {
@@ -69,12 +75,13 @@ export function createUsageAnalytics(options: UsageAnalyticsOptions) {
         if (sources.length === 0 && currentWarnings.has('source_unavailable') || sources.length > 0 && completedSources === 0 && currentWarnings.has('source_scan_failed')) throw new Error('all_sources_failed');
         warnings = currentWarnings;
         status = { ...status, state: 'idle', revision: before.revision + 1, updatedAt: now().toISOString(), lastError: null };
-        db.saveMetadata('available', [...available!]); db.saveMetadata('warnings', [...warnings]); db.saveMetadata('status', status);
+        const done = status;
+        db.transaction(() => { db.saveMetadata('available', [...available!]); db.saveMetadata('warnings', [...warnings]); db.saveMetadata('status', done); });
       } catch {
         warnings = currentWarnings; warnings.add('collection_failed');
-        if (available) db.saveMetadata('available', [...available]);
         status = { ...before, state: 'error', lastError: t('usage.scan.failed') };
-        db.saveMetadata('warnings', [...warnings]); db.saveMetadata('status', status);
+        const failed = status;
+        db.transaction(() => { if (available) db.saveMetadata('available', [...available]); db.saveMetadata('warnings', [...warnings]); db.saveMetadata('status', failed); });
       }
     })();
     running = task;
@@ -130,6 +137,8 @@ export function createUsageAnalytics(options: UsageAnalyticsOptions) {
   }
   return {
     refresh, state,
+    /** What the ledger has done to its file since it opened (storage.ts io). */
+    io() { return store().io(); },
     close() { if (running) throw new Error('scan_in_progress'); ledger?.close(); ledger = null; },
     async facets(): Promise<UsageFacets> {
       const db = store(); const sources = db.sources();
@@ -137,7 +146,7 @@ export function createUsageAnalytics(options: UsageAnalyticsOptions) {
       const bindings = db.bindings();
       const projects = new Map(bindings.map((b) => [b.projectId, { id: b.projectId, label: b.projectLabel }]));
       const tmux = new Map(bindings.map((b) => [b.tmuxId, { id: b.tmuxId, label: b.tmuxLabel, projectId: b.projectId }]));
-      return { accounts: [...new Map(sources.map((s) => [s.accountId, ({ id: s.accountId, label: s.label, provider: s.provider, source: s.accountId.startsWith('janus:') ? 'janus' as const : 'native' as const, available: sources.some((other) => other.accountId === s.accountId && present.has(other.id)) })])).values()], providers: [...new Set(sources.map((s) => s.provider))], projects: [...projects.values()], tmuxSessions: [...tmux.values()], capabilities: { costs: true, projectFilter: bindings.length > 0, tmuxFilter: bindings.length > 0, quota: false }, status: state() };
+      return { accounts: [...new Map(sources.map((s) => [s.accountId, ({ id: s.accountId, label: s.label, provider: s.provider, source: sourceOfAccountId(s.accountId), available: sources.some((other) => other.accountId === s.accountId && present.has(other.id)) })])).values()], providers: [...new Set(sources.map((s) => s.provider))], projects: [...projects.values()], tmuxSessions: [...tmux.values()], capabilities: { costs: true, projectFilter: bindings.length > 0, tmuxFilter: bindings.length > 0, quota: false }, status: state() };
     },
     async summary(query: UsageQuery): Promise<UsageSummary> {
       const { events, dates } = await selected(query);

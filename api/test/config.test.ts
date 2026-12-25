@@ -114,12 +114,12 @@ describe('resolveHostPaths', () => {
     expect(() => resolveHostPaths({ HESTIA_SESSION_PREFIX: 'a.b:' }, home)).toThrow(/HESTIA_SESSION_PREFIX/);
   });
 
-  it("follows CODEX_HOME and GEMINI_CLI_HOME, but not an inherited CLAUDE_CONFIG_DIR", () => {
+  it("follows CODEX_HOME, but not an inherited CLAUDE_CONFIG_DIR", () => {
     expect(resolveHostPaths({}, home).providerHomes).toEqual({
-      claude: path.join(home, '.claude'), codex: path.join(home, '.codex'), gemini: path.join(home, '.gemini'),
+      claude: path.join(home, '.claude'), codex: path.join(home, '.codex'),
     });
-    expect(resolveHostPaths({ CODEX_HOME: '/c', GEMINI_CLI_HOME: '/g', CLAUDE_CONFIG_DIR: '/x' }, home).providerHomes).toEqual({
-      claude: path.join(home, '.claude'), codex: '/c', gemini: path.join('/g', '.gemini'),
+    expect(resolveHostPaths({ CODEX_HOME: '/c', CLAUDE_CONFIG_DIR: '/x' }, home).providerHomes).toEqual({
+      claude: path.join(home, '.claude'), codex: '/c',
     });
   });
 
@@ -154,5 +154,38 @@ describe('localApiOrigin', () => {
     expect(localApiOrigin('100.64.0.7', 5000)).toBe('http://100.64.0.7:5000');
     expect(localApiOrigin('fd7a::1', 5000)).toBe('http://[fd7a::1]:5000');
     expect(localApiOrigin('localhost', 5000)).toBe('http://localhost:5000');
+  });
+});
+
+describe('SSH_FORWARD_PORT', () => {
+  // config.ts reads both once at import; each case re-imports with them in place.
+  const saved = { port: process.env.PORT, forward: process.env.HESTIA_SSH_FORWARD_PORT };
+  async function forwardWith(port: string | undefined, forward: string | undefined) {
+    vi.resetModules();
+    if (port === undefined) delete process.env.PORT; else process.env.PORT = port;
+    if (forward === undefined) delete process.env.HESTIA_SSH_FORWARD_PORT; else process.env.HESTIA_SSH_FORWARD_PORT = forward;
+    return (await import('../src/config.js')).SSH_FORWARD_PORT;
+  }
+  afterEach(() => {
+    if (saved.port === undefined) delete process.env.PORT; else process.env.PORT = saved.port;
+    if (saved.forward === undefined) delete process.env.HESTIA_SSH_FORWARD_PORT; else process.env.HESTIA_SSH_FORWARD_PORT = saved.forward;
+  });
+
+  it('unset or blank: 10000 above PORT, as every install so far', async () => {
+    expect(await forwardWith('4791', undefined)).toBe(14791);
+    expect(await forwardWith('4792', '')).toBe(14792);
+  });
+
+  it('HESTIA_SSH_FORWARD_PORT set: that port, whatever PORT is', async () => {
+    expect(await forwardWith('8155', '8157')).toBe(8157);
+  });
+
+  it('one that is not a port, or is PORT itself: the rule, said in the log', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await forwardWith('8150', 'abc')).toBe(18150);
+    expect(await forwardWith('8150', '70000')).toBe(18150);
+    expect(await forwardWith('8150', '8150')).toBe(18150);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('ssh_forward_port_invalid'))).toHaveLength(3);
+    warn.mockRestore();
   });
 });

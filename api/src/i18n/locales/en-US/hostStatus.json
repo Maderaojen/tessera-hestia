@@ -1,0 +1,14 @@
+{
+  "hostStatus.alert.title": "Host status",
+  "hostStatus.alert.cpu": "Processor use has been too high ({value}) for {minutes} minutes.",
+  "hostStatus.alert.memory": "Memory use has been too high ({value}) for {minutes} minutes.",
+  "hostStatus.alert.swap": "Swap use has been too high ({value}) for {minutes} minutes.",
+  "hostStatus.alert.disk": "The disk is nearly full ({value} used).",
+  "hostStatus.alert.thermal": "The host has been too hot ({value}) for {minutes} minutes.",
+  "hostStatus.alert.thermalPressure": "The host has been overheating for {minutes} minutes.",
+  "hostStatus.alert.cpuNormal": "Processor use is back to normal.",
+  "hostStatus.alert.memoryNormal": "Memory use is back to normal.",
+  "hostStatus.alert.swapNormal": "Swap use is back to normal.",
+  "hostStatus.alert.diskNormal": "Disk space is back to normal.",
+  "hostStatus.alert.thermalNormal": "Temperature is back to normal."
+}

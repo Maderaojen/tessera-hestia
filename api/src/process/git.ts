@@ -1,10 +1,13 @@
-import * as projectStore from '../project-store.js';
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
 import { git } from '../git/run.js';
 import { repoInfo } from '../git/repo-reader.js';
 import { resolveProjectRoot } from '../files/repo-paths.js';
+import { projectRoots } from '../files/project-roots.js';
 import type { TurnGitChanges, TurnGitCommit, TurnGitRepo } from '../contract/process.js';
-import type { ConversationSegment, ManagedSession } from '../types.js';
+import type { ConversationSegment, ManagedSession } from '../records/types.js';
 import { readConversationProcess } from './service.js';
+import { FULL_COMMIT_SHA } from '../contract/commits.js';
 
 // What changed in git while a turn went on (docs/specs/turn-process-
 // levels.md §8): the commits made in its time — from its user message to
@@ -49,7 +52,7 @@ async function commitsIn(toplevel: string, since: string, until: string): Promis
   const rows = out.split('\x1e').map((row) => row.trim()).filter(Boolean).map((row) => row.split('\x1f'));
   const commits: TurnGitCommit[] = [];
   for (const [sha, committedAt, subject] of rows.slice(0, MAX_TURN_COMMITS)) {
-    if (!sha || !/^[0-9a-f]{40,64}$/.test(sha)) continue;
+    if (!sha || !FULL_COMMIT_SHA.test(sha)) continue;
     // The first parent's diff, as the Git area shows a commit.
     const names = await git(toplevel, ['diff-tree', '--no-commit-id', '--root', '-r', '-z', '--name-status', sha]);
     const parts = names.split('\0').filter((part) => part !== '');
@@ -67,10 +70,9 @@ async function commitsIn(toplevel: string, since: string, until: string): Promis
   return { commits, truncated: rows.length > MAX_TURN_COMMITS };
 }
 
-/** A project path (or a spawn's worktree) the Git area can open this repo by. */
+/** A root of the project (files/project-roots.ts) the Git area can open this repo by. */
 async function projectRootFor(projectId: string, toplevel: string): Promise<string | null> {
-  const project = await projectStore.getProject(projectId);
-  const candidates = [...(project?.paths.map((entry) => entry.path) ?? []), toplevel];
+  const candidates = [...(await projectRoots(projectId)).map((entry) => entry.path), toplevel];
   for (const candidate of candidates) {
     try {
       await resolveProjectRoot(projectId, candidate);
@@ -124,4 +126,39 @@ export async function turnGitChanges(session: ManagedSession, conversation: Conv
     repos.push({ root: info.toplevel, projectRoot: await projectRootFor(session.projectId, info.toplevel), commits, truncated, uncommitted });
   }
   return { since, until: next ? until : (going ? null : until), repos };
+}
+
+/** At most so many changed files are looked at (their times read) for one repo. */
+export const MAX_CHANGED_SINCE = 200;
+
+/**
+ * How many files in the repo are changed and not committed, and were
+ * written since `since` (their modification time): what a turn changed
+ * without committing, its shell commands included, not only its edit
+ * tools (ModuleTurnActivity.uncommittedFiles). A file deleted has no time
+ * and isn't counted; one left changed by an earlier turn and not touched
+ * since isn't either. Capped at MAX_CHANGED_SINCE; 0 when git can't say.
+ */
+export async function uncommittedChangedSince(toplevel: string, since: string): Promise<number> {
+  const from = Date.parse(since);
+  if (Number.isNaN(from)) return 0;
+  const status = await git(toplevel, ['status', '--porcelain=v1', '-z', '--untracked-files=all']).catch(() => null);
+  if (status === null) return 0;
+  const entries = status.split('\0');
+  const files: string[] = [];
+  for (let i = 0; i < entries.length && files.length < MAX_CHANGED_SINCE; i++) {
+    const entry = entries[i]!;
+    if (!/^.. /.test(entry)) continue;
+    const code = entry.slice(0, 2);
+    // A rename or copy is followed by the path it came from.
+    if (code[0] === 'R' || code[0] === 'C') i += 1;
+    if (code.includes('D')) continue;
+    files.push(entry.slice(3));
+  }
+  let count = 0;
+  for (const file of files) {
+    const info = await stat(path.join(toplevel, file)).catch(() => null);
+    if (info && info.mtimeMs >= from) count += 1;
+  }
+  return count;
 }

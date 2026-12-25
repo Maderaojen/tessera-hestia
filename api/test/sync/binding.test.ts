@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ConversationSegment, ManagedSession } from '../../src/types.js';
+import type { ConversationSegment, ManagedSession } from '../../src/records/types.js';
 
 const locateSessionFile = vi.fn();
 const parseTurns = vi.fn();
@@ -7,7 +7,7 @@ vi.mock('../../src/runtimes/index.js', () => ({
   getRuntimeDriver: (runtimeId: string) => ({ runtimeId, provider: 'claude', name: 'claude', locateSessionFile, parseTurns }),
 }));
 const updateConversation = vi.fn();
-vi.mock('../../src/registry.js', () => ({ updateConversation: (...args: unknown[]) => updateConversation(...args) }));
+vi.mock('../../src/registry/index.js', () => ({ updateConversation: (...args: unknown[]) => updateConversation(...args) }));
 
 const { activeConversation, ensureBinding, establishTurnBaseline, resolvedBinding, turnsBefore } = await import('../../src/sync/binding.js');
 
@@ -97,7 +97,7 @@ describe('ensureBinding', () => {
     });
     updateConversation.mockClear();
     const recorded = session({ conversations: [conversation({
-      transcript: { state: 'ambiguous', file: null, identity: null }, transcriptError: '無法確定哪份對話紀錄屬於這個 tmux，未匯入任何回覆。',
+      transcript: { state: 'ambiguous', file: null, identity: null }, transcriptError: '無法確定哪份對話紀錄屬於這個工作階段，未匯入任何回覆。',
     })] });
     expect(await ensureBinding(recorded, { withoutSessionId: true })).toBeNull();
     expect(updateConversation).not.toHaveBeenCalled();

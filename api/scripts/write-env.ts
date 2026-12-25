@@ -8,7 +8,7 @@
 // only its scrypt hash is written, as AUTH_PASSWORD_HASH, exactly as
 // set-credentials does.
 import { readFileSync } from 'node:fs';
-import { hashPassword } from '../src/auth.js';
+import { hashPassword } from '../src/auth/index.js';
 import { writeEnv } from './env-file.js';
 import { localeFromEnv, setDefaultLocale, t } from '../src/i18n/index.js';
 

@@ -2,11 +2,11 @@ import { realpath } from 'node:fs/promises';
 import { DELEGATION_TERMINAL_STATUSES } from '../contract/delegation.js';
 import { forkStatus } from '../contract/fork.js';
 import type { SpawnWorkspace } from '../contract/workspace.js';
-import { delegation } from '../delegation/wiring.js';
-import { isDeniedPath } from '../files/denied-paths.js';
-import { fork } from '../fork/wiring.js';
-import * as projectStore from '../project-store.js';
-import * as registry from '../registry.js';
+import { isDeniedPath } from '../denied-paths/index.js';
+import * as projectStore from '../project-store/index.js';
+import * as registry from '../registry/index.js';
+import { spawnedRecords } from './records.js';
+import { protectedFolders } from '../host-platform/protected-folders.js';
 
 // The worktrees a delegation or a branch line works in belong to its
 // project for as long as they exist, without being one of its paths: a
@@ -45,7 +45,8 @@ export type Spawned = {
 
 /** Every delegation and branch line with a worktree of its own, from their records. */
 export async function spawned(): Promise<Spawned[]> {
-  const [delegations, forks] = await Promise.all([delegation.list({}), fork.list({})]);
+  const records = spawnedRecords();
+  const [delegations, forks] = await Promise.all([records.delegations(), records.forks()]);
   return [
     ...delegations.map((d): Spawned => ({
       kind: 'delegation', id: d.id, title: d.title, workspace: d.workspace,
@@ -82,6 +83,8 @@ export async function spawnRoots(projectId: string): Promise<SpawnRoot[]> {
     // One made under the state dir before worktrees were kept out of it is
     // never read (denied-paths.ts); the worktree overview still lists it.
     if (isDeniedPath(entry.workspace.path)) continue;
+    // A worktree beside a repo in a folder the system guards: asked first (protected-folders.ts).
+    await protectedFolders().ensure(entry.workspace.path);
     if (!(await realpath(entry.workspace.path).then(() => true, () => false))) continue;
     roots.push({ path: entry.workspace.path, kind: entry.kind, id: entry.id, title: entry.title, branch: entry.workspace.branch });
   }
@@ -89,10 +92,10 @@ export async function spawnRoots(projectId: string): Promise<SpawnRoot[]> {
 }
 
 /**
- * Takes out of every project the paths that were only ever a delegation's
- * or a branch line's worktree, which sessions opened there used to add to
- * it. Run at startup. A project left with no other path keeps it, rather
- * than having none.
+ * Takes out of every project the related folders that were only ever a
+ * delegation's or a branch line's worktree, which sessions opened there
+ * used to add to it. Run at startup. The root stays, whatever it is: a
+ * project always keeps it.
  */
 export async function forgetSpawnWorktreePaths(): Promise<number> {
   const worktrees = new Set<string>();
@@ -102,9 +105,7 @@ export async function forgetSpawnWorktreePaths(): Promise<number> {
   }
   let removed = 0;
   for (const project of await projectStore.listProjects()) {
-    const made = project.paths.filter((entry) => worktrees.has(entry.path));
-    // All of them worktrees: the first stays, so the project keeps a path.
-    for (const entry of made.length === project.paths.length ? made.slice(1) : made) {
+    for (const entry of project.links.filter((link) => worktrees.has(link.path))) {
       await projectStore.removeProjectPath(project.id, entry.path);
       removed += 1;
     }

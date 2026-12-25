@@ -3,35 +3,37 @@ import { requireLogin } from './login-guard.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import {
+  cleanDevice,
   persistSessionRevocations,
   listLoginSessions,
   revokeLoginSession,
   isLocalRequest,
-  isLoginLocked,
   loginSource,
   issueSessionToken,
-  issueMediaToken,
-  issuePairingCode,
   issueStreamTicket,
   isLocalToolRequest,
-  recordLoginFailure,
-  recordLoginSuccess,
-  pairingStatus,
+  requestScope,
   redeemPairingCode,
   revokePairing,
-  cancelPairingCode,
   revokeToken,
   sessionAccountForRequest,
   sessionForRequest,
   sessionTokensOf,
   verifyCredentials,
-} from '../auth.js';
+} from '../auth/index.js';
+import { isLoginLocked, recordLoginFailure, recordLoginSuccess } from '../auth/lockout.js';
+import { issueMediaToken } from '../auth/mediaTokens.js';
+import { cancelPairingCode, issuePairingCode, pairingStatus } from '../auth/pairing.js';
 import { MEDIA_TOKEN_TTL_MS, PAIRING_CODE_TTL_MS, STREAM_TICKET_TTL_MS } from '../config.js';
-import { sendError } from './errors.js';
+import { sendError } from '../http/errors.js';
+import { parseRequest } from '../http/parse.js';
+import { LOGIN_SCOPES } from '../contract/remoteControl.js';
 
 export const authRouter = Router();
 
-const loginSchema = z.object({ username: z.string().min(1), password: z.string().min(1) });
+// `device`: what the device calls itself, for the login list. Optional, and
+// never a reason to refuse: an odd one is only cleaned (cleanDevice).
+const loginSchema = z.object({ username: z.string().min(1), password: z.string().min(1), device: z.unknown().optional() });
 
 authRouter.post('/login', async (req, res) => {
   const source = loginSource(req);
@@ -56,7 +58,7 @@ authRouter.post('/login', async (req, res) => {
     return;
   }
   recordLoginSuccess(source);
-  const token = issueSessionToken(account);
+  const token = issueSessionToken(account, { device: cleanDevice(parsed.data.device) });
   // The token goes in the body only, and comes back as `Authorization:
   // Bearer`. Never as a cookie: a browser would attach it to requests any
   // other site makes too (a form posted from anywhere needs no preflight),
@@ -64,18 +66,34 @@ authRouter.post('/login', async (req, res) => {
   res.json({ ok: true, token });
 });
 
-// A pairing code for `hestia pair` (auth.ts's issuePairingCode):
+// A pairing code for `hestia pair` (auth/pairing.ts's issuePairingCode):
 // only the local tool, over a direct local connection, can ask — a phone
 // that's logged in can't mint more ways in.
+//
+// Body `scope` (遠端控制, contract/remoteControl.ts): the login it becomes.
+// The hestia command always says: 'remote' for another device (`connect`,
+// `pair`, `ssh-authorize`), 'local' for this computer's browser (`web`).
+// Said by nobody, it is 'local': the Mac app's own pairing with Hestia on
+// this Mac (desktop/macos/src/local_host/mod.rs) sends no body, and the
+// login it gets is used on this computer only. Whoever asks holds the
+// local tool token, so is this user on this computer either way.
+const pairingCodeAskSchema = z.object({ scope: z.enum(LOGIN_SCOPES).optional() }).optional();
+
 authRouter.post('/pairing-code', (req, res) => {
   if (!isLocalToolRequest(req)) {
     sendError(res, 401, 'not_authenticated', 'not authenticated');
     return;
   }
-  res.json({ code: issuePairingCode(), expiresInMs: PAIRING_CODE_TTL_MS });
+  // Not parseRequest: no body at all is a valid ask here.
+  const asked = pairingCodeAskSchema.safeParse(req.body ?? undefined);
+  if (!asked.success) {
+    sendError(res, 400, 'invalid_request', 'scope must be local or remote');
+    return;
+  }
+  res.json({ code: issuePairingCode(undefined, asked.data?.scope ?? 'local'), expiresInMs: PAIRING_CODE_TTL_MS });
 });
 
-// What became of a code `hestia pair` showed (auth.ts's pairingStatus),
+// What became of a code `hestia pair` showed (auth/pairing.ts's pairingStatus),
 // and taking back the login a phone got with it: only the local tool,
 // like asking for one — it holds the code already.
 const pairingCodeSchema = z.object({ code: z.string().min(1).max(64) });
@@ -85,26 +103,20 @@ authRouter.post('/pairing-code/status', (req, res) => {
     sendError(res, 401, 'not_authenticated', 'not authenticated');
     return;
   }
-  const parsed = pairingCodeSchema.safeParse(req.body);
-  if (!parsed.success) {
-    sendError(res, 400, 'invalid_request', 'code is required');
-    return;
-  }
-  res.json(pairingStatus(parsed.data.code));
+  const parsed = parseRequest(res, pairingCodeSchema, req.body, 'code is required');
+  if (!parsed) return;
+  res.json(pairingStatus(parsed.code));
 });
 
-// Taking back a code before anyone used it (auth.ts's cancelPairingCode).
+// Taking back a code before anyone used it (auth/pairing.ts's cancelPairingCode).
 authRouter.post('/pairing-code/cancel', (req, res) => {
   if (!isLocalToolRequest(req)) {
     sendError(res, 401, 'not_authenticated', 'not authenticated');
     return;
   }
-  const parsed = pairingCodeSchema.safeParse(req.body);
-  if (!parsed.success) {
-    sendError(res, 400, 'invalid_request', 'code is required');
-    return;
-  }
-  res.json({ ok: true, cancelled: cancelPairingCode(parsed.data.code) });
+  const parsed = parseRequest(res, pairingCodeSchema, req.body, 'code is required');
+  if (!parsed) return;
+  res.json({ ok: true, cancelled: cancelPairingCode(parsed.code) });
 });
 
 authRouter.post('/pairing-code/revoke', async (req, res) => {
@@ -112,12 +124,9 @@ authRouter.post('/pairing-code/revoke', async (req, res) => {
     sendError(res, 401, 'not_authenticated', 'not authenticated');
     return;
   }
-  const parsed = pairingCodeSchema.safeParse(req.body);
-  if (!parsed.success) {
-    sendError(res, 400, 'invalid_request', 'code is required');
-    return;
-  }
-  const revoked = revokePairing(parsed.data.code);
+  const parsed = parseRequest(res, pairingCodeSchema, req.body, 'code is required');
+  if (!parsed) return;
+  const revoked = revokePairing(parsed.code);
   if (revoked) await persistSessionRevocations();
   res.json({ ok: true, revoked });
 });
@@ -125,7 +134,7 @@ authRouter.post('/pairing-code/revoke', async (req, res) => {
 // A scanned pairing code, traded once for a login token of the main
 // account — answered like POST /login. A wrong code counts against the
 // same lockout as a wrong password. `device` is what the phone calls
-// itself, only shown back to `hestia pair`.
+// itself, shown back to `hestia pair` and kept with the login (the login list).
 const pairSchema = z.object({ code: z.string().min(1).max(64), device: z.string().max(200).optional() });
 
 authRouter.post('/pair', (req, res) => {
@@ -134,8 +143,11 @@ authRouter.post('/pair', (req, res) => {
     sendError(res, 429, 'too_many_attempts', 'too many failed attempts — try again later');
     return;
   }
-  const parsed = pairSchema.safeParse(req.body);
-  const token = parsed.success ? redeemPairingCode(parsed.data.code, parsed.data.device) : null;
+  // Only a well-formed attempt counts against the lockout: a body that
+  // doesn't read as one guessed nothing.
+  const parsed = parseRequest(res, pairSchema, req.body, 'code is required');
+  if (!parsed) return;
+  const token = redeemPairingCode(parsed.code, parsed.device);
   if (!token) {
     recordLoginFailure(source);
     sendError(res, 401, 'invalid_pairing_code', 'the pairing code is wrong, used or expired');
@@ -162,7 +174,8 @@ authRouter.get('/status', (req, res) => {
     res.json({ authenticated: false });
     return;
   }
-  res.json({ authenticated: true, username: account.username, host: os.hostname() });
+  // Its scope (遠端控制): only a login that holds has one; the gate has already let it in.
+  res.json({ authenticated: true, username: account.username, host: os.hostname(), scope: requestScope(req) });
 });
 
 // A one-use ticket for opening one live stream (EventSource can't send the
@@ -197,12 +210,9 @@ authRouter.get('/sessions', requireLogin, (req, res) => {
 });
 
 authRouter.delete('/sessions/:id', requireLogin, async (req, res) => {
-  const parsed = z.string().regex(/^[a-f0-9]{64}$/).safeParse(req.params.id);
-  if (!parsed.success) {
-    sendError(res, 400, 'invalid_request', 'invalid session id');
-    return;
-  }
-  const revoked = revokeLoginSession(parsed.data, sessionForRequest(req)!.account);
+  const parsed = parseRequest(res, z.string().regex(/^[a-f0-9]{64}$/), req.params.id, 'invalid session id');
+  if (!parsed) return;
+  const revoked = revokeLoginSession(parsed, sessionForRequest(req)!.account);
   if (revoked) await persistSessionRevocations();
   res.json({ ok: true, revoked });
 });

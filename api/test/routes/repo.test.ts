@@ -5,22 +5,24 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../../src/server.js';
-import { issueSessionToken } from '../../src/auth.js';
-import type { Project } from '../../src/project-store.js';
+import { issueSessionToken } from '../../src/auth/index.js';
+import type { Project } from '../../src/project-store/index.js';
+import { MAX_STAT_FILES, readChangeStats } from '../../src/git/repo-reader.js';
+import { __resetProjectRootsForTests } from '../../src/files/project-roots.js';
 
 // The project files and git view, end to end against real repos in a temp
 // folder (git 2.43+ on the test host).
 
-vi.mock('../../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+vi.mock('../../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
   CONTROL_KEYS: ['Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab'],
 }));
 
 const store = vi.hoisted(() => ({ project: null as Project | null }));
-vi.mock('../../src/project-store.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/project-store.js')>();
+vi.mock('../../src/project-store/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/project-store/index.js')>();
   return { ...actual, getProject: vi.fn(async (id: string) => (store.project?.id === id ? store.project : undefined)) };
 });
 
@@ -56,7 +58,7 @@ let auth: string;
 function useProject(...paths: string[]): void {
   store.project = {
     id: 'p1', name: 'proj', createdAt: '2026-10-01T00:00:00.000Z', deletedAt: null,
-    paths: paths.map((p, i) => ({ path: p, primary: i === 0, addedAt: '2026-10-01T00:00:00.000Z' })),
+    root: paths[0] ?? null, links: paths.slice(1).map((p) => ({ path: p, addedAt: '2026-10-01T00:00:00.000Z' })), nextSessionNumber: 1,
   };
 }
 
@@ -119,6 +121,7 @@ afterAll(() => {
 });
 
 beforeEach(() => {
+  __resetProjectRootsForTests();
   auth = `Bearer ${issueSessionToken()}`;
   useProject(work, solo, fresh, plain, path.join(base, 'missing'));
 });
@@ -162,6 +165,24 @@ describe('GET /api/projects/:id/repos', () => {
     }
   });
 
+  it('lists the repos\' other worktrees last, from git worktree list, without a status each', async () => {
+    useProject(solo);
+    const other = path.join(base, 'solo-codex');
+    run(solo, 'worktree', 'add', '-q', '-b', 'codex-x', other);
+    try {
+      const res = await api('/api/projects/p1/repos');
+      expect(res.body.roots.map((root: { path: string }) => root.path)).toEqual([solo, realpathSync(other)]);
+      expect(res.body.roots[1]).toMatchObject({
+        primary: false, exists: true, spawn: null, worktree: { branch: 'codex-x' },
+        repo: { toplevel: realpathSync(other), prefix: '', changedCount: null, lastFetchAt: null, branch: { head: 'codex-x', detached: false, upstream: null } },
+      });
+    } finally {
+      run(solo, 'worktree', 'remove', other);
+      run(solo, 'branch', '-D', 'codex-x');
+      useProject(work, solo, fresh, plain, path.join(base, 'missing'));
+    }
+  });
+
   it('an unknown project is project_not_found', async () => {
     const res = await api('/api/projects/nope/repos');
     expect(res.status).toBe(404);
@@ -170,7 +191,7 @@ describe('GET /api/projects/:id/repos', () => {
 });
 
 describe('GET /api/projects/:id/repo/worktrees', () => {
-  it('lists the root\'s repo\'s worktrees, opening only the project\'s own roots', async () => {
+  it('lists the root\'s repo\'s worktrees, each readable at the same folder (ADR 0061)', async () => {
     const other = path.join(base, 'solo-other');
     run(solo, 'worktree', 'add', '-q', '-b', 'other', other);
     try {
@@ -179,11 +200,11 @@ describe('GET /api/projects/:id/repo/worktrees', () => {
       const real = realpathSync(solo);
       expect(res.body.worktrees.map((entry: { path: string; main: boolean; current: boolean; root: string | null }) => [entry.path, entry.main, entry.current, entry.root])).toEqual([
         [real, true, true, solo],
-        [realpathSync(other), false, false, null],
+        [realpathSync(other), false, false, realpathSync(other)],
       ]);
       expect(res.body).toMatchObject({ endedKept: 0, endedKeptWarnAt: 5 });
-      // The other worktree is listed, not read.
-      expect((await api(`/api/projects/p1/repo/worktrees?${q({ root: other })}`)).body.code).toBe('repo_root_unknown');
+      // Another checkout of the project's repo: read like its path.
+      expect((await api(`/api/projects/p1/repo/status?${q({ root: realpathSync(other) })}`)).status).toBe(200);
     } finally {
       run(solo, 'worktree', 'remove', other);
       run(solo, 'branch', '-D', 'other');
@@ -231,6 +252,28 @@ describe('GET /api/projects/:id/repo/status', () => {
     expect(soloRes.body).toMatchObject({ unpushedBase: 'none', unpushed: [] });
   });
 
+  // A branch pushed, its pull request merged and the remote's branch
+  // deleted (git status: `[gone]`): still tracking it, nothing to count
+  // against. Read as a branch with no upstream, not a failed status (a
+  // ticket's worktree left with commits said 變更沒有載入, 2026-12-13).
+  it('with its upstream gone from the remote, counts against the remotes', async () => {
+    run(work, 'switch', '-c', 'pushed-then-gone');
+    try {
+      run(work, 'push', '-u', 'origin', 'pushed-then-gone');
+      run(work, 'push', 'origin', '--delete', 'pushed-then-gone');
+      run(work, 'fetch', '--prune', 'origin');
+      const res = await api(`/api/projects/p1/repo/status?${q({ root: work })}`);
+      expect(res.status).toBe(200);
+      expect(res.body.branch).toMatchObject({ head: 'pushed-then-gone', upstream: 'origin/pushed-then-gone', ahead: null });
+      expect(res.body.unpushedBase).toBe('remotes');
+      // The two commits main has and origin/main doesn't: on no remote now.
+      expect(res.body.unpushed.map((commit: { subject: string }) => commit.subject)).toEqual(['Merge feat', 'feature work']);
+    } finally {
+      run(work, 'switch', 'main');
+      run(work, 'branch', '-D', 'pushed-then-gone');
+    }
+  });
+
   it('a project path inside a repo sees only its own part, relative to it', async () => {
     useProject(path.join(work, 'app'));
     write(path.join(work, 'app/src/app.ts'), 'export const a = 2;\n');
@@ -256,7 +299,64 @@ describe('GET /api/projects/:id/repo/status', () => {
   it('a repo before its first commit', async () => {
     const res = await api(`/api/projects/p1/repo/status?${q({ root: fresh })}`);
     expect(res.body.branch.unborn).toBe(true);
-    expect(res.body.files).toEqual([expect.objectContaining({ path: 'first.txt', staged: 'added' })]);
+    expect(res.body.files).toEqual([expect.objectContaining({ path: 'first.txt', staged: 'added', stagedStat: { additions: 1, deletions: 0 } })]);
+  });
+
+  it('counts each file\'s lines added and removed, staged and unstaged apart', async () => {
+    // Both sides of one file: a line staged, another left in the work tree.
+    write(path.join(work, 'app/src/app.ts'), 'export const a = 2;\n');
+    run(work, 'add', 'app/src/app.ts');
+    write(path.join(work, 'app/src/app.ts'), 'export const a = 2;\nexport const b = 3;\n');
+    write(path.join(work, 'blob.bin'), Buffer.from([0, 1, 2, 3]).toString('latin1'));
+    try {
+      const res = await api(`/api/projects/p1/repo/status?${q({ root: work })}`);
+      expect(res.body.statsOmitted).toBeUndefined();
+      const byPath = Object.fromEntries(res.body.files.map((file: { path: string }) => [file.path, file]));
+      expect(byPath['README.md']).toMatchObject({ stagedStat: null, unstagedStat: { additions: 1, deletions: 1 } });
+      expect(byPath['staged.txt']).toMatchObject({ stagedStat: { additions: 1, deletions: 0 }, unstagedStat: null });
+      expect(byPath['app/src/app.ts']).toMatchObject({ stagedStat: { additions: 1, deletions: 1 }, unstagedStat: { additions: 1, deletions: 0 } });
+      expect(byPath['gone.txt']).toMatchObject({ unstagedStat: { additions: 0, deletions: 1 } });
+      expect(byPath['notes.txt']).toMatchObject({ unstagedStat: { additions: 1, deletions: 0 } });
+      // A binary file has no line counts; an untracked folder isn't counted.
+      expect(byPath['blob.bin']).toMatchObject({ unstagedStat: { additions: null, deletions: null } });
+      expect(byPath['build/']).toMatchObject({ unstagedStat: null });
+    } finally {
+      run(work, 'reset', '-q', '--', 'app/src/app.ts');
+      run(work, 'checkout', '--', 'app/src/app.ts');
+      unlinkSync(path.join(work, 'blob.bin'));
+    }
+  });
+
+  it('counts only regular files, never through a link, never waiting on a pipe', async () => {
+    const fifo = path.join(work, 'pipe');
+    execFileSync('mkfifo', [fifo]);
+    try {
+      const files = [
+        { path: 'escape', origPath: null, staged: null, unstaged: 'untracked' as const, submodule: false },
+        { path: 'pipe', origPath: null, staged: null, unstaged: 'untracked' as const, submodule: false },
+      ];
+      const counted = await readChangeStats(work, '', files);
+      expect(counted?.map((file) => file.unstagedStat)).toEqual([null, null]);
+    } finally {
+      unlinkSync(fifo);
+    }
+  });
+
+  it('leaves the counts out, never the status, past too many files or when git fails', async () => {
+    const many = Array.from({ length: MAX_STAT_FILES + 1 }, (_, i) => ({ path: `f${i}`, origPath: null, staged: null, unstaged: 'modified' as const, submodule: false }));
+    expect(await readChangeStats(work, '', many)).toBeNull();
+    expect(await readChangeStats(plain, '', many.slice(0, 1))).toBeNull();
+  });
+
+  it('a project path inside a repo counts its own files, relative to it', async () => {
+    useProject(path.join(work, 'app'));
+    write(path.join(work, 'app/src/app.ts'), 'export const a = 2;\n');
+    try {
+      const res = await api(`/api/projects/p1/repo/status?${q({ root: path.join(work, 'app') })}`);
+      expect(res.body.files).toEqual([expect.objectContaining({ path: 'src/app.ts', unstagedStat: { additions: 1, deletions: 1 } })]);
+    } finally {
+      run(work, 'checkout', '--', 'app/src/app.ts');
+    }
   });
 });
 

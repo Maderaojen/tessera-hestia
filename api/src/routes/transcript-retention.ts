@@ -1,12 +1,13 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { listAccounts } from '../account-status/accounts.js';
-import type { AccountRef } from '../account-status/types.js';
+import type { AccountRef } from '../account-readers/types.js';
 import type { RetentionAccount, TranscriptRetention } from '../contract/process.js';
 import {
   CLAUDE_DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS, MIN_RETENTION_DAYS, claudeSettingsFile, readClaudeRetention, writeClaudeRetention,
 } from '../retention/claude.js';
-import { sendError } from './errors.js';
+import { sendError } from '../http/errors.js';
+import { parseRequest } from '../http/parse.js';
 import { requireLogin } from './login-guard.js';
 
 // The Claude accounts' transcript retention, read and — only when the user
@@ -33,7 +34,7 @@ export function createTranscriptRetentionRouter(deps: Partial<TranscriptRetentio
       const file = claudeSettingsFile(account.home);
       const read = await readClaudeRetention(file);
       accounts.push({
-        id: account.id, name: account.name, source: account.source === 'janus' ? 'janus' : 'native', file,
+        id: account.id, name: account.name, source: account.source, file,
         state: read.state, days: read.state === 'ok' ? read.days : null,
       });
     }
@@ -42,18 +43,15 @@ export function createTranscriptRetentionRouter(deps: Partial<TranscriptRetentio
   });
 
   router.put('/claude/:accountId', requireLogin, async (req, res) => {
-    const parsed = putSchema.safeParse(req.body);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
+    const parsed = parseRequest(res, putSchema, req.body);
+    if (!parsed) return;
     const account = (await claudeAccounts()).find((candidate) => candidate.id === req.params.accountId);
     if (!account) {
       sendError(res, 404, 'not_found', 'no such Claude account');
       return;
     }
     const file = claudeSettingsFile(account.home);
-    const result = await writeClaudeRetention(file, parsed.data.days, parsed.data.expectedDays);
+    const result = await writeClaudeRetention(file, parsed.days, parsed.expectedDays);
     if (result === 'invalid_days') {
       sendError(res, 400, 'invalid_request', `days must be a whole number from ${MIN_RETENTION_DAYS} to ${MAX_RETENTION_DAYS}`);
       return;
@@ -67,7 +65,7 @@ export function createTranscriptRetentionRouter(deps: Partial<TranscriptRetentio
       return;
     }
     const read = await readClaudeRetention(file);
-    res.json({ id: account.id, name: account.name, source: account.source === 'janus' ? 'janus' : 'native', file, state: read.state, days: read.state === 'ok' ? read.days : null } satisfies RetentionAccount);
+    res.json({ id: account.id, name: account.name, source: account.source, file, state: read.state, days: read.state === 'ok' ? read.days : null } satisfies RetentionAccount);
   });
 
   return router;

@@ -1,7 +1,7 @@
 import { COMMAND_NAME } from '../config.js';
 import type { Delegation, DelegationParentEvent, DelegationReport } from '../contract/delegation.js';
 import { prompt, type PromptKey } from '../i18n/index.js';
-import { cut, formatUpstreamLocations, LAST_REQUEST_MAX } from '../upstream/brief.js';
+import { cut, formatUpstreamLocations, LAST_REQUEST_MAX } from '../i18n/brief-words.js';
 import type { UpstreamView } from '../upstream/view.js';
 
 // The delegate's brief (ADR 0015 決策 15): the task, who it is, the rules,
@@ -11,7 +11,7 @@ import type { UpstreamView } from '../upstream/view.js';
 // i18n/prompts/delegation.json (written for the LLM, so Chinese only).
 
 export type DelegationBriefInput = {
-  delegation: Pick<Delegation, 'id' | 'title' | 'task' | 'workspace' | 'depth'>;
+  delegation: Pick<Delegation, 'id' | 'title' | 'task' | 'workspace' | 'depth' | 'folder'>;
   parent: { tmuxName: string; profileLabel: string | null } | null;
   // The delegating session's folder has uncommitted changes (null: unknown).
   parentDirty: boolean | null;
@@ -53,7 +53,8 @@ export function formatDelegationBrief(input: DelegationBriefInput): string {
     prompt('delegation.brief.id', { id: delegation.id }),
     delegatorLine(parent),
     prompt('delegation.brief.cwd', { cwd: ws.path }),
-    worktree ? prompt('delegation.brief.isolationWorktree', { worktree: ws.worktree ?? ws.path }) : prompt('delegation.brief.isolationShared'),
+    worktree ? prompt('delegation.brief.isolationWorktree', { worktree: ws.worktree ?? ws.path })
+      : delegation.folder ? prompt('delegation.brief.isolationFolder') : prompt('delegation.brief.isolationShared'),
   ];
   if (ws.branch) lines.push(prompt('delegation.brief.branch', { branch: ws.branch }));
   if (ws.baseCommit) lines.push(prompt('delegation.brief.baseCommit', { commit: ws.baseCommit }));
@@ -61,7 +62,7 @@ export function formatDelegationBrief(input: DelegationBriefInput): string {
   if (worktree) {
     lines.push(prompt('delegation.brief.ruleWorktree', { branch: ws.branch ?? prompt('delegation.brief.thisBranch') }));
   } else {
-    lines.push(prompt('delegation.brief.ruleShared'));
+    lines.push(prompt(delegation.folder ? 'delegation.brief.ruleFolder' : 'delegation.brief.ruleShared'));
   }
   lines.push(prompt('delegation.brief.ruleNoPush'));
   lines.push(prompt('delegation.brief.ruleNoSettings'));
@@ -109,7 +110,7 @@ export function formatDelegationBrief(input: DelegationBriefInput): string {
  * handoff brief, so this tells it that the work is a delegation, where the
  * rules are, and how to deliver it.
  */
-export function formatDelegationAddendum(input: { delegation: Pick<Delegation, 'id' | 'title' | 'workspace' | 'briefFile'>; reportFile: string }): string {
+export function formatDelegationAddendum(input: { delegation: Pick<Delegation, 'id' | 'title' | 'workspace' | 'briefFile' | 'folder'>; reportFile: string }): string {
   const { delegation, reportFile } = input;
   const ws = delegation.workspace;
   const worktree = ws.isolation === 'worktree';
@@ -120,7 +121,7 @@ export function formatDelegationAddendum(input: { delegation: Pick<Delegation, '
     '',
     worktree
       ? prompt('delegation.addendum.ruleWorktree', { branch: ws.branch ?? prompt('delegation.addendum.currentBranch') })
-      : prompt('delegation.addendum.ruleShared'),
+      : prompt(delegation.folder ? 'delegation.addendum.ruleFolder' : 'delegation.addendum.ruleShared'),
     prompt(worktree ? 'delegation.addendum.deliverCommit' : 'delegation.addendum.deliver', { command: COMMAND_NAME, file: reportFile }),
     prompt('delegation.addendum.blocked', { command: COMMAND_NAME }),
     prompt('delegation.addendum.status', { command: COMMAND_NAME }),
@@ -219,7 +220,7 @@ export function formatParentReport(delegation: Delegation, event: DelegationPare
     prompt('delegation.parent.onlyUserAccepts'),
     prompt('delegation.parent.commands', { command: COMMAND_NAME, id: delegation.id }),
   );
-  if (event === 'blocked') lines.push(prompt('delegation.parent.blocked'));
+  if (event === 'blocked') lines.push(prompt('delegation.parent.blocked', { command: COMMAND_NAME, id: delegation.id }));
   if (event === 'accepted' && ws.branch) lines.push(prompt('delegation.parent.accepted', { branch: ws.branch }));
   lines.push('');
   return lines.join('\n');

@@ -1,6 +1,6 @@
-import type { ConversationSegment, ManagedSession } from '../types.js';
+import type { ConversationSegment, ManagedSession } from '../records/types.js';
 import { getRuntimeDriver } from './index.js';
-import type { RuntimeDriver, RuntimeId } from './types.js';
+import { runtimeForProvider, type RuntimeDriver, type RuntimeId } from './types.js';
 
 /**
  * The runtime recorded for a conversation segment, else for the session's
@@ -31,4 +31,21 @@ export function segmentRuntime(conversation: ConversationSegment): RuntimeDriver
 function driverFor(runtimeId: RuntimeId | null, provider: ConversationSegment['provider']): RuntimeDriver | undefined {
   const runtime = runtimeId ? getRuntimeDriver(runtimeId) : undefined;
   return runtime && runtime.provider === provider ? runtime : undefined;
+}
+
+/**
+ * The CLI a restart is bringing up, once its launch was sent (a /clear, a
+ * handoff, a continued conversation): what the pane shows is its, while
+ * the session is still bound to the one that left. Undefined when no
+ * launch is under way, or its runtime isn't known.
+ */
+export function startingRuntime(session: ManagedSession): RuntimeDriver | undefined {
+  const attempt = session.clearPending;
+  if (attempt?.phase !== 'launching') return undefined;
+  if (attempt.targetConversationId) {
+    const target = session.conversations?.find((conversation) => conversation.id === attempt.targetConversationId);
+    return target && segmentRuntime(target);
+  }
+  const provider = attempt.provider ?? session.provider ?? 'claude';
+  return driverFor(attempt.runtimeId ?? runtimeForProvider(provider), provider);
 }

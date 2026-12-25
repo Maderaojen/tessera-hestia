@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { MISSING_GIVE_UP_MS } from '../../src/contract/send-stages.js';
 import type { SpawnStartup } from '../../src/contract/workspace.js';
-import { FIRST_DELIVERY_GIVE_UP_MS, FIRST_TURN_WATCH_MS, UNKNOWN_NOTICE_MS, UPDATE_SETTLE_MS, type ScreenReading } from '../../src/launch-guard/decide.js';
+import { FIRST_DELIVERY_GIVE_UP_MS, FIRST_TURN_WATCH_MS, UNKNOWN_NOTICE_MS, ANSWER_SETTLE_MS, type ScreenReading } from '../../src/launch-guard/decide.js';
 import type { SendOutcome, SessionView, SpawnPorts } from '../../src/spawn/ports.js';
 import {
-  advanceSpawn, BRIEF_GIVE_UP_MS, CLI_SETTLE_MS, MISSING_GIVE_UP_MS, newStartup, TRUST_SETTLE_MS,
+  advanceSpawn, BRIEF_GIVE_UP_MS, CLI_SETTLE_MS, newStartup, TRUST_SETTLE_MS,
   type SpawnAttention, type SpawnContext, type SpawnHooks, type SpawnSubject, type StepOutcome,
 } from '../../src/spawn/startup.js';
 
@@ -78,7 +79,7 @@ function ports(w: World): SpawnPorts {
     },
     checkDelivered: async () => w.delivered,
     readScreen: async () => w.screen,
-    skipUpdate: async () => {
+    answerScreen: async () => {
       w.skips += 1;
       if (w.skipAnswer === 'answered') w.screen = { screen: { kind: 'input_ready' }, tail: '› Ask Codex to do anything' };
       return w.skipAnswer;
@@ -194,7 +195,7 @@ describe('advanceSpawn', () => {
     expect(w.sent).toHaveLength(2);
     later(w, MISSING_GIVE_UP_MS + 1);
     await step();
-    expect(w.issues).toEqual([{ reason: 'brief_not_delivered', detail: '請手動讓 CLI 讀 /work/x/.hestia/forks/f1/brief.md', final: true }]);
+    expect(w.issues).toEqual([{ reason: 'brief_not_delivered', detail: '請手動讓 CLI 讀取 /work/x/.hestia/forks/f1/brief.md', final: true }]);
     expect(w.briefedAt).toBeNull();
   });
 
@@ -204,7 +205,7 @@ describe('advanceSpawn', () => {
     w.sessions.set('child-1', view({ startupPrompt: 'workspace_trust' }));
     w.trustAnswer = 'unsure';
     await step();
-    expect(w.issues.at(-1)).toEqual({ reason: 'workspace_trust', detail: '無法確認選項位置，請到終端機回答', final: false });
+    expect(w.issues.at(-1)).toEqual({ reason: 'workspace_trust', detail: '無法自動回答，請到終端機回答', final: false });
     w.trustAnswer = 'answered';
     await step();
     expect(w.calls).toEqual(['trustAnswered']);
@@ -232,7 +233,7 @@ describe('advanceSpawn', () => {
     later(w, TRUST_SETTLE_MS + 1);
     await step();
     expect(w.trustAnswers).toBe(0);
-    expect(w.issues.at(-1)?.detail).toBe('已經代為選了「信任」，但提示還在');
+    expect(w.issues.at(-1)?.detail).toBe('已代為選擇「信任」，但提示仍未關閉');
   });
 
   it('reports a failed workspace, launch, a CLI that never got ready, and a session gone', async () => {
@@ -254,7 +255,7 @@ describe('advanceSpawn', () => {
     busy.w.sessions.set('child-1', view({ phase: 'replying' }));
     later(busy.w, BRIEF_GIVE_UP_MS + 1);
     await busy.step();
-    expect(busy.w.issues).toEqual([{ reason: 'brief_not_delivered', detail: 'CLI 一直沒有準備好接收指示', final: false }]);
+    expect(busy.w.issues).toEqual([{ reason: 'brief_not_delivered', detail: 'CLI 尚未準備好接收指示', final: false }]);
 
     const gone = setup({ ...newStartup('2026-10-08T10:00:00.000Z'), stage: 'briefing' });
     gone.subject.childSessionId = 'child-1';
@@ -266,10 +267,10 @@ describe('advanceSpawn', () => {
 // ADR 0030: the 2026-10-16 cube incident and what now happens instead.
 describe('advanceSpawn: the launch guard', () => {
   const UPDATE_MENU: ScreenReading = {
-    screen: { kind: 'update_prompt', selected: 'update', options: ['update', 'skip', 'skip_version'] },
+    screen: { kind: 'update_prompt', id: 'codex.update_prompt', selected: 'update', options: ['update', 'skip', 'skip_version'] },
     tail: '› 1. Update now (runs `npm install -g @openai/codex`)\n  2. Skip\n  3. Skip until next version\n  enter continue · esc skip',
   };
-  const UPDATED: ScreenReading = { screen: { kind: 'cli_updated' }, tail: '🎉 Update ran successfully! Please restart Codex.\ndev@host:~/cube$' };
+  const UPDATED: ScreenReading = { screen: { kind: 'cli_updated', id: 'codex.cli_updated', selected: null, options: [] }, tail: '🎉 Update ran successfully! Please restart Codex.\ndev@host:~/cube$' };
 
   function briefing() {
     // In briefing for a little while: past the CLI's settling time.
@@ -297,9 +298,9 @@ describe('advanceSpawn: the launch guard', () => {
     await step();
     expect(w.sent).toEqual([]);
     expect(w.issues).toEqual([{ reason: 'startup_prompt', detail: expect.stringContaining('Skip until next version'), final: false }]);
-    expect(w.issues[0]!.detail).toMatch(/^CLI 在問要不要更新/);
+    expect(w.issues[0]!.detail).toMatch(/^CLI 停在更新選單，無法自動回答/);
     // Told once; nothing typed while it stays.
-    later(w, UPDATE_SETTLE_MS + 1);
+    later(w, ANSWER_SETTLE_MS + 1);
     await step();
     expect(w.issues).toHaveLength(1);
     expect(w.sent).toEqual([]);
@@ -312,7 +313,7 @@ describe('advanceSpawn: the launch guard', () => {
     later(w, UNKNOWN_NOTICE_MS + 1);
     await step();
     expect(w.sent).toEqual([]);
-    expect(w.issues).toEqual([{ reason: 'startup_prompt', detail: 'App 不認得這個畫面，還沒送出指示：\n> 1. Sign in with ChatGPT\n  Press enter to continue', final: false }]);
+    expect(w.issues).toEqual([{ reason: 'startup_prompt', detail: '無法辨識目前的畫面，尚未送出指示：\n> 1. Sign in with ChatGPT\n  Press enter to continue', final: false }]);
     expect(subject.startup.guard?.tail).toContain('Sign in with ChatGPT');
     await step();
     expect(w.issues).toHaveLength(1);
@@ -337,7 +338,7 @@ describe('advanceSpawn: the launch guard', () => {
     expect(w.sent).toHaveLength(2);
     later(w, FIRST_DELIVERY_GIVE_UP_MS + 4_000);
     await step();
-    expect(w.issues.at(-1)).toEqual({ reason: 'brief_not_delivered', detail: '請手動讓 CLI 讀 /work/x/.hestia/forks/f1/brief.md', final: true });
+    expect(w.issues.at(-1)).toEqual({ reason: 'brief_not_delivered', detail: '請手動讓 CLI 讀取 /work/x/.hestia/forks/f1/brief.md', final: true });
     expect(w.briefedAt).toBeNull();
   });
 

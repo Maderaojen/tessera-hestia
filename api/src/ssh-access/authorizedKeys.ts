@@ -157,18 +157,48 @@ export function splitOptions(options: string): string[] {
 }
 
 /**
+ * The forced command on every line Hestia writes. `restrict` takes away
+ * forwarding, a terminal and ~/.ssh/rc, but not running a command: without
+ * this, `ssh host 'any command'` with the key runs it as the user (tried
+ * against OpenSSH, 2026-11-12). With it, a session runs only this and
+ * fails, while the port forward the apps use (`-N`, direct-tcpip, no
+ * session) works as before.
+ */
+export const NO_COMMAND = 'command="/usr/bin/false"';
+
+/**
+ * Listening for the key, closed: `port-forwarding` turns on -R as well as
+ * -L, and permitopen only limits -L, so without this a device key could
+ * listen on any port of this computer's loopback (squat the API's port
+ * while it restarts and collect what the hestia command sends there).
+ * sshd has no "none" here — permitlisten="none" makes it refuse the whole
+ * key (OpenSSH 10.3, 2026-11-17) — so the one port allowed is 1 on
+ * loopback, which nothing of Hestia's uses. OpenSSH 7.8 and later only:
+ * an older sshd refuses the whole key over an option it doesn't know, so
+ * it goes only on lines for an sshd known to read it (sshdInfo.ts
+ * supportsPermitListen).
+ */
+export const NO_LISTEN = 'permitlisten="127.0.0.1:1"';
+
+/** What the lines Hestia writes for this sshd carry beyond NO_COMMAND: NO_LISTEN when it reads it. */
+export type LineOptions = { noListen: boolean };
+
+/**
  * The permitopen targets of a line Hestia would have written —
- * `restrict,port-forwarding` and permitopen="…" entries, nothing else — or
- * null when the options are anything else.
+ * `restrict,port-forwarding`, permitopen="…" entries, at most the one
+ * forced command (NO_COMMAND; lines written before 2026-11-12 lack it) and
+ * at most one NO_LISTEN (lines written before 2026-11-17 lack it), nothing
+ * else — or null when the options are anything else.
  */
 export function hestiaPermitOpens(options: string): string[] | null {
   const parts = splitOptions(options);
   const names = parts.map((part) => part.toLowerCase());
   if (names.filter((p) => p === 'restrict').length !== 1 || names.filter((p) => p === 'port-forwarding').length !== 1) return null;
+  if (parts.filter((part) => part === NO_COMMAND).length > 1 || parts.filter((part) => part === NO_LISTEN).length > 1) return null;
   const targets: string[] = [];
   for (const part of parts) {
     const lower = part.toLowerCase();
-    if (lower === 'restrict' || lower === 'port-forwarding') continue;
+    if (lower === 'restrict' || lower === 'port-forwarding' || part === NO_COMMAND || part === NO_LISTEN) continue;
     const match = /^permitopen="([^"\\]*)"$/i.exec(part);
     if (!match) return null;
     targets.push(match[1]!);
@@ -176,8 +206,35 @@ export function hestiaPermitOpens(options: string): string[] | null {
   return targets;
 }
 
-export function restrictedLine(key: { type: string; base64: string }, port: number, comment: string): string {
-  return `restrict,port-forwarding,permitopen="127.0.0.1:${port}" ${key.type} ${key.base64} ${safeComment(comment)}`;
+/**
+ * Whether `key` can run commands by its lines here: true when any of its
+ * lines has no forced command (no options, or `restrict` without
+ * `command=`), false when each has one, null when it isn't in the file.
+ */
+export function keyRunsCommands(lines: RawLine[], key: { type: string; base64: string }): boolean | null {
+  const mine = lines.flatMap((line) => {
+    const parsed = parseKeyLine(line.text);
+    return parsed && parsed.type === key.type && parsed.base64 === key.base64 ? [parsed] : [];
+  });
+  if (mine.length === 0) return null;
+  return mine.some((line) => line.options === null || !splitOptions(line.options).some((part) => /^command="/i.test(part)));
+}
+
+/** Whether a line's options already carry Hestia's forced command. */
+export const runsNoCommand = (options: string): boolean => splitOptions(options).includes(NO_COMMAND);
+
+/** Whether a line's options already close listening (NO_LISTEN). */
+export const listensNowhere = (options: string): boolean => splitOptions(options).includes(NO_LISTEN);
+
+const listenPart = (line: LineOptions) => (line.noListen ? `,${NO_LISTEN}` : '');
+
+/** The ports a line is for, one or several (the API's own port and the SSH listener's while devices move, forwardMove.ts). */
+export type Ports = number | readonly number[];
+const portList = (ports: Ports): number[] => [...new Set(typeof ports === 'number' ? [ports] : ports)];
+const permitOpens = (ports: Ports) => portList(ports).map((port) => `permitopen="127.0.0.1:${port}"`).join(',');
+
+export function restrictedLine(key: { type: string; base64: string }, ports: Ports, comment: string, line: LineOptions = { noListen: false }): string {
+  return `restrict,port-forwarding,${NO_COMMAND}${listenPart(line)},${permitOpens(ports)} ${key.type} ${key.base64} ${safeComment(comment)}`;
 }
 
 // MARK: - one-time lines
@@ -210,9 +267,9 @@ export function parseExpiryTime(value: string): Date | null {
  * The one-time line: an ed25519 key that can only forward to the command's
  * own listener, until `expires` (rounded up to the minute).
  */
-export function oneTimeLine(publicKeyBase64: string, listenerPort: number, expires: Date, comment: string): string {
+export function oneTimeLine(publicKeyBase64: string, listenerPort: number, expires: Date, comment: string, line: LineOptions = { noListen: false }): string {
   const rounded = new Date(Math.ceil(expires.getTime() / 60_000) * 60_000);
-  return `restrict,port-forwarding,permitopen="127.0.0.1:${listenerPort}",expiry-time="${expiryTime(rounded)}" ssh-ed25519 ${publicKeyBase64} ${comment}`;
+  return `restrict,port-forwarding,${NO_COMMAND}${listenPart(line)},permitopen="127.0.0.1:${listenerPort}",expiry-time="${expiryTime(rounded)}" ssh-ed25519 ${publicKeyBase64} ${comment}`;
 }
 
 /** A one-time line (by its comment) whose expiry-time has passed: left by a run that didn't get to clean up. */
@@ -242,12 +299,14 @@ export function expiredOneTimeLines(lines: RawLine[], now: Date): number[] {
 }
 
 /**
- * How to authorize `key` for 127.0.0.1:`port` (§3.3): add a line, add the
- * port to the one Hestia wrote before, or leave a line it didn't write alone.
+ * How to authorize `key` for 127.0.0.1:`ports` (§3.3): add a line, add the
+ * ports to the one Hestia wrote before, or leave a line it didn't write alone.
+ * A line of Hestia's also gets what it lacks of NO_COMMAND and (`line`)
+ * NO_LISTEN.
  */
-export function planAuthorize(lines: RawLine[], key: PublicKey, port: number, comment: string): AuthorizeOutcome {
-  const target = `127.0.0.1:${port}`;
-  const suggested = restrictedLine(key, port, comment);
+export function planAuthorize(lines: RawLine[], key: PublicKey, ports: Ports, comment: string, line: LineOptions = { noListen: false }): AuthorizeOutcome {
+  const wanted = portList(ports).map((port) => `127.0.0.1:${port}`);
+  const suggested = restrictedLine(key, ports, comment, line);
   const matches = lines.flatMap((line, index) => {
     const parsed = parseKeyLine(line.text);
     return parsed && parsed.type === key.type && parsed.base64 === key.base64 ? [{ index, parsed }] : [];
@@ -258,12 +317,98 @@ export function planAuthorize(lines: RawLine[], key: PublicKey, port: number, co
   if (parsed.options === null) return { result: 'present_unrestricted', edit: emptyEdit(), suggested };
   const targets = hestiaPermitOpens(parsed.options);
   if (targets === null) return { result: 'present_other', edit: emptyEdit(), suggested };
-  if (targets.includes(target)) return { result: 'merged', edit: emptyEdit(), line: lines[index]!.text };
+  const missing = wanted.filter((target) => !targets.includes(target));
+  const hasNoCommand = runsNoCommand(parsed.options);
+  const needsNoListen = line.noListen && !listensNowhere(parsed.options);
+  if (missing.length === 0 && hasNoCommand && !needsNoListen) return { result: 'merged', edit: emptyEdit(), line: lines[index]!.text };
   // Only the options change: the leading space, key and comment stay as they were.
   const text = lines[index]!.text;
   const leading = /^[ \t]*/.exec(text)![0];
-  const merged = `${leading}${parsed.options},permitopen="${target}"${parsed.rest}`;
+  const options = `${parsed.options}${hasNoCommand ? '' : `,${NO_COMMAND}`}${needsNoListen ? `,${NO_LISTEN}` : ''}${missing.map((target) => `,permitopen="${target}"`).join('')}`;
+  const merged = `${leading}${options}${parsed.rest}`;
   return { result: 'merged', edit: { ...emptyEdit(), replace: new Map([[index, merged]]) }, line: merged };
+}
+
+/**
+ * How to take `key`'s access to 127.0.0.1:`ports` back (a device removed,
+ * docs/plans/connect-tightening.md 第 4 階段): only on the one line Hestia
+ * would have written for it — its permitopen for those ports go, and the
+ * whole line when they were all it had. A line Hestia didn't write, two
+ * lines for the key, or none: nothing changes.
+ */
+export function planRemoveKey(lines: RawLine[], key: { type: string; base64: string }, ports: Ports): { edit: Edit; result: 'removed' | 'narrowed' | 'absent' | 'not_ours' } {
+  const gone = new Set(portList(ports).map((port) => `127.0.0.1:${port}`));
+  const matches = lines.flatMap((line, index) => {
+    const parsed = parseKeyLine(line.text);
+    return parsed && parsed.type === key.type && parsed.base64 === key.base64 ? [{ index, parsed }] : [];
+  });
+  if (matches.length === 0) return { edit: emptyEdit(), result: 'absent' };
+  if (matches.length > 1 || matches[0]!.parsed.options === null) return { edit: emptyEdit(), result: 'not_ours' };
+  const { index, parsed } = matches[0]!;
+  const targets = hestiaPermitOpens(parsed.options!);
+  if (targets === null) return { edit: emptyEdit(), result: 'not_ours' };
+  if (!targets.some((each) => gone.has(each))) return { edit: emptyEdit(), result: 'absent' };
+  if (targets.every((each) => gone.has(each))) return { edit: { ...emptyEdit(), remove: [index] }, result: 'removed' };
+  return { edit: { ...emptyEdit(), replace: new Map([[index, withoutTargets(lines[index]!.text, parsed, gone)]]) }, result: 'narrowed' };
+}
+
+// The line with its permitopen for `gone` taken out; the leading space, key and comment as they were.
+function withoutTargets(text: string, parsed: KeyLine, gone: ReadonlySet<string>): string {
+  const leading = /^[ \t]*/.exec(text)![0];
+  const options = splitOptions(parsed.options!).filter((part) => {
+    const target = /^permitopen="([^"\\]*)"$/i.exec(part)?.[1];
+    return target === undefined || !gone.has(target);
+  }).join(',');
+  return `${leading}${options}${parsed.rest}`;
+}
+
+/** Moving a device to the SSH listener (forwardMove.ts): the API's own port (`from`) and the listener's (`to`). */
+export type ForwardMove = { from: number; to: number };
+
+/**
+ * `key`'s line once its device has shown it forwards to the SSH listener:
+ * the API's own port taken off, only on the one line Hestia wrote for it
+ * and only when that line allows the listener's port (`not_ready`
+ * otherwise, so a device is never left with no way in).
+ */
+export function planNarrowToForward(lines: RawLine[], key: { type: string; base64: string }, move: ForwardMove): { edit: Edit; result: 'narrowed' | 'already' | 'not_ready' | 'absent' | 'not_ours' } {
+  const from = `127.0.0.1:${move.from}`;
+  const to = `127.0.0.1:${move.to}`;
+  const matches = lines.flatMap((line, index) => {
+    const parsed = parseKeyLine(line.text);
+    return parsed && parsed.type === key.type && parsed.base64 === key.base64 ? [{ index, parsed }] : [];
+  });
+  if (matches.length === 0) return { edit: emptyEdit(), result: 'absent' };
+  if (matches.length > 1 || matches[0]!.parsed.options === null) return { edit: emptyEdit(), result: 'not_ours' };
+  const { index, parsed } = matches[0]!;
+  const targets = hestiaPermitOpens(parsed.options!);
+  if (targets === null) return { edit: emptyEdit(), result: 'not_ours' };
+  if (!targets.includes(to)) return { edit: emptyEdit(), result: 'not_ready' };
+  if (!targets.includes(from)) return { edit: emptyEdit(), result: 'already' };
+  return { edit: { ...emptyEdit(), replace: new Map([[index, withoutTargets(lines[index]!.text, parsed, new Set([from]))]]) }, result: 'narrowed' };
+}
+
+/**
+ * The lines Hestia wrote before they carried NO_COMMAND (2026-11-12) or
+ * NO_LISTEN (2026-11-17, when `line` says this sshd reads it), given what
+ * they lack: their other options, key and comment as they were. With
+ * `move`, a line that allows the API's own port (`from`) also gets the SSH
+ * listener's (`to`), so its device can move there (forwardMove.ts). Nobody
+ * else's line changes.
+ */
+export function planUpgrade(lines: RawLine[], line: LineOptions, move: ForwardMove | null = null): Edit {
+  const replace = new Map<number, string>();
+  lines.forEach((each, index) => {
+    const parsed = parseKeyLine(each.text);
+    const targets = parsed?.options ? hestiaPermitOpens(parsed.options) : null;
+    if (!parsed?.options || targets === null) return;
+    const addTo = move !== null && targets.includes(`127.0.0.1:${move.from}`) && !targets.includes(`127.0.0.1:${move.to}`);
+    const added = `${runsNoCommand(parsed.options) ? '' : `,${NO_COMMAND}`}${line.noListen && !listensNowhere(parsed.options) ? `,${NO_LISTEN}` : ''}${addTo ? `,permitopen="127.0.0.1:${move.to}"` : ''}`;
+    if (!added) return;
+    const leading = /^[ \t]*/.exec(each.text)![0];
+    replace.set(index, `${leading}${parsed.options}${added}${parsed.rest}`);
+  });
+  return { ...emptyEdit(), replace };
 }
 
 /** The lines whose comment is exactly `comment` (a one-time line to remove). */
@@ -513,6 +658,7 @@ async function writeAtomically(files: KeyFiles, existed: boolean, before: string
     if (existed ? still?.content !== before : still !== null) {
       throw new KeyFileError('changed_while_writing', file);
     }
+    // eslint-disable-next-line atomic/no-hand-atomic-write -- O_EXCL|O_NOFOLLOW, fsync, written bytes verified and the file checked unchanged before the rename; the package's writes do none of these.
     await ops.rename(temp, file);
   } catch (error) {
     await fsp.unlink(temp).catch(() => {});
@@ -527,9 +673,9 @@ async function writeAtomically(files: KeyFiles, existed: boolean, before: string
 }
 
 /** Authorizes a key (§3.3), dropping expired one-time lines in the same write. */
-export function authorizeKey(files: KeyFiles, key: PublicKey, port: number, comment: string, now: Date, options?: { lock?: LockOptions; ops?: KeyFileOps }): Promise<AuthorizeOutcome> {
+export function authorizeKey(files: KeyFiles, key: PublicKey, ports: Ports, comment: string, now: Date, options?: { lock?: LockOptions; ops?: KeyFileOps; line?: LineOptions }): Promise<AuthorizeOutcome> {
   return editKeyFile(files, (lines) => {
-    const outcome = planAuthorize(lines, key, port, comment);
+    const outcome = planAuthorize(lines, key, ports, comment, options?.line);
     const expired = expiredOneTimeLines(lines, now).filter((index) => !outcome.edit.replace.has(index));
     return { ...outcome, edit: { ...outcome.edit, remove: [...new Set([...outcome.edit.remove, ...expired])] } };
   }, options);
@@ -549,4 +695,33 @@ export function removeOneTimeLine(files: KeyFiles, comment: string, now: Date, o
     const remove = [...new Set([...linesWithComment(lines, comment), ...expiredOneTimeLines(lines, now)])].sort((a, b) => a - b);
     return { edit: { remove, replace: new Map(), append: [] }, removed: remove.length };
   }, options);
+}
+
+/** Takes a key's access to these ports back (planRemoveKey), dropping expired one-time lines in the same write. */
+export function removeKey(files: KeyFiles, key: { type: string; base64: string }, ports: Ports, now: Date, options?: { lock?: LockOptions; ops?: KeyFileOps }): Promise<{ edit: Edit; result: ReturnType<typeof planRemoveKey>['result'] }> {
+  return editKeyFile(files, (lines) => {
+    const planned = planRemoveKey(lines, key, ports);
+    if (planned.result !== 'removed' && planned.result !== 'narrowed') return planned;
+    const expired = expiredOneTimeLines(lines, now).filter((index) => !planned.edit.replace.has(index));
+    return { ...planned, edit: { ...planned.edit, remove: [...new Set([...planned.edit.remove, ...expired])].sort((a, b) => a - b) } };
+  }, options);
+}
+
+/** Gives the lines Hestia wrote earlier what they lack (planUpgrade); how many changed. */
+export async function upgradeHestiaLines(files: KeyFiles, line: LineOptions, options?: { lock?: LockOptions; ops?: KeyFileOps; move?: ForwardMove | null }): Promise<number> {
+  const move = options?.move ?? null;
+  // A first look without the lock: nothing to do makes no ~/.ssh and takes no lock.
+  const peek = await fsp.readFile(authorizedKeysPath(files), 'utf8').catch(() => null);
+  if (peek === null || planUpgrade(splitLines(peek), line, move).replace.size === 0) return 0;
+  const { edit } = await editKeyFile(files, (lines) => ({ edit: planUpgrade(lines, line, move) }), options);
+  return edit.replace.size;
+}
+
+/** Narrows `key`'s line to the SSH listener (planNarrowToForward); what it found. */
+export async function narrowToForward(files: KeyFiles, key: { type: string; base64: string }, move: ForwardMove, options?: { lock?: LockOptions; ops?: KeyFileOps }): Promise<ReturnType<typeof planNarrowToForward>['result']> {
+  const peek = await fsp.readFile(authorizedKeysPath(files), 'utf8').catch(() => null);
+  if (peek === null) return 'absent';
+  const first = planNarrowToForward(splitLines(peek), key, move);
+  if (first.result !== 'narrowed') return first.result;
+  return (await editKeyFile(files, (lines) => planNarrowToForward(lines, key, move), options)).result;
 }

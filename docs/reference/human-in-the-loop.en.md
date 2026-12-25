@@ -1,6 +1,6 @@
 # Human-in-the-loop: what we found, empirically
 
-- Updated: 2026-10-09
+- Updated: 2026-10-24
 - 中文: [human-in-the-loop.md](human-in-the-loop.md)
 
 All findings below are from hands-on tests against Claude Code v2.1.276,
@@ -86,6 +86,10 @@ by hand in the terminal) still applies even without dedicated detection.
 Not tested at all — likely requires an out-of-band OAuth/browser flow that
 no key-send can resolve. Out of scope for now; if hit, the honest UX is
 "here's a URL, go authorize it yourself," not a key-relay loop.
+
+## Category 5 — "background work is running" on exit (Claude Code 2.1.309 / 2.1.310, added 2026-10-24)
+
+With a background shell running, `/exit` doesn't end Claude: it first asks "Background work is running", with "Exit and stop tasks", sometimes "Move to background and exit", and "Stay". A digit chooses at once; Esc stays. A user hit it on a real phone moving a tmux into Hestia: Hestia didn't know it and left the pane on the question. Every place Hestia sends `/exit` (moving in, 關閉此 tmux, switching conversations, `/clear`, handoffs) now knows it: "Exit and stop tasks" is pressed only when the user explicitly chose to stop the background work; otherwise Esc, back to the input box, and the user is told. Versions and how it was verified: [CLI version alignment](cli-version-alignment.en.md). As with categories 2 and 3: only options read and verified are answered; anything else is left with the CLI's own cancel key.
 
 ## What got built from this
 

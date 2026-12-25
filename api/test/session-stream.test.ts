@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { publish, subscribe, type SessionEvent } from '../src/session-stream.js';
+import { publish, subscribe, type SessionEvent } from '../src/streams/session-stream.js';
 
 describe('session-stream', () => {
   it('delivers a published event to a subscriber', () => {

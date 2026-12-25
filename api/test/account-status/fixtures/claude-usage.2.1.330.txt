@@ -1,0 +1,50 @@
+⚠ Safe mode: all customizations are off (CLAUDE.md, skills, plugins, hooks, MCP, agents, and more)
+  Restart without --safe-mode to turn customizations back on
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Settings  Status   Config   Usage   Stats
+
+  Current session
+  ███████                                            14% used
+  Resets 4:59am (Asia/Taipei)
+
+  Current week (all models)
+  ██████████████████████████████████████▌            77% used
+  Resets Nov 28 at 5:59am (Asia/Taipei)
+
+  Current week (Fable)
+  ██████████████████████████████████                 68% used
+  Resets Nov 28 at 5:59am (Asia/Taipei)
+
+  What's contributing to your usage?
+  Approximate · sessions on this computer only
+
+  Last 24h · shares overlap
+
+  76%  Start fresh when you switch tasks · run /clear
+  65%  Review sessions active over many hours · whole sessions with requests in 8
+       or more separate hours
+  19%  Check which model "general-purpose" subagents use
+  18%  Trim ~/work/2026/tessera-hestia/CLAUDE.md · 3k tokens per request
+  13%  Compact before you step away · run /compact
+
+  Subagents               % of usage
+  general-purpose                19%
+  Explore                         4%
+
+  Usage credits
+  Usage credits are off · /usage-credits to turn them on
+
+  Session
+  Estimated cost:         $0.0000
+  Total duration (API):   0s
+  Total duration (wall):  8s
+  Total code changes:     0 lines added, 0 lines removed
+  Usage:                  0 input, 0 output, 0 cache read, 0 cache write
+
+  ←/→ to switch · f to fix 2 of 5 · d to show day · w to show week · Esc to close
+
+
+
+
+
+

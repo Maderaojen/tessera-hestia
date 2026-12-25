@@ -183,3 +183,26 @@ export function codexItemImages(records: readonly unknown[], turn: ProcessTurn, 
   const item = rec(rec(rec(records[event.src])?.payload)?.item);
   return item ? itemImages(item) : null;
 }
+
+/**
+ * The files the turn's patches changed (a FileChange's `changes` keys),
+ * absolute; a relative one against the cwd in force at the turn's start,
+ * or `fallbackCwd`. Only patches that succeeded.
+ */
+export function codexEditedFiles(records: readonly unknown[], turn: ProcessTurn, fallbackCwd: string | null): { file: string; at: string | null }[] {
+  let cwd: string | null = null;
+  for (let i = turn.userSrc - 1; i >= 0 && cwd === null; i--) {
+    const record = rec(records[i]);
+    if (record?.type === 'turn_context' || record?.type === 'session_meta') cwd = str(rec(record.payload)?.cwd);
+  }
+  cwd ??= fallbackCwd;
+  const files: { file: string; at: string | null }[] = [];
+  for (const event of turn.events) {
+    if (event.type !== 'tool' || event.name !== 'apply_patch' || event.status !== 'ok') continue;
+    const item = rec(rec(rec(records[event.src])?.payload)?.item);
+    for (const file of Object.keys(rec(item?.changes) ?? {})) {
+      files.push({ file: file.startsWith('/') || !cwd ? file : `${cwd.replace(/\/$/, '')}/${file}`, at: event.at });
+    }
+  }
+  return files;
+}

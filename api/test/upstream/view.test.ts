@@ -2,10 +2,11 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../../src/registry.js', () => ({ getSession: vi.fn() }));
-const registry = await import('../../src/registry.js');
-const { dialogueFile } = await import('../../src/dialogue-store.js');
+vi.mock('../../src/registry/index.js', () => ({ getSession: vi.fn() }));
+const registry = await import('../../src/registry/index.js');
+const { dialogueFile } = await import('../../src/dialogue/store.js');
 const { readUpstream } = await import('../../src/upstream/view.js');
+const { addConversationRecaps } = await import('../../src/module-host/conversation-recaps.js');
 
 const turn = (index: number, text: string) => ({ index, user: { text, at: null }, assistant: { text: 'ok' } });
 
@@ -54,5 +55,21 @@ describe('readUpstream', () => {
     });
     vi.mocked(registry.getSession).mockResolvedValue(undefined as never);
     expect((await readUpstream('gone', 'c1', null)).turns).toBe(0);
+  });
+
+  // Where its recap is comes from the recap module (HestiaModule
+  // .conversationRecaps); without it there is none, and the brief leaves it out.
+  it('points at the recap only when the recap module says where it is', async () => {
+    vi.mocked(registry.getSession).mockResolvedValue(session as never);
+    expect((await readUpstream('s1', 'c1', null)).recapFile).toBeNull();
+    const asked: unknown[] = [];
+    const remove = addConversationRecaps({ file: async (conversation) => { asked.push(conversation); return '/state/c1.recap.json'; } });
+    try {
+      expect((await readUpstream('s1', 'c1', null)).recapFile).toBe('/state/c1.recap.json');
+      expect(asked).toEqual([{ sessionId: 's1', tmuxName: 'hestia-main', projectId: 'p1', conversationId: 'c1', provider: 'claude' }]);
+    } finally {
+      remove();
+    }
+    expect((await readUpstream('s1', 'c1', null)).recapFile).toBeNull();
   });
 });

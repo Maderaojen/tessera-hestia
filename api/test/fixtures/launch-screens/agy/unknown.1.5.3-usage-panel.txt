@@ -1,0 +1,40 @@
+  ⎿  Model set to Gemini 3.8 Flash (Low)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+└ Models & Quota
+
+  Account: me@example.com
+
+GEMINI MODELS
+  Models within this group: Gemini Flash, Gemini Pro
+
+  Weekly Limit Remaining
+    [████████████████████████████████████████████████░░] 95.95%
+    Refreshes in 164h 12m
+
+  Five Hour Limit Remaining
+    [████████████████████████████████████████████░░░░░░] 87.07%
+    Refreshes in 1h 12m
+
+
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus, Claude Sonnet, GPT-OSS
+
+  Weekly Limit Remaining
+    [█████████████████████████████████████████░░░░░░░░░] 81.97%
+    Refreshes in 166h 16m
+
+  Five Hour Limit Remaining
+    [████████████████████████████████░░░░░░░░░░░░░░░░░░] 64.95%
+    Refreshes in 3h 16m
+
+
+GEMINI 4 ARGON
+  For paid Pro plans, Argon quota is separate. Higher Argon quota (included as part of the larger Gemini quota bucket) i
+
+  (1–27 of 38 lines)
+
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+                                                                                   accept-edits · Gemini 3.8 Flash · low

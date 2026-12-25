@@ -1,10 +1,11 @@
 import path from 'node:path';
 import type { ErrorCode } from '../contract/errors.js';
-import { newLaunchGuard } from '../contract/launch-guard.js';
 import { FORK_MESSAGES, type CloseForkRequest, type Fork, type ForkCloseOutcome, type ForkPreview, type StartForkRequest } from '../contract/fork.js';
 import type { JsonFileStore } from '@maderaojen/json-file-store';
 import { t, type MessageKey } from '../i18n/index.js';
 import { branchName } from '../spawn/naming.js';
+import { makeWayForRelaunch, startupAgain } from '../spawn/relaunch.js';
+import { createSpawnRunner, type SpawnRunner } from '../spawn/runner.js';
 import { advanceSpawn, newStartup, type SpawnAttention, type StepOutcome } from '../spawn/startup.js';
 import { formatForkBrief } from './brief.js';
 import { chooseMemory, forkTitle, gateForkQuota, type ForkRefusal } from './policy.js';
@@ -42,12 +43,9 @@ export type ForkResult = { ok: true; fork: Fork } | ForkRefusal;
 export type PreviewResult = { ok: true; preview: ForkPreview } | ForkRefusal;
 export type CloseResult = { ok: true; fork: Fork; outcome: ForkCloseOutcome } | ForkRefusal;
 
-export type ForkEngine = {
-  start(): void;
-  stop(): void;
-  // Moves every branch line still starting one step on, and notices one
-  // whose session is gone.
-  advance(): Promise<void>;
+// Moving every branch line still starting one step on (and noticing one
+// whose session is gone) is the runner's: start, stop, advance, relocate.
+export type ForkEngine = Pick<SpawnRunner, 'start' | 'stop' | 'advance' | 'relocate'> & {
   list(filter: { sessionId?: string; open?: boolean }): Promise<Fork[]>;
   get(id: string): Promise<Fork | null>;
   preview(parentSessionId: string, profileId?: string): Promise<PreviewResult>;
@@ -84,17 +82,8 @@ const issueText = (reason: string) => (ISSUE_TEXT[reason] ? t(ISSUE_TEXT[reason]
 const UNCHOSEN_ID = '…';
 
 export function createForkEngine(ports: ForkPorts, store: JsonFileStore<ForkState>): ForkEngine {
-  let timer: ReturnType<typeof setInterval> | null = null;
-  // Steps and API actions all read-modify-write one file; one at a time.
-  let queue: Promise<unknown> = Promise.resolve();
-  const serial = <T>(work: () => Promise<T>): Promise<T> => {
-    const next = queue.then(work, work);
-    queue = next.catch(() => undefined);
-    return next;
-  };
-
-  const notify = (fork: Fork, body: string) => {
-    void ports.notify(structuredClone(fork), body).catch((err: unknown) => console.warn('[fork] notify failed', err));
+  const notify = (fork: Fork, body: string, event: 'fork.needs_you' | 'fork.progress' = 'fork.needs_you') => {
+    void ports.notify(structuredClone(fork), body, event).catch((err: unknown) => console.warn('[fork] notify failed', err));
   };
 
   // Its session removed: the branch line is closed, but its worktree is
@@ -106,7 +95,7 @@ export function createForkEngine(ports: ForkPorts, store: JsonFileStore<ForkStat
     fork.closedReason = 'session_removed';
     const ws = fork.workspace;
     if (ws.isolation === 'worktree' && ws.worktree && !ws.removedAt) {
-      notify(fork, t('fork.push.sessionDeletedWorktreeKept', { worktree: ws.worktree }));
+      notify(fork, t('fork.push.sessionDeletedWorktreeKept', { worktree: ws.worktree }), 'fork.progress');
     }
   }
 
@@ -157,7 +146,7 @@ export function createForkEngine(ports: ForkPorts, store: JsonFileStore<ForkStat
         fork.startup = null;
         fork.issue = null;
       },
-      relaunching: () => notify(fork, t('spawn.startup.relaunched')),
+      relaunching: () => notify(fork, t('spawn.startup.relaunched'), 'fork.progress'),
     });
   }
 
@@ -200,32 +189,18 @@ export function createForkEngine(ports: ForkPorts, store: JsonFileStore<ForkStat
     return { ok: true };
   }
 
-  async function advanceOnce(): Promise<void> {
-    const state = await store.load();
-    let changed = false;
-    for (const fork of Object.values(state.forks)) {
-      if (fork.closedAt) continue;
-      const before = JSON.stringify(fork);
-      try {
-        await step(fork);
-      } catch (err) {
-        // Tried again on the next tick.
-        console.error(`[fork] step for ${fork.id} failed`, err);
-      }
-      if (JSON.stringify(fork) !== before) changed = true;
-    }
-    if (changed) await store.save(state);
-  }
-
-  const advance = () => serial(advanceOnce);
-
-  // Right after a change, rather than on the next tick, while running.
-  function kick(): void {
-    if (timer) setImmediate(() => void advance().catch((err: unknown) => console.error('[fork] step failed', err)));
-  }
+  const runner = createSpawnRunner<ForkState, Fork>({
+    name: 'fork',
+    everyMs: FORK_TICK_MS,
+    store,
+    recordsOf: (state) => state.forks,
+    over: (fork) => !!fork.closedAt,
+    pass: () => step,
+  });
+  const { serial, kick } = runner;
 
   /** What a branch line from this session would be: refused when there is nothing to fork. */
-  async function plan(parentSessionId: string, profileId: string | undefined) {
+  async function plan(parentSessionId: string, profileId: string | undefined, fresh = false) {
     const parent = await ports.readParent(parentSessionId);
     if (!parent) return refuse(404, 'not_found', 'the main line\'s session was not found');
     if (!parent.conversationId || parent.turns === 0) return refuse(409, 'nothing_to_fork', 'the main line has no conversation with a turn to fork yet');
@@ -234,24 +209,15 @@ export function createForkEngine(ports: ForkPorts, store: JsonFileStore<ForkStat
     if (!chosen) return refuse(400, 'invalid_request', 'profileId is required (the main line has no launch profile)');
     const profile = profiles.find((candidate) => candidate.id === chosen);
     if (!profile) return refuse(400, 'launch_profile_unavailable', 'launch profile unavailable; refresh the launch options');
-    const memory = chooseMemory({ parentProfileId: parent.profileId, profileId: profile.id, forkBlocked: parent.forkBlocked });
+    const memory = chooseMemory({ parentProfileId: parent.profileId, profileId: profile.id, forkBlocked: parent.forkBlocked, fresh });
     return { ok: true as const, parent, profile, memory };
   }
 
   return {
-    start() {
-      if (timer) return;
-      timer = setInterval(() => {
-        void advance().catch((err: unknown) => console.error('[fork] step failed', err));
-      }, FORK_TICK_MS);
-      timer.unref?.();
-      kick();
-    },
-    stop() {
-      if (timer) clearInterval(timer);
-      timer = null;
-    },
-    advance,
+    start: runner.start,
+    stop: runner.stop,
+    advance: runner.advance,
+    relocate: runner.relocate,
     async list(filter) {
       const state = await store.load();
       return Object.values(state.forks)
@@ -284,9 +250,15 @@ export function createForkEngine(ports: ForkPorts, store: JsonFileStore<ForkStat
     },
     startFork(request) {
       return serial(async (): Promise<ForkResult> => {
-        const planned = await plan(request.parentSessionId, request.profileId);
+        const planned = await plan(request.parentSessionId, request.profileId, request.fresh === true);
         if (!planned.ok) return planned;
         const { parent, profile, memory } = planned;
+        // A folder asked for (a ticket's workspace) is worked in as it is, shared.
+        let folder: string | null = null;
+        if (request.folder !== undefined) {
+          folder = await ports.folderInProject(parent.projectId, request.folder);
+          if (!folder) return refuse(400, 'path_outside_project', 'the folder is not one of the main line\'s project');
+        }
         const low = gateForkQuota(await ports.readQuota(profile.id), ports.now(), request.confirmLowQuota === true);
         if (low) return low;
         const permission = await ports.launchPermissionMode({
@@ -299,7 +271,9 @@ export function createForkEngine(ports: ForkPorts, store: JsonFileStore<ForkStat
         while (state.forks[id]) id = ports.newId();
         const instruction = request.instruction?.trim() || null;
         const title = forkTitle({ title: request.title, instruction, parentTitle: parent.title });
-        const workspace = await ports.planWorkspace({ id, branch: branchName('fork', id, title), parentCwd: parent.cwd });
+        const workspace = await ports.planWorkspace({
+          id, branch: branchName('fork', id, title), parentCwd: folder ?? parent.cwd, ...(folder ? { shared: true } : {}),
+        });
         const fork: Fork = {
           id,
           title,
@@ -320,6 +294,7 @@ export function createForkEngine(ports: ForkPorts, store: JsonFileStore<ForkStat
           // Chosen and saved before anything is made, so a restart finds it.
           childSessionId: ports.newSessionId(),
           workspace,
+          ...(folder ? { folder } : {}),
           briefFile: briefFileOf(workspace.path, id),
           startup: newStartup(now),
           issue: null,
@@ -340,19 +315,9 @@ export function createForkEngine(ports: ForkPorts, store: JsonFileStore<ForkStat
         const fork = state.forks[id];
         if (!fork || fork.closedAt) return refuse(404, 'not_found', 'no open branch line with that id');
         const child = await ports.readChild(fork.childSessionId);
-        if (child && (child.running || child.switching || child.launching)) {
-          // Stuck on a screen before its brief went in (an update menu, one
-          // the app doesn't know): it has done no work yet, so its tmux is
-          // closed first and made again by the start (ADR 0030).
-          const stuck = !!fork.issue && fork.startup?.stage === 'briefing' && !fork.startup.deliveredAt && !child.switching;
-          if (!stuck) return refuse(409, 'cli_already_running', 'its CLI is still running');
-          const closed = await ports.closeChild(fork.childSessionId, true);
-          if (!closed.ok) return refuse(409, 'cli_already_running', `its CLI could not be ended: ${closed.reason}`);
-        }
-        // From the top: each step finds what is already there and moves on.
-        // The automatic relaunches already done still count against their cap.
-        const relaunches = fork.startup?.guard?.relaunches ?? 0;
-        fork.startup = { ...newStartup(ports.now().toISOString()), guard: { ...newLaunchGuard(), relaunches } };
+        const refused = await makeWayForRelaunch(ports, { sessionId: fork.childSessionId, child, startup: fork.startup, needsUser: !!fork.issue });
+        if (refused) return refuse(409, 'cli_already_running', refused);
+        fork.startup = startupAgain(fork.startup, ports.now().toISOString());
         fork.failedAt = null;
         fork.issue = null;
         await store.save(state);

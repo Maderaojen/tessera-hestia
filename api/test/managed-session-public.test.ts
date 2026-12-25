@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { deriveSessionActivity, STUCK_HINT_TEXT, type ManagedSession } from '../src/types.js';
-import { toPublicManagedSession } from '../src/session-dto.js';
-import { publicTurns } from '../src/session-dto.js';
+import { deriveSessionActivity, STUCK_HINT_TEXT, type ManagedSession } from '../src/records/types.js';
+import { toPublicManagedSession } from '../src/session-dto/index.js';
+import { t } from '../src/i18n/index.js';
+import { publicTurns } from '../src/session-dto/index.js';
 
 const session: ManagedSession = {
   id: 's', tmuxName: 'hestia-s', cwd: '/tmp/project', projectId: 'p', alias: null,
@@ -24,7 +25,7 @@ describe('toPublicManagedSession', () => {
     expect(value).not.toHaveProperty('providerSessionFile');
     expect(value).not.toHaveProperty('turnsSourceFile');
     expect(value).not.toHaveProperty('providerSessionId');
-    expect(value.launchProfile).toEqual({ id: 'janus:abc', provider: 'codex', source: 'janus', profileName: 'work', delegate: 'janus', permissionMode: 'cli_default' });
+    expect(value.launchProfile).toEqual({ id: 'janus:abc', provider: 'codex', source: 'janus', profileName: 'work', accountId: 'janus:codex:work', accountName: 'work', delegate: 'janus', permissionMode: 'cli_default' });
     expect(JSON.stringify(value)).not.toContain('/tmp/private');
     expect(JSON.stringify(value)).not.toContain('/secret');
     expect(JSON.stringify(value)).not.toContain('claude-secret-session-uuid');
@@ -38,8 +39,39 @@ describe('toPublicManagedSession', () => {
       lastUserMessageAt: null, lastUserMessageText: null, deliveryUnconfirmedText: null, pendingInteraction: null, transcriptError: null, turns: [],
     };
     const [summary] = toPublicManagedSession({ ...session, conversations: [conversation] }).conversations;
-    expect(summary?.resumeBlockedReason).toBe('codex CLI 暫不支援繼續');
+    expect(summary?.resumeBlockedReason).toBe('codex CLI 不支援繼續對話');
     expect(summary?.resumeBlocked).toEqual({ code: 'resume_unsupported', params: { provider: 'codex' } });
+  });
+
+  // Q-T1227: a tmux that ended keeps what was last on its CLI's screen in
+  // the record, but nothing there waits for an answer any more.
+  it('sends no launch screen or prompt once the session has ended', () => {
+    const startupPrompt = { kind: 'unlisted_menu' as const, screenId: 'unlisted_menu', question: 'Quick safety check', options: ['No, exit'], detectedAt: 't0' };
+    const pendingInteraction = { toolUseId: 'pane-1', toolName: 'Bash', input: {}, at: 't0' } as unknown as ManagedSession['pendingInteraction'];
+    const running = toPublicManagedSession({ ...session, startupPrompt, pendingInteraction });
+    expect(running.startupPrompt?.kind).toBe('unlisted_menu');
+    expect(running.pendingInteraction).not.toBeNull();
+    const ended = toPublicManagedSession({ ...session, status: 'dead', startupPrompt, pendingInteraction });
+    expect(ended.startupPrompt).toBeNull();
+    expect(ended.pendingInteraction).toBeNull();
+  });
+
+  // Q-T1227: a CLI that never got as far as a conversation (no transcript,
+  // nothing said) has nothing to continue; said so, not "unverified".
+  it('says a conversation that never started has nothing to continue, and where it stopped', () => {
+    const neverStarted = {
+      id: 'c1', sequence: 1, kind: 'cli' as const, provider: 'claude' as const, runtimeId: 'claude-code',
+      launchProfile: { id: 'native:claude', provider: 'claude' as const, source: 'native' as const, home: '/h', conversationRoot: '/h/projects', delegate: { kind: 'native' as const, executable: 'claude' } },
+      providerSessionId: 'p1', startedAt: 't1', endedAt: null, startReason: 'launch' as const, endReason: null,
+      transcript: { state: 'pending' as const, file: null, identity: null },
+      lastUserMessageAt: null, lastUserMessageText: null, deliveryUnconfirmedText: null, pendingInteraction: null, transcriptError: null, turns: [],
+    } as unknown as NonNullable<ManagedSession['conversations']>[number];
+    const dead = { ...session, provider: 'claude' as const, status: 'dead' as const, activeConversationId: 'c1', conversations: [neverStarted] };
+    const [plain] = toPublicManagedSession(dead).conversations;
+    expect(plain?.resumeBlocked).toEqual({ code: 'conversation_not_started' });
+    const startupPrompt = { kind: 'unlisted_menu' as const, screenId: 'unlisted_menu', options: ['No, exit'], detectedAt: 't0' };
+    const [atScreen] = toPublicManagedSession({ ...dead, startupPrompt }).conversations;
+    expect(atScreen?.resumeBlocked).toEqual({ code: 'conversation_not_started', params: { stoppedAt: 'launch_screen' } });
   });
 
   it('does not expose legacy flat turns when there is no active conversation', () => {
@@ -61,7 +93,7 @@ describe('toPublicManagedSession', () => {
   });
 
   it('serializes conversation details without transcript or launch filesystem paths', async () => {
-    const { toPublicConversation } = await import('../src/session-dto.js');
+    const { toPublicConversation } = await import('../src/session-dto/index.js');
     const detail = toPublicConversation({
       id: 'c1', sequence: 1, kind: 'cli', provider: 'codex', launchProfile: {
         id: 'janus:abc', provider: 'codex', source: 'janus', profileName: 'work', home: '/secret/home',
@@ -75,7 +107,7 @@ describe('toPublicManagedSession', () => {
     expect(JSON.stringify(detail)).not.toContain('claude-secret-session-uuid');
     expect(detail).not.toHaveProperty('providerSessionId');
     expect(detail.transcript).toEqual({ state: 'resolved', identity: 'verified_metadata' });
-    expect(detail.launchProfile).toEqual({ id: 'janus:abc', provider: 'codex', source: 'janus', profileName: 'work', permissionMode: 'cli_default' });
+    expect(detail.launchProfile).toEqual({ id: 'janus:abc', provider: 'codex', source: 'janus', profileName: 'work', accountId: 'janus:codex:work', accountName: 'work', permissionMode: 'cli_default' });
   });
 
   it('says which branch line a session is, and null otherwise', () => {
@@ -85,7 +117,7 @@ describe('toPublicManagedSession', () => {
   });
 
   it('says which handoff a conversation started from, without its brief\'s file', async () => {
-    const { publicSegmentHandoff } = await import('../src/session-dto.js');
+    const { publicSegmentHandoff } = await import('../src/session-dto/index.js');
     const record = {
       handoffId: 'h1', trigger: 'manual' as const, fromConversationId: 'c1', briefSource: 'self' as const, source: 'self_then_mechanical' as const,
       briefNote: null, briefNoteCode: null, confirm: 'ask' as const, briefAmended: null, briefFile: '.hestia/handoffs/x-h1.md',
@@ -134,11 +166,19 @@ describe('toPublicManagedSession', () => {
     expect(toPublicManagedSession({ ...idle, startupPrompt: { kind: 'workspace_trust', detectedAt: 'x' } } as ManagedSession).cliSuggestion).toBeNull();
   });
 
+  it('says a terminal session\'s pane asks for a password only while its tmux lives', () => {
+    const terminal = { ...session, sessionKind: 'terminal' as const, terminalCommand: 'sudo', terminalSecret: true };
+    expect(toPublicManagedSession(terminal).terminal).toEqual({ command: 'sudo', secret: true, cliUnresolved: false });
+    expect(toPublicManagedSession({ ...terminal, terminalSecret: undefined }).terminal).toEqual({ command: 'sudo', secret: false, cliUnresolved: false });
+    expect(toPublicManagedSession({ ...terminal, status: 'dead' }).terminal).toEqual({ command: null, secret: false, cliUnresolved: false });
+    expect(toPublicManagedSession({ ...session, terminalSecret: true }).terminal).toBeNull();
+  });
+
   it('explicitly includes the public session fields but no local file paths', () => {
     expect(Object.keys(toPublicManagedSession(session)).sort()).toEqual([
-      'activeConversationId', 'activity', 'actualPermissionMode', 'alias', 'backgroundAgents', 'backgroundTurn', 'claudeClearPending', 'clearPending', 'cliSuggestion', 'closable', 'conversationSwitch', 'conversations', 'createdAt', 'cwd', 'delegation', 'deliveryUnconfirmedText', 'fork', 'id', 'lastActivityAt', 'lastError', 'lastUserMessageAt',
-      'lastUserMessageText', 'launchProfile', 'launchStartedAt', 'pendingInteraction', 'permissionModeChangedInTerminal', 'projectId', 'provider',
-      'providerLaunchedAt', 'quotaAccountId', 'recoverable', 'sessionNumber', 'spawnClosedAt', 'startupPrompt', 'status', 'stuckSince', 'tmuxName', 'tmuxSocket', 'turnPhase', 'turns', 'undeliveredMessages', 'workspace',
+      'activeConversationId', 'activity', 'actualPermissionMode', 'agentState', 'adoptedFrom', 'alias', 'autoTitle', 'backgroundAgents', 'backgroundTurn', 'claudeClearPending', 'clearPending', 'cliModel', 'cliSuggestion', 'closable', 'conversationSwitch', 'conversations', 'createdAt', 'cwd', 'delegation', 'deliveryState', 'deliveryUnconfirmedText', 'endedBy', 'fork', 'id', 'kind', 'lastActivityAt', 'lastError', 'lastUserMessageAt',
+      'lastUserMessageText', 'launchProfile', 'launchStartedAt', 'offers', 'pendingInteraction', 'permissionModeChangedInTerminal', 'projectId', 'provider',
+      'providerLaunchedAt', 'queuedMessages', 'queuedSend', 'quotaAccountId', 'recoverable', 'restartForFullState', 'sessionNumber', 'spawnClosedAt', 'startupPrompt', 'status', 'stuckSince', 'terminal', 'tmuxName', 'tmuxSocket', 'turnPhase', 'turns', 'undeliveredMessages', 'workspace',
     ].sort());
   });
 
@@ -154,7 +194,7 @@ describe('toPublicManagedSession', () => {
   });
 
   it('sends when anything last happened in the active conversation, for lists to sort by', async () => {
-    const { toSessionDto } = await import('../src/session-dto.js');
+    const { toSessionDto } = await import('../src/session-dto/index.js');
     const conversation = {
       id: 'c1', sequence: 1, kind: 'cli' as const, provider: 'codex' as const, launchProfile: null, providerSessionId: null,
       startedAt: 't1', endedAt: null, startReason: 'launch' as const, endReason: null,
@@ -166,6 +206,12 @@ describe('toPublicManagedSession', () => {
     expect(toSessionDto({ ...session, lastUserMessageAt: '2026-01-05T00:00:00Z' }).lastActivityAt).toBe('2026-01-05T00:00:00Z');
     const withTurn = toSessionDto({ ...session, conversations: [conversation], activeConversationId: 'c1' });
     expect(withTurn.lastActivityAt).toBe('2026-02-01T00:01:00Z');
+    // A message sent after the last reply, none written for it yet: the send.
+    const sentSince = { ...session, lastUserMessageAt: '2026-02-01T00:05:00Z', conversations: [conversation], activeConversationId: 'c1' };
+    expect(toSessionDto(sentSince).lastActivityAt).toBe('2026-02-01T00:05:00Z');
+    // A send before the reply's last text: that text.
+    const grown = { ...conversation, turns: [{ ...conversation.turns[0]!, assistant: { text: 'a', at: '2026-02-01T00:01:00Z', endedAt: '2026-02-01T00:20:00Z' } }] };
+    expect(toSessionDto({ ...sentSince, conversations: [grown] }).lastActivityAt).toBe('2026-02-01T00:20:00Z');
     // The contract-v1 DTO carries none of the deprecated fields.
     expect(withTurn).not.toHaveProperty('turns');
     expect(withTurn).not.toHaveProperty('status');
@@ -197,6 +243,7 @@ describe('toPublicManagedSession', () => {
       unconfirmedSends: [
       { text: 'lost one', at: '2026-09-25T10:00:00.000Z', flagged: true },
       { text: 'still in flight', at: '2026-09-25T10:00:20.000Z', flagged: false },
+      { text: 'sent mid-reply', at: '2026-09-25T10:00:30.000Z', flagged: false, midReply: true },
       ],
     };
     const dto = toPublicManagedSession({
@@ -205,7 +252,14 @@ describe('toPublicManagedSession', () => {
       startupPrompt: { kind: 'workspace_trust', detectedAt: '2026-09-25T10:00:00.000Z' },
     });
     expect(dto.undeliveredMessages).toEqual([{ text: 'lost one', sentAt: '2026-09-25T10:00:00.000Z' }]);
-    expect(dto.startupPrompt).toEqual({ kind: 'workspace_trust', runtimeId: 'agy' });
+    // Sent mid-reply and not in the transcript yet: waiting in the CLI's queue.
+    expect(dto.queuedMessages).toEqual([{ text: 'sent mid-reply', sentAt: '2026-09-25T10:00:30.000Z' }]);
+    // The latest send's delivery state, from the active conversation; none recorded is none.
+    expect(dto.deliveryState).toBeNull();
+    const awaiting = { state: 'awaiting' as const, since: '2026-09-25T10:00:30.000Z', sentAt: '2026-09-25T10:00:30.000Z' };
+    expect(toPublicManagedSession({ ...session, activeConversationId: conversation.id, conversations: [{ ...conversation, deliveryState: awaiting }] }).deliveryState).toEqual(awaiting);
+    // Recorded before ADR 0046 (no screenId): its answers come from the kind.
+    expect(dto.startupPrompt).toEqual({ kind: 'workspace_trust', choices: ['trust', 'decline'], runtimeId: 'agy' });
     expect(dto.activity).toBe('awaiting_approval');
     expect(toPublicManagedSession(session).startupPrompt).toBeNull();
     expect(toPublicManagedSession(session).undeliveredMessages).toEqual([]);
@@ -225,12 +279,12 @@ describe('toPublicManagedSession', () => {
     expect(JSON.stringify(toPublicManagedSession(codexNative))).not.toContain('/private/codex');
   });
 
-  it('has no quota account for Agy, a stopped CLI, or a mismatched profile', () => {
+  it("gives Agy its own default account's quota; none for a stopped CLI or a mismatched profile", () => {
     const agy = {
       ...session, provider: 'gemini' as const, runtimeId: 'agy' as const, status: 'ready' as const,
       launchProfile: { id: 'native:agy', provider: 'gemini' as const, runtimeId: 'agy' as const, source: 'native' as const, home: '/private/gemini', delegate: { kind: 'native' as const, executable: 'agy' } },
     };
-    expect(toPublicManagedSession(agy).quotaAccountId).toBeNull();
+    expect(toPublicManagedSession(agy).quotaAccountId).toBe('native:gemini:default');
     expect(toPublicManagedSession({ ...session, provider: null }).quotaAccountId).toBeNull();
     expect(toPublicManagedSession({ ...agy, provider: 'claude' as const, status: 'dead' as const }).quotaAccountId).toBeNull();
   });
@@ -253,12 +307,12 @@ describe('toPublicManagedSession', () => {
     expect(toPublicManagedSession({ ...dead, spawnClosedAt: '2026-10-13T00:00:00.000Z' }).recoverable).toBe(false);
     expect(toPublicManagedSession({ ...dead, spawnClosedAt: '2026-10-13T00:00:00.000Z' }).spawnClosedAt).toBe('2026-10-13T00:00:00.000Z');
     expect(toPublicManagedSession({ ...dead, conversations: [{ ...conversation, transcript: { state: 'pending', file: null, identity: null } }] }).recoverable).toBe(false);
-    // A runtime that doesn't resume in place is never recoverable, even with everything recorded.
+    // Agy resumes in place too (`agy --conversation=<id>`, 1.5.3).
     const agyProfile = { ...profile, id: 'native:agy', provider: 'gemini' as const, runtimeId: 'agy' as const };
     expect(toPublicManagedSession({
       ...dead, provider: 'gemini', runtimeId: 'agy', launchProfile: agyProfile,
       conversations: [{ ...conversation, provider: 'gemini', runtimeId: 'agy', launchProfile: agyProfile }],
-    }).recoverable).toBe(false);
+    }).recoverable).toBe(true);
     expect(JSON.stringify(toPublicManagedSession(dead))).not.toContain('/h/p');
   });
 
@@ -267,6 +321,13 @@ describe('toPublicManagedSession', () => {
     expect(dto.activity).toBe('idle');
     expect(dto).not.toHaveProperty('paneActivity');
     expect(toPublicManagedSession({ ...session, status: 'ready', turnPhase: 'replying', paneActivity: 'busy' }).activity).toBe('busy');
+  });
+
+  it('sends the agent state with where it was read from, never the hook\'s raw reading', () => {
+    const dto = toPublicManagedSession({ ...session, status: 'ready', provider: 'claude', turnPhase: 'idle', agentHook: { turn: 'ended', at: '2026-01-01T00:00:00Z' } });
+    expect(dto.agentState).toEqual({ state: 'done', source: 'hook' });
+    expect(dto).not.toHaveProperty('agentHook');
+    expect(toPublicManagedSession({ ...session, status: 'dead' }).agentState).toBeNull();
   });
 });
 
@@ -310,7 +371,7 @@ describe('deriveSessionActivity', () => {
 
   it('still shows the stuck hint in lastError for PWAs cached before stuckSince', () => {
     const stuck = toPublicManagedSession({ ...session, turnPhase: 'replying', stuckSince: '2026-01-01T00:00:00Z' });
-    expect(stuck).toMatchObject({ activity: 'stalled', stuckSince: '2026-01-01T00:00:00Z', lastError: STUCK_HINT_TEXT });
+    expect(stuck).toMatchObject({ activity: 'stalled', stuckSince: '2026-01-01T00:00:00Z', lastError: t('session.stuck.hint') });
     const failed = toPublicManagedSession({ ...session, lastError: 'launch failed', stuckSince: '2026-01-01T00:00:00Z' });
     expect(failed.lastError).toBe('launch failed');
   });

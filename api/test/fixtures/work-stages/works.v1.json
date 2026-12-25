@@ -1,0 +1,74 @@
+{
+ "v": 1,
+ "at": 1795444131,
+ "works": [
+  {
+   "work": "Maderaojen/tessera-queue#7",
+   "repo": "Maderaojen/tessera-queue",
+   "number": 7,
+   "title": "feat(page): the progress feed from any listed host that has one, so one host collecting is enough",
+   "url": "https://github.com/Maderaojen/tessera-queue/pull/7",
+   "state": "open",
+   "branch": "ticket/0db356a53179",
+   "tickets": [
+    {
+     "id": "01a20750-6ca0-7c0a-8eae-0db356a53179",
+     "title": "上線軸和主機儀表板連起來，清楚知道每個工作在哪個測試階段",
+     "quote": "我前面有希望89在做的上線進度軸，要可以共用的作法，他只是消費者，我在想是不是也要直接讓這邊顯示出那個上線軸？可以很好的對應我們的時間軸？然後那個上線時間軸，目前好像還反應不出每個測試階段？這之間我覺得連結做好，應該可以更清楚的知道每個工作的狀況？",
+     "state": "要你查看一下",
+     "session": "#98"
+    }
+   ],
+   "stages": [
+    {
+     "stage": "change",
+     "state": "waiting"
+    },
+    {
+     "stage": "premerge",
+     "state": "running",
+     "parts": 1,
+     "done": 0
+    },
+    {
+     "stage": "e2e",
+     "state": "waiting"
+    },
+    {
+     "stage": "scheduled",
+     "state": "waiting"
+    }
+   ]
+  },
+  {
+   "work": "Maderaojen/tessera-hestia-dev#203",
+   "repo": "Maderaojen/tessera-hestia-dev",
+   "number": 203,
+   "title": "chore(deps): update dependency jsdom to v31",
+   "url": "https://github.com/Maderaojen/tessera-hestia-dev/pull/203",
+   "state": "open",
+   "branch": "renovate/jsdom-31.x",
+   "tickets": [],
+   "stages": [
+    {
+     "stage": "change",
+     "state": "waiting"
+    },
+    {
+     "stage": "premerge",
+     "state": "fail",
+     "parts": 7,
+     "done": 7
+    },
+    {
+     "stage": "e2e",
+     "state": "waiting"
+    },
+    {
+     "stage": "scheduled",
+     "state": "waiting"
+    }
+   ]
+  }
+ ]
+}

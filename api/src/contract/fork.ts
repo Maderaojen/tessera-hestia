@@ -6,6 +6,7 @@
 import type { PermissionMode } from './permissions.js';
 import type { SpawnStartup, SpawnWorkspace } from './workspace.js';
 import { typedText } from './typed.js';
+import { squeeze } from './promptMarks.js';
 
 /**
  * How the branch line carries the memory: 'native', the CLI's own fork of
@@ -60,8 +61,13 @@ export type Fork = {
   instruction: string | null;
   // Chosen before anything is made.
   childSessionId: string;
-  // isolation 'shared': not a git repo, the main line's own folder.
+  // isolation 'shared': not a git repo, the main line's own folder — or
+  // the folder it was asked to work in (`folder`).
   workspace: SpawnWorkspace;
+  // The folder of the main line's project it was asked to work in, as it
+  // is (a ticket's workspace, 分出去 in the ledger): shared, never removed
+  // by its close. Absent: a worktree of its own (or the main line's folder).
+  folder?: string;
   // Absolute path of the brief: <workspace.path>/.hestia/forks/<id>/brief.md.
   briefFile: string;
   // null once the brief is in (or given up on).
@@ -110,6 +116,14 @@ export type StartForkRequest = {
   // The permission mode its CLI starts in (permissions.ts). Absent: the
   // main line's tmux's or the global setting for its runtime.
   permissionMode?: PermissionMode;
+  // A folder of the main line's project to work in as it is (a ticket's
+  // workspace): shared, left as it is on close. Not one of the project's:
+  // 400 `path_outside_project`. Only from inside the backend (the ledger's
+  // 分出去, ModuleHost.forks); POST /forks doesn't take it.
+  folder?: string;
+  // A new conversation told only its brief, even where the CLI could fork
+  // this one natively (分出去's 新的對話). Only from inside the backend.
+  fresh?: boolean;
 };
 
 /**
@@ -144,7 +158,6 @@ export const FORK_MESSAGES = {
     typedText(hasInstruction ? 'typed.fork.briefWithInstruction' : 'typed.fork.briefWaiting', { file }),
 };
 
-const squeeze = (text: string) => text.replace(/\s+/g, '');
 // The line's fixed opening: its [tag].
 const BRIEF_SHAPE = FORK_MESSAGES.brief('', false);
 const BRIEF_HEAD = BRIEF_SHAPE.slice(0, BRIEF_SHAPE.indexOf(']') + 1);

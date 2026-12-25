@@ -19,3 +19,6 @@ of these screens, add its capture here (`tmux capture-pane -p -t <target>
 | `codex.advanced-menu.0.157.1.txt` | "More reasoning…": Max / Ultra |
 | `codex.changed.0.157.1.txt` | After picking Max: "Model changed to gpt-6-astra max" |
 | `agy.answers.1.2.12.txt` | Agy 1.2.12: `/model gemini-3.7-flash-low` then an unknown id (2026-09-27; account and path redacted) |
+| `agy.set.1.5.3.txt` | Agy 1.5.3, isolated tmux and HOME (2026-11-13; e-mail and paths replaced): `/model gemini-3.8-flash-medium` |
+| `agy.invalid.1.5.3.txt` | The same, then `/model nosuchmodel-xyz` |
+| `agy.models.1.5.3.txt` | Agy 1.5.3, isolated tmux and HOME (2026-11-13; e-mail and paths replaced): `agy models` stdout (its "Fetching…" line went to stderr) |

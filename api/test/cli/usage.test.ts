@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CONVERSATION_USAGE } from '../../src/cli/conversation.js';
 import { DELEGATE_USAGE } from '../../src/cli/delegate.js';
+import { hestiaUsage } from '../../src/cli/help.js';
 import { SSH_AUTHORIZE_USAGE } from '../../src/cli/sshAuthorize.js';
 import { terminalQr } from '../../src/cli/terminalQr.js';
 import { combinedUsage, usageContinued, usageNamed } from '../../src/cli/usage.js';
@@ -30,6 +31,17 @@ describe('usage texts', () => {
     ].join('\n');
     expect(usage).toBe(before);
     expect(combinedUsage(['usage: hestia open'], 'hestia-dev')).toBe('usage: hestia-dev open');
+  });
+
+  it('the help teaches connect only, under this install\'s name (pair and ssh-authorize still run, unlisted)', () => {
+    const dev = hestiaUsage('hestia-dev');
+    expect(dev).toContain('usage: hestia-dev open');
+    expect(dev).toContain('hestia-dev connect [--url BACKEND_URL]');
+    expect(dev).toContain("hestia-dev connect --public-key 'ssh-ed25519 AAAA… name'");
+    expect(dev).toContain('--no-url');
+    expect(dev).not.toMatch(/\b(?:pair|ssh-authorize)\b/);
+    expect(dev).not.toMatch(/\bhestia (?=[a-z-])/);
+    expect(hestiaUsage('hestia')).toContain('       hestia connect [--url BACKEND_URL]');
   });
 });
 

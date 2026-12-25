@@ -10,7 +10,7 @@ function app() {
   made.use(rememberInterfaceLocale);
   // Answered after an await, as most routes are: the language must carry over.
   made.get('/text', async (_req, res) => {
-    await new Promise((resolve) => setTimeout(resolve, 1));
+    await new Promise((resolve) => setImmediate(resolve));
     res.json({ text: t('push.session.replied', { cli: 'Codex' }) });
   });
   return made;
@@ -20,8 +20,8 @@ describe('a request\'s language', () => {
   afterEach(() => setDefaultLocale('zh-TW'));
 
   it('answers in the language the request asks for, else the host\'s', async () => {
-    expect((await request(app()).get('/text').set('Accept-Language', 'en-US')).body.text).toBe('Codex finished replying');
-    expect((await request(app()).get('/text')).body.text).toBe('Codex 回覆完成');
+    expect((await request(app()).get('/text').set('Accept-Language', 'en-US')).body.text).toBe('Codex is done');
+    expect((await request(app()).get('/text')).body.text).toBe('Codex 做完了');
     expect(defaultLocale()).toBe('zh-TW');
   });
 
@@ -31,6 +31,6 @@ describe('a request\'s language', () => {
     await request(app()).get('/text').set('Accept-Language', 'en-US').set('Authorization', 'Bearer x');
     expect(defaultLocale()).toBe('en-US');
     // Background text (no request) now follows it.
-    expect(t('push.session.replied', { cli: 'Codex' })).toBe('Codex finished replying');
+    expect(t('push.session.replied', { cli: 'Codex' })).toBe('Codex is done');
   });
 });

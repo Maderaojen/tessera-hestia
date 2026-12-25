@@ -1,6 +1,9 @@
+import { OWN_SEND_SLACK_MS } from '../contract/send-stages.js';
 import { newLaunchGuard } from '../contract/launch-guard.js';
 import type { SpawnStartup } from '../contract/workspace.js';
-import { afterExit, beforeFirstMessage, confirmFirstDelivery, noticed, watchFirstTurn } from '../launch-guard/decide.js';
+import { afterExit, beforeFirstMessage, confirmFirstDelivery, watchFirstTurn } from '../launch-guard/decide.js';
+import { answerForUser } from '../launch-guard/first-message.js';
+import { launchScreenAction, screenName } from '../runtimes/launch-screen-policy.js';
 import { t } from '../i18n/index.js';
 import type { SpawnPorts } from './ports.js';
 
@@ -36,9 +39,6 @@ export const CLI_SETTLE_MS = 5_000;
 // How long the CLI may stay busy or behind a prompt before the instruction
 // is given up on.
 export const BRIEF_GIVE_UP_MS = 10 * 60_000;
-// The transcript has shown what arrived by then (continuity's numbers).
-const OWN_SEND_SLACK_MS = 3_000;
-export { MISSING_GIVE_UP_MS } from '../launch-guard/decide.js';
 
 export type SpawnContext = { ports: SpawnPorts; now: Date };
 
@@ -189,17 +189,19 @@ async function briefing(ctx: SpawnContext, subject: SpawnSubject, hooks: SpawnHo
     // Typed only into the CLI's own input box (ADR 0030).
     const { decision, guard } = beforeFirstMessage(await ports.readScreen(id), startup.guard ?? newLaunchGuard(), ctx.now);
     startup.guard = guard;
-    if (decision.do === 'skip_update') {
-      const answer = await ports.skipUpdate(id);
-      if (answer !== 'answered') {
-        const reading = await ports.readScreen(id);
-        startup.guard = noticed(guard, reading?.tail ?? null, ctx.now);
-        attention('startup_prompt', withTail(t('spawn.startup.updatePromptUnsure'), reading?.tail ?? null));
+    if (decision.do === 'answer') {
+      const answer = await answerForUser(ports, id, decision, guard, ctx.now);
+      if (!answer.answered) {
+        startup.guard = answer.guard;
+        attention('startup_prompt', withTail(t('spawn.startup.screenAnswerUnsure', { screen: answer.screen }), answer.tail));
       }
       return;
     }
     if (decision.do === 'notice') {
-      attention('startup_prompt', withTail(t(decision.about === 'update_prompt' ? 'spawn.startup.updateSkippedStill' : 'spawn.startup.unknownScreen'), decision.tail));
+      const text = decision.about === 'unknown_screen'
+        ? t('spawn.startup.unknownScreen')
+        : t(decision.about === 'needs_user' ? 'spawn.startup.screenNeedsYou' : 'spawn.startup.screenAnsweredStill', { screen: screenName(decision.kind) });
+      attention('startup_prompt', withTail(text, decision.tail));
       return;
     }
     if (decision.do === 'wait') {
@@ -256,7 +258,7 @@ async function exited(ctx: SpawnContext, subject: SpawnSubject, hooks: SpawnHook
 // 決策 4a); otherwise it waits for them.
 async function answerTrust(ctx: SpawnContext, subject: SpawnSubject, hooks: SpawnHooks): Promise<void> {
   const { startup } = subject;
-  if (!hooks.trustAllowed()) {
+  if (launchScreenAction('workspace_trust', 'first_message', { trustAllowed: hooks.trustAllowed() }).do !== 'answer') {
     hooks.attention({ reason: 'workspace_trust', detail: null, final: false });
     return;
   }

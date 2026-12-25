@@ -1,13 +1,15 @@
 import { Router, type Response } from 'express';
 import { z } from 'zod';
-import { DELEGATION_LLM_INITIATED, DELEGATION_NOTIFY, type DelegationDetailResponse } from '../contract/delegation.js';
+import { DELEGATION_LLM_INITIATED, DELEGATION_NOTIFY, type DelegationDetailResponse, type DelegationResponse } from '../contract/delegation.js';
 import type { DelegationEngine, DelegationResult, SessionSettingsResult } from '../delegation/engine.js';
 import { delegation as defaultEngine } from '../delegation/wiring.js';
-import { sendError } from './errors.js';
-import { refreshSpawnState } from '../services/spawn-closable.js';
+import { sendError } from '../http/errors.js';
+import { parseRequest } from '../http/parse.js';
+import { refreshSpawnState } from '../spawn/wiring.js';
 import { isLoginRequest, requireLogin } from './login-guard.js';
 import { PERMISSION_MODES } from '../contract/permissions.js';
 import { permissionModeAllowed } from './permission-modes.js';
+import { SESSION_ID_MAX_CHARS } from '../contract/sessionId.js';
 
 // Delegating work to another LLM. The engine is
 // passed in so tests can drive one of their own.
@@ -23,25 +25,27 @@ import { permissionModeAllowed } from './permission-modes.js';
 const MAX_TEXT = 100_000;
 
 const startSchema = z.object({
-  parentSessionId: z.string().min(1).max(256),
+  parentSessionId: z.string().min(1).max(SESSION_ID_MAX_CHARS),
   task: z.string().trim().min(1).max(MAX_TEXT),
   profileId: z.string().min(1).max(512).optional(),
   title: z.string().trim().max(200).optional(),
   isolation: z.enum(['worktree', 'shared']).optional(),
+  cwd: z.string().min(1).max(4096).optional(),
   confirmLowQuota: z.boolean().optional(),
   permissionMode: z.enum(PERMISSION_MODES).optional(),
 }).strict();
 
 const deliverSchema = z.object({
-  fromSessionId: z.string().min(1).max(256),
+  fromSessionId: z.string().min(1).max(SESSION_ID_MAX_CHARS),
   report: z.string().trim().min(1).max(MAX_TEXT),
   blocked: z.boolean().optional(),
+  needsUser: z.boolean().optional(),
 }).strict();
 
-const stopSchema = z.object({ fromSessionId: z.string().min(1).max(256).optional() }).strict();
+const stopSchema = z.object({ fromSessionId: z.string().min(1).max(SESSION_ID_MAX_CHARS).optional() }).strict();
 
 const reviewSchema = z.object({
-  fromSessionId: z.string().min(1).max(256).optional(),
+  fromSessionId: z.string().min(1).max(SESSION_ID_MAX_CHARS).optional(),
   verdict: z.enum(['pass', 'send_back']),
   feedback: z.string().max(MAX_TEXT).optional(),
 }).strict();
@@ -69,13 +73,15 @@ const settingsPatch = z.object({ preferences: partial(preferenceFields, false).o
 const sessionPatch = z.object({ preferences: partial(preferenceFields, true).optional(), limits: partial(limitFields, true).optional() }).strict();
 
 const listSchema = z.object({
-  session: z.string().min(1).max(256).optional(),
+  session: z.string().min(1).max(SESSION_ID_MAX_CHARS).optional(),
   active: z.enum(['0', '1']).optional(),
 });
 
 function sendResult(res: Response, result: DelegationResult, status = 200): void {
   if (result.ok) {
-    res.status(status).json({ delegation: result.delegation });
+    // Made already (ADR 0123): said, 200 whatever a new one would answer.
+    if (result.already) res.status(200).json({ delegation: result.delegation, already: true } satisfies DelegationResponse);
+    else res.status(status).json({ delegation: result.delegation });
     return;
   }
   sendError(res, result.status, result.code, result.message, result.params);
@@ -87,24 +93,18 @@ export function delegationsRouter(engine: DelegationEngine = defaultEngine, afte
   const router = Router();
 
   router.get('/', async (req, res) => {
-    const parsed = listSchema.safeParse(req.query);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    res.json({ delegations: await engine.list({ sessionId: parsed.data.session, active: parsed.data.active === '1' }) });
+    const parsed = parseRequest(res, listSchema, req.query);
+    if (!parsed) return;
+    res.json({ delegations: await engine.list({ sessionId: parsed.session, active: parsed.active === '1' }) });
   });
 
   // The user's login starts the user's; the tool token, the LLM's.
   router.post('/', async (req, res) => {
-    const parsed = startSchema.safeParse(req.body);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
+    const parsed = parseRequest(res, startSchema, req.body);
+    if (!parsed) return;
     // `hestia delegate start` (the tool token) may not pick a permission mode (ADR 0027).
-    if (!permissionModeAllowed(req, parsed.data.permissionMode, res)) return;
-    sendResult(res, await engine.startDelegation(parsed.data, isLoginRequest(req) ? 'user' : 'llm'), 201);
+    if (!permissionModeAllowed(req, parsed.permissionMode, res)) return;
+    sendResult(res, await engine.startDelegation(parsed, isLoginRequest(req) ? 'user' : 'llm'), 201);
   });
 
   router.get('/:id', async (req, res) => {
@@ -118,23 +118,17 @@ export function delegationsRouter(engine: DelegationEngine = defaultEngine, afte
   });
 
   router.post('/:id/deliver', async (req, res) => {
-    const parsed = deliverSchema.safeParse(req.body);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    sendResult(res, await engine.deliver(req.params.id, parsed.data));
+    const parsed = parseRequest(res, deliverSchema, req.body);
+    if (!parsed) return;
+    sendResult(res, await engine.deliver(req.params.id, parsed));
   });
 
   // The delegating LLM (tool token) reviews from its session; the user's login only sends back.
   router.post('/:id/review', async (req, res) => {
     const id = String(req.params.id);
-    const parsed = reviewSchema.safeParse(req.body);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    const { fromSessionId, ...review } = parsed.data;
+    const parsed = parseRequest(res, reviewSchema, req.body);
+    if (!parsed) return;
+    const { fromSessionId, ...review } = parsed;
     if (isLoginRequest(req)) {
       sendResult(res, await engine.review(id, review, { by: 'user' }));
       return;
@@ -147,12 +141,9 @@ export function delegationsRouter(engine: DelegationEngine = defaultEngine, afte
   });
 
   router.post('/:id/cleanup', requireLogin, async (req, res) => {
-    const parsed = cleanupSchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    const result = await engine.cleanup(String(req.params.id), parsed.data);
+    const parsed = parseRequest(res, cleanupSchema, req.body ?? {});
+    if (!parsed) return;
+    const result = await engine.cleanup(String(req.params.id), parsed);
     if (result.ok) afterCleanup();
     sendResult(res, result);
   });
@@ -180,16 +171,13 @@ export function delegationsRouter(engine: DelegationEngine = defaultEngine, afte
       sendResult(res, await engine.stopDelegation(id, { by: 'user' }));
       return;
     }
-    const parsed = stopSchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    if (!parsed.data.fromSessionId) {
+    const parsed = parseRequest(res, stopSchema, req.body ?? {});
+    if (!parsed) return;
+    if (!parsed.fromSessionId) {
       sendError(res, 403, 'login_required', 'with the local tool token, only the delegating session can stop it (give fromSessionId)');
       return;
     }
-    sendResult(res, await engine.stopDelegation(id, { by: 'parent', sessionId: parsed.data.fromSessionId }));
+    sendResult(res, await engine.stopDelegation(id, { by: 'parent', sessionId: parsed.fromSessionId }));
   });
 
   return router;
@@ -202,12 +190,9 @@ export function delegationSettingsRouter(engine: DelegationEngine = defaultEngin
     res.json(await engine.getSettings());
   });
   router.put('/', requireLogin, async (req, res) => {
-    const parsed = settingsPatch.safeParse(req.body);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    res.json(await engine.setSettings(parsed.data));
+    const parsed = parseRequest(res, settingsPatch, req.body);
+    if (!parsed) return;
+    res.json(await engine.setSettings(parsed));
   });
   return router;
 }
@@ -227,12 +212,9 @@ export function sessionDelegationRouter(engine: DelegationEngine = defaultEngine
     sendSessionResult(res, await engine.getSessionSettings(String(req.params.id)));
   });
   router.put('/:id/delegation', requireLogin, async (req, res) => {
-    const parsed = sessionPatch.safeParse(req.body);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    sendSessionResult(res, await engine.setSessionSettings(String(req.params.id), parsed.data));
+    const parsed = parseRequest(res, sessionPatch, req.body);
+    if (!parsed) return;
+    sendSessionResult(res, await engine.setSessionSettings(String(req.params.id), parsed));
   });
   return router;
 }

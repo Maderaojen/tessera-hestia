@@ -11,9 +11,8 @@ export async function fileExists(filePath: string): Promise<boolean> {
 }
 
 // Recursively lists every file under `root` whose basename matches
-// `predicate`. Used for providers (Codex, Gemini) that don't let us pin a
-// session id at launch, so the only way to find "the transcript we just
-// created" is to look at everything and pick the newest.
+// `predicate`. Codex's rollout files are found this way, by name under its
+// sessions folder.
 export async function walkFiles(root: string, predicate: (name: string) => boolean): Promise<string[]> {
   let entries;
   try {
@@ -24,19 +23,4 @@ export async function walkFiles(root: string, predicate: (name: string) => boole
   return entries
     .filter((e) => e.isFile() && predicate(e.name))
     .map((e) => path.join(e.parentPath, e.name));
-}
-
-export async function newestFileSince(files: string[], sinceMs: number): Promise<string | null> {
-  let best: { file: string; mtimeMs: number } | null = null;
-  for (const file of files) {
-    let mtimeMs: number;
-    try {
-      mtimeMs = (await stat(file)).mtimeMs;
-    } catch {
-      continue; // disappeared mid-scan
-    }
-    if (mtimeMs < sinceMs) continue;
-    if (!best || mtimeMs > best.mtimeMs) best = { file, mtimeMs };
-  }
-  return best?.file ?? null;
 }

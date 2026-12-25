@@ -4,7 +4,7 @@
 // changes nothing.
 
 import type { Delegation } from '../contract/delegation.js';
-import type { ManagedSession } from '../types.js';
+import type { ManagedSession } from '../records/types.js';
 
 export type OriginBackfillPorts = {
   delegations(): Promise<Delegation[]>;

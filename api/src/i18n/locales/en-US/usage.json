@@ -1,4 +1,4 @@
 {
   "usage.project.removed": "Removed project",
-  "usage.scan.failed": "Updating usage data failed; the previous results are kept."
+  "usage.scan.failed": "Couldn't update usage data; the previous results are kept."
 }

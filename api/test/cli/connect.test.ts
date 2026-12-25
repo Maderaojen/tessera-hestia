@@ -2,9 +2,16 @@ import { createHmac } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// What each QR code holds, as drawn.
+const drawn = vi.hoisted(() => [] as string[]);
+vi.mock('../../src/cli/terminalQr.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/cli/terminalQr.js')>();
+  return { terminalQr: (text: string, options: { color: boolean }) => { drawn.push(text); return real.terminalQr(text, options); } };
+});
+
 import { connect, type ConnectDeps, type PairingCodeStatus } from '../../src/cli/connect.js';
-import { parseConnectLink, sshAuthorizeMacInput, type ConnectLink, type SshAuthorizeLink } from '../../src/contract/index.js';
+import { parseConnectLink, sshAuthorizeMacInput, type ConnectLink, type SshAuthorizeLink, type SshEndpoint } from '../../src/contract/index.js';
 
 // hestia connect in a temporary HOME, with a fake API (pairing codes kept in
 // a map) and no sshd: the URL half, the SSH half, both, neither, and one QR
@@ -38,6 +45,7 @@ function harness(overrides: Partial<ConnectDeps> = {}): Harness {
   const codes = new Map<string, PairingCodeStatus>();
   const cancelled: string[] = [];
   let issued = 0;
+  let outside: SshEndpoint | null = null;
   let answer: (yes: boolean) => void = () => {};
   let markAsked: (question: string) => void = () => {};
   const asked = new Promise<string>((resolve) => { markAsked = resolve; });
@@ -52,6 +60,7 @@ function harness(overrides: Partial<ConnectDeps> = {}): Harness {
     home,
     files,
     hestiaPort: 4792,
+    forwardPort: () => 14792,
     commandName: 'hestia-dev',
     scheme: 'hestia-dev',
     remoteLoginSetting: false,
@@ -66,8 +75,10 @@ function harness(overrides: Partial<ConnectDeps> = {}): Harness {
       markAsked(question);
     }),
     banner: async () => ({ kind: 'banner', text: 'SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13' }),
-    tailscaleStatus: async () => ({ Self: { DNSName: 'quasar.tail1.ts.net.', TailscaleIPs: ['100.64.0.1', 'fd7a::1'] } }),
+    tailscaleStatus: async () => ({ backendState: 'Running', version: '1.104.1', dnsName: 'quasar.tail1.ts.net', ipv4: ['100.64.0.1'], ipv6: ['fd7a::1'], certDomains: [] }),
     localAddresses: () => ['quasar'],
+    outsideAddress: async () => outside,
+    saveOutsideAddress: async (endpoint) => { outside = endpoint; },
     issuePairingCode: async () => issue(),
     onInterrupt: () => () => {},
     envUrl: 'https://quasar.tail1.ts.net:8443',
@@ -83,7 +94,8 @@ function harness(overrides: Partial<ConnectDeps> = {}): Harness {
     revokePairing: async () => true,
     status: () => {},
     ask: async () => '',
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
+    // The command's own clock is `now` (fixed here): a poll's wait only yields.
+    sleep: () => new Promise((resolve) => setImmediate(resolve)),
     columns: 120,
     ...overrides,
   };
@@ -101,14 +113,13 @@ function harness(overrides: Partial<ConnectDeps> = {}): Harness {
   };
 }
 
-/** The link the command printed (the "or paste" line), read back. */
-async function printedLink(h: Harness): Promise<ConnectLink> {
-  for (let i = 0; i < 200; i++) {
-    const line = h.out.join('\n').split('\n').find((each) => each.includes('hestia-dev://'));
-    if (line) return parseConnectLink(line.slice(line.indexOf('hestia-dev://')))!;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error(`no link printed:\n${h.out.join('\n')}`);
+/** The text the command printed to paste (the "or paste" line), read back. */
+function printedLink(h: Harness): Promise<ConnectLink> {
+  return vi.waitFor(() => {
+    const line = h.out.join('\n').split('\n').find((each) => each.includes('HESTIA/'));
+    if (!line) throw new Error(`no link printed:\n${h.out.join('\n')}`);
+    return parseConnectLink(line.slice(line.indexOf('HESTIA/')))!;
+  }, { timeout: 2_000, interval: 10 });
 }
 
 function signed(link: SshAuthorizeLink) {
@@ -117,12 +128,32 @@ function signed(link: SshAuthorizeLink) {
 }
 
 describe('hestia connect', () => {
+  beforeEach(() => { drawn.length = 0; });
+
+  // docs/reviews/2026-11-17-security-round3.md 自訂 scheme 連結帶秘密: a
+  // hestia:// link opens whichever app registers the scheme, which then
+  // holds the pairing code and the SSH secrets. Neither the QR code nor the
+  // line to paste is a link anything opens; Hestia's own scanner reads it.
+  it('neither the QR code nor the text to paste is a link the system would hand to an app', async () => {
+    const h = harness();
+    const run = connect([], h.deps);
+    const link = await printedLink(h);
+    expect(link.url?.code).toBe('CODE1');
+    expect(link.ssh?.secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(drawn).toHaveLength(1);
+    expect(parseConnectLink(drawn[0]!)).toEqual(link);
+    for (const text of [drawn[0]!, h.out.join('\n')]) expect(text).not.toContain('://');
+    expect(() => new URL(drawn[0]!)).toThrow();
+    h.codes.set('CODE1', { status: 'used', usedAt: Date.now(), device: 'iPhone' });
+    expect(await run).toBe(0);
+  });
+
   it('one QR code with both halves; the phone comes in by the URL, the SSH half closes and leaves nothing behind', async () => {
     const h = harness();
     const run = connect([], h.deps);
     const link = await printedLink(h);
     expect(link.url).toEqual({ backendUrl: 'https://quasar.tail1.ts.net:8443', code: 'CODE1' });
-    expect(link.ssh).toMatchObject({ username: 'jen', addresses: ['quasar.tail1.ts.net', '100.64.0.1'], hestiaPort: 4792 });
+    expect(link.ssh).toMatchObject({ username: 'jen', addresses: ['quasar', 'quasar.tail1.ts.net'], hestiaPort: 4792 });
     expect(h.keysFile()).toMatch(/hestia-authorize-/);
 
     h.codes.set('CODE1', { status: 'used', usedAt: Date.now(), device: 'iPhone · Hestia Dev' });
@@ -148,7 +179,48 @@ describe('hestia connect', () => {
     h.codes.set('CODE2', { status: 'used', usedAt: Date.now(), device: 'iPhone' });
     expect(await run).toBe(0);
     expect(h.out.join('\n')).toContain('✓ iPhone 已連上 quasar');
-    expect(h.keysFile()).toBe(`restrict,port-forwarding,permitopen="127.0.0.1:4792" ${PHONE.split(' ').slice(0, 2).join(' ')} hestia-iPhone\n`);
+    expect(h.keysFile()).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitlisten="127.0.0.1:1",permitopen="127.0.0.1:4792",permitopen="127.0.0.1:14792" ${PHONE.split(' ').slice(0, 2).join(' ')} hestia-iPhone\n`);
+  });
+
+  // docs/plans/connect-flow.md stage 2: said once, carried by every QR code after.
+  it('--outside saves the way in from outside: this code and the next carry it first, on its own port', async () => {
+    const h = harness();
+    const first = connect(['--outside', 'home.example.net:2222'], h.deps);
+    const link = await printedLink(h);
+    expect(h.out.join('\n')).toContain('已記住從外面連的位址 home.example.net:2222');
+    // Two addresses fit a terminal's QR code: the way in from outside is never the one cut.
+    expect(link.ssh).toMatchObject({ addresses: ['quasar'], sshPort: 22, addressesWithPort: [{ host: 'home.example.net', port: 2222 }] });
+    h.codes.set('CODE1', { status: 'used', usedAt: Date.now(), device: null });
+    expect(await first).toBe(0);
+
+    h.out.length = 0;
+    const second = connect([], h.deps);
+    expect((await printedLink(h)).ssh?.addressesWithPort).toEqual([{ host: 'home.example.net', port: 2222 }]);
+    h.codes.set('CODE2', { status: 'used', usedAt: Date.now(), device: null });
+    expect(await second).toBe(0);
+  });
+
+  it('--outside on sshd’s own port goes among the addresses, first; off forgets it', async () => {
+    const h = harness();
+    const first = connect(['--outside', 'home.example.net'], h.deps);
+    const link = await printedLink(h);
+    expect(link.ssh).toMatchObject({ addresses: ['home.example.net', 'quasar'], sshPort: 22 });
+    expect(link.ssh).not.toHaveProperty('addressesWithPort');
+    h.codes.set('CODE1', { status: 'used', usedAt: Date.now(), device: null });
+    expect(await first).toBe(0);
+
+    h.out.length = 0;
+    const second = connect(['--outside', 'off'], h.deps);
+    expect((await printedLink(h)).ssh?.addresses).toEqual(['quasar', 'quasar.tail1.ts.net']);
+    expect(h.out.join('\n')).toContain('已拿掉從外面連的位址');
+    h.codes.set('CODE2', { status: 'used', usedAt: Date.now(), device: null });
+    expect(await second).toBe(0);
+  });
+
+  it('--outside that isn’t an address: a usage error, nothing saved', async () => {
+    const h = harness();
+    expect(await connect(['--outside', 'home example'], h.deps)).toBe(1);
+    expect(h.out.join('\n')).toContain('--outside must be HOST, HOST:PORT or off');
   });
 
   it('--no-ssh is the URL half alone, and authorized_keys is never touched', async () => {
@@ -162,18 +234,92 @@ describe('hestia connect', () => {
     expect(h.keysFile()).toBeNull();
   });
 
-  it('--no-wait: the URL half alone, saying why there is no SSH fallback, and no waiting', async () => {
+  it('--no-url is the SSH half alone: no pairing code until the y, then the phone signs in with a new one', async () => {
     const h = harness();
-    expect(await connect(['--no-wait'], h.deps)).toBe(0);
+    const run = connect(['--no-url'], h.deps);
+    const link = await printedLink(h);
+    expect(link.url).toBeNull();
+    expect(link.ssh).not.toBeNull();
+    expect(h.codes.size).toBe(0);
+    expect(h.out.join('\n')).not.toContain('沒有網址');
+    const response = fetch(`http://127.0.0.1:${link.ssh!.listenerPort}/`, { method: 'POST', body: JSON.stringify(signed(link.ssh!)) });
+    await h.asked;
+    h.answer(true);
+    expect(await (await response).json()).toMatchObject({ ok: true, result: 'added', pairingCode: 'CODE1' });
+    h.codes.set('CODE1', { status: 'used', usedAt: Date.now(), device: 'iPhone' });
+    expect(await run).toBe(0);
+    expect(h.keysFile()).toContain(`permitopen="127.0.0.1:4792",permitopen="127.0.0.1:14792" ${PHONE.split(' ').slice(0, 2).join(' ')}`);
+  });
+
+  it('--no-url with --no-ssh leaves nothing: a usage error under this install’s command', async () => {
+    const h = harness();
+    expect(await connect(['--no-url', '--no-ssh'], h.deps)).toBe(1);
+    expect(h.out.join('\n')).toContain('usage: hestia-dev connect');
+    expect(h.codes.size).toBe(0);
+  });
+
+  it('--public-key adds the pasted key as the restricted line, with no QR code', async () => {
+    const h = harness();
+    expect(await connect(['--public-key', PHONE], h.deps)).toBe(0);
+    expect(h.out.join('\n')).not.toContain('hestia-dev://');
+    expect(h.codes.size).toBe(0);
+    expect(h.keysFile()).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitlisten="127.0.0.1:1",permitopen="127.0.0.1:4792",permitopen="127.0.0.1:14792" ${PHONE}\n`);
+  });
+
+  it('where it can\'t offer SSH, it points at its own --public-key, under this install\'s name', async () => {
+    const noTerminal = harness({ interactive: false });
+    expect(await connect(['--verbose'], noTerminal.deps)).toBe(0);
+    expect(noTerminal.out.join('\n')).toContain('沒有 SSH 備用：這個指令要在終端機裡執行：要在這裡按 y 確認手機的金鑰。沒有終端機時請改用 hestia-dev connect --public-key。');
+    const oldSshd = harness({ banner: async () => ({ kind: 'banner', text: 'SSH-2.0-OpenSSH_7.4' }) });
+    expect(await connect(['--no-wait'], oldSshd.deps)).toBe(0);
+    expect(oldSshd.out.join('\n')).not.toMatch(/hestia(?:-dev)? (?:pair|ssh-authorize)/);
+  });
+
+  it('no pairing code after the y: says to run this install\'s connect again, never hestia pair', async () => {
+    const h = harness({ issuePairingCode: async () => null });
+    const run = connect(['--no-url'], h.deps);
+    const link = await printedLink(h);
+    const response = fetch(`http://127.0.0.1:${link.ssh!.listenerPort}/`, { method: 'POST', body: JSON.stringify(signed(link.ssh!)) });
+    await h.asked;
+    h.answer(true);
+    await response;
+    expect(await run).toBe(0);
+    const text = h.out.join('\n');
+    expect(text).toContain('或再執行一次 hestia-dev connect。');
+    expect(text).not.toMatch(/\bpair\b/);
+  });
+
+  it('--public-key takes no other options', async () => {
+    const h = harness();
+    expect(await connect(['--public-key', PHONE, '--no-ssh'], h.deps)).toBe(1);
+    expect(h.out.join('\n')).toContain('--public-key takes no other options');
+    expect(h.keysFile()).toBeNull();
+  });
+
+  it('--no-wait: the URL half alone, saying why there is no SSH fallback (with --verbose), and no waiting', async () => {
+    const h = harness();
+    expect(await connect(['--no-wait', '--verbose'], h.deps)).toBe(0);
     const text = h.out.join('\n');
     expect(text).toContain('沒有 SSH 備用：--no-wait');
     expect((await printedLink(h)).ssh).toBeNull();
     expect(h.keysFile()).toBeNull();
   });
 
-  it('with no address for this computer, the SSH half alone, and why there is no URL', async () => {
+  it('by default only the QR code, how long it lasts and the link: no ways, nothing about a missing one', async () => {
+    const h = harness();
+    expect(await connect(['--no-wait'], h.deps)).toBe(0);
+    const text = h.out.join('\n');
+    expect(text).toContain('3 分鐘內有效');
+    expect(text).not.toContain('沒有 SSH 備用');
+    expect(text).not.toContain('quasar：');
+    const noUrl = harness({ envUrl: undefined, interactive: false });
+    await connect([], noUrl.deps);
+    expect(noUrl.out.join('\n')).not.toContain('沒有網址：');
+  });
+
+  it('with no address for this host, the SSH half alone, and why there is no URL (with --verbose)', async () => {
     const h = harness({ envUrl: undefined });
-    const run = connect([], h.deps);
+    const run = connect(['--verbose'], h.deps);
     const link = await printedLink(h);
     expect(link.url).toBeNull();
     expect(link.ssh).not.toBeNull();
@@ -186,14 +332,49 @@ describe('hestia connect', () => {
     expect(await run).toBe(0);
   });
 
-  it('with neither half, it fails and says both reasons', async () => {
+  it('with neither half, it fails: only this host can use it, the two ways to open one, and both reasons', async () => {
     const h = harness({ envUrl: undefined, banner: async () => ({ kind: 'refused' }) as never });
     expect(await connect([], h.deps)).toBe(1);
     const text = h.out.join('\n');
-    expect(text).toContain('手機沒有辦法連到這台電腦');
+    expect(text).toContain('其他裝置現在無法連線到這台主機');
+    expect(text).toContain('裝 Tailscale（建議）');
     expect(text).toContain('網址：');
     expect(text).toContain('SSH：');
     expect(h.keysFile()).toBeNull();
+  });
+
+  it('on a Mac with neither: only this Mac can use it, and where Remote Login is', async () => {
+    const h = harness({ envUrl: undefined, remoteLoginSetting: true, banner: async () => ({ kind: 'refused' }) as never });
+    expect(await connect([], h.deps)).toBe(1);
+    expect(h.out.join('\n')).toContain('現在只有這台電腦能用 Hestia');
+    expect(h.out.join('\n')).toContain('系統設定 › 一般 › 共享 › 遠端登入');
+  });
+
+  // docs/plans/connect-flow.md stage 4: the installer's last step.
+  it('--check says which ways in there are, opening nothing', async () => {
+    const both = harness();
+    expect(await connect(['--check'], both.deps)).toBe(0);
+    expect(both.out).toEqual([]);
+    const sshOnly = harness({ envUrl: undefined });
+    expect(await connect(['--check'], sshOnly.deps)).toBe(0);
+    expect(sshOnly.out.join('\n')).toContain('其他裝置會經 SSH 連到這台');
+    expect(sshOnly.out.join('\n')).toContain('hestia-dev connect');
+    expect(sshOnly.keysFile()).toBeNull();
+    const none = harness({ envUrl: undefined, remoteLoginSetting: true, banner: async () => ({ kind: 'refused' }) as never });
+    expect(await connect(['--check'], none.deps)).toBe(1);
+    expect(none.out.join('\n')).toContain('現在只有這台電腦能用 Hestia');
+  });
+
+  it('no address on the tailnet: the QR code is SSH alone, and says how a device away from home gets in', async () => {
+    const h = harness({ envUrl: undefined });
+    const run = connect([], h.deps);
+    const link = await printedLink(h);
+    expect(h.out.join('\n')).toContain('在外面要連時，請用 --outside');
+    // Ended by a phone turned away, so nothing is left listening.
+    void fetch(`http://127.0.0.1:${link.ssh!.listenerPort}/`, { method: 'POST', body: JSON.stringify(signed(link.ssh!)) }).catch(() => {});
+    await h.asked;
+    h.answer(false);
+    expect(await run).toBe(1);
   });
 
   it('N at the question ends it, and only the one-time line was ever there', async () => {

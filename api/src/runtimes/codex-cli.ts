@@ -1,15 +1,18 @@
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { probeCodex } from '../account-status/codex.js';
+import { probeCodex } from '../account-readers/codex.js';
 import { NATIVE_PROVIDER_HOMES, PROVIDER_ROOTS } from '../config.js';
-import { UUID_SHAPE } from '../ids.js';
+import { UUID_SHAPE } from '../records/ids.js';
 import { codexAdapter } from '../providers/codex.js';
+import { findCodexInputBox } from '../providers/codex-input-box.js';
 import { inspectProcess, openFilesIn } from './process-evidence.js';
 import { RUNTIME_LABELS } from '../contract/runtimes.js';
-import { readMenu, readTrustMenu, type MenuSpec, type TrustMenuSpec } from './startup-prompt-menu.js';
+import { screenEnd, type LaunchScreenSpec } from './launch-screen.js';
+import type { MenuSpec } from './startup-prompt-menu.js';
 import { codexModels } from './codex-models.js';
 import { codexSandboxAvailable } from './codex-sandbox-state.js';
-import type { IdentityObservation, LaunchPlan, MenuReading, RuntimeDriver, StartupPromptReading, UpdateChoice } from './types.js';
+import { createCodexMoveIn, observeCodexDaemonResume } from './codex-outside.js';
+import type { IdentityObservation, LaunchPlan, RuntimeDriver, StartupChoice, UpdateChoice } from './types.js';
 import { t } from '../i18n/index.js';
 
 /**
@@ -50,26 +53,46 @@ function codexLockIdsFromFdTargets(targets: string[], home: string): string[] {
 }
 
 /**
- * Codex CLI 0.157.1's folder-trust prompt, shown on the first launch in a
- * directory its CODEX_HOME's config.toml has no trust_level for (verified
- * in an isolated tmux, 2026-09-27): "Trust this folder? Codex can read,
- * edit, and run files here, …" over "1. Trust and continue" / "2. Quit",
- * cursor marked by "› ", starting on Trust, Enter confirms, Esc quits.
- * The menu does not wrap. Answering clears the screen; Codex's own input
- * box also starts with "› ", so only the exact option labels count.
- * Captures: test/fixtures/startup-prompts/codex-*.
+ * Codex CLI's folder-trust prompt, shown on the first launch in a git
+ * folder its CODEX_HOME's config.toml has no trust_level for: "Trust this
+ * folder? Codex can read, edit, and run files here, …" over "1. Trust and
+ * continue" and a second option, cursor marked by "› ", starting on Trust,
+ * Enter confirms. The menu does not wrap. Codex's own input box also starts
+ * with "› ", so only the exact option labels count.
+ * - 0.157.1 (isolated tmux, 2026-09-27): "2. Quit", "enter continue · esc
+ *   quit"; Quit and Esc exit Codex.
+ * - 0.169.0 (isolated tmux, 2026-11-16; 0.167.0 seen 2026-11-15): "2. Back
+ *   to Agent Command Center", "enter continue · esc back"; it, Esc and C-c
+ *   all land on the Agent Command Center (readCodexCommandCenter) with
+ *   Codex still running, nothing saved. Its C-c quits.
+ * Trust saves trust_level = "trusted" and goes to the input box.
+ * Captures: test/fixtures/launch-screens/codex/workspace_trust+*.
  */
-export const codexTrustPrompt: TrustMenuSpec = {
+export const codexTrustPrompt: MenuSpec<StartupChoice> = {
   question: /Trust this folder\?/,
-  trust: ['Trust and continue'],
-  decline: ['Quit'],
+  options: [
+    { choice: 'trust', labels: ['Trust and continue'] },
+    { choice: 'decline', labels: ['Quit', 'Back to Agent Command Center'] },
+  ],
   cursor: ['›', '>'],
-  hints: /continue|quit/i,
+  hints: /continue|quit|back/i,
 };
 
-export function readCodexStartupPrompt(paneText: string): StartupPromptReading | null {
-  return readTrustMenu(paneText, codexTrustPrompt);
+/**
+ * Codex CLI 0.169.0's Agent Command Center, where its trust menu's second
+ * option goes (isolated tmux, 2026-11-16): "Agent command center  Group: …"
+ * on top, its task list, and "? help  ↑/↓ move  enter open  n new" last;
+ * C-c quits Codex (its "? help" lists "⌃c Quit").
+ * Capture: test/fixtures/launch-screens/codex/unknown.0.169.0-command-center.txt.
+ */
+export function readCodexCommandCenter(paneText: string): boolean {
+  const first = paneText.split('\n').find((line) => line.trim() !== '')?.trim() ?? '';
+  return /^Agent command center\b/.test(first) && /^\? help\b.*\benter open\b/.test(screenEnd(paneText, 1)[0] ?? '');
 }
+
+// Declining the trust menu leaves Codex, as the answer says: 0.169.0's
+// Command Center is quit with its C-c; 0.157.1's Quit already did.
+const CODEX_TRUST_DECLINE = { menu: true, then: { detect: readCodexCommandCenter, key: 'C-c', withinMs: 3000 } } as const;
 
 /**
  * Codex CLI 0.160.0 reopening a thread (verified in an isolated tmux,
@@ -84,9 +107,14 @@ export function readCodexStartupPrompt(paneText: string): StartupPromptReading |
  * whose last recorded cwd differs first asks which folder to use, a menu
  * that would eat the first message.
  */
-export function buildCodexResume(providerSessionId: string, cwd: string): LaunchPlan {
+export function buildCodexResume(providerSessionId: string, cwd: string, opts?: { attach?: 'embedded' | 'daemon' }): LaunchPlan {
   if (!UUID_SHAPE.test(providerSessionId)) throw new Error('invalid Codex thread id');
   if (!path.isAbsolute(cwd)) throw new Error('Codex resume needs an absolute folder');
+  // Through the app-server daemon that holds the thread (a conversation moved
+  // in from outside, codex-outside.ts): no --no-daemon, and no -c either —
+  // 0.163.0 runs on its own with any -c, so the update check stays on and
+  // its menu is skipped at start-up (resumeIdentity.ts, its Esc).
+  if (opts?.attach === 'daemon') return { argv: ['codex', 'resume', '-C', cwd, providerSessionId], providerSessionId, omitUpdateCheckArgs: true };
   return { argv: ['codex', 'resume', '--no-daemon', '-C', cwd, providerSessionId], providerSessionId };
 }
 
@@ -114,7 +142,7 @@ export function buildCodexFork(fromProviderSessionId: string, cwd: string): Laun
  * no thread lock; any text typed into it is read as keys (f forks a new
  * thread, q quits). Only the screen's own last lines count — the key hints
  * last, the 🔒 line just above — so a reply quoting the sentence doesn't
- * match. Captures: test/fixtures/resume-conflicts/.
+ * match. Captures: test/fixtures/launch-screens/codex/resume_conflict.*.
  */
 export function readCodexResumeConflict(paneText: string): boolean {
   const lines = paneText.split('\n').map((line) => line.trim()).filter((line) => line.length > 0).slice(-3);
@@ -158,7 +186,8 @@ export const CODEX_UPDATE_CHECK_OFF = ['-c', 'check_for_update_on_startup=false'
  * The update menu above, as Codex 0.163.0 draws it: cursor "› ", numbered
  * options (Update now's label names the install command, so only its start
  * is matched), key hints "enter continue · esc skip". The menu wraps
- * around. Captures: test/fixtures/launch-screens/codex.update-*.
+ * around; its own Esc skips. Captures:
+ * test/fixtures/launch-screens/codex/update_prompt+*.
  */
 export const codexUpdatePrompt: MenuSpec<UpdateChoice> = {
   question: /Update available\b/,
@@ -170,10 +199,6 @@ export const codexUpdatePrompt: MenuSpec<UpdateChoice> = {
   cursor: ['›', '>'],
   hints: /enter continue|esc skip/i,
 };
-
-export function readCodexUpdatePrompt(paneText: string): MenuReading<UpdateChoice> | null {
-  return readMenu(paneText, codexUpdatePrompt);
-}
 
 /**
  * What Codex 0.163.0 leaves on screen after updating itself from that menu
@@ -197,16 +222,10 @@ export function readCodexUpdated(paneText: string): boolean {
  */
 export function readCodexInputReady(paneText: string): boolean {
   const lines = paneText.split('\n').map((line) => line.replace(/\s+$/, ''));
-  while (lines.length && lines.at(-1) === '') lines.pop();
-  let box = -1;
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 6); i--) {
-    if (/^› /.test(lines[i]!) || lines[i] === '›') {
-      box = i;
-      break;
-    }
-  }
-  if (box < 0 || /^›\s*\d+\.\s/.test(lines[box]!)) return false;
-  const footer = lines.slice(box + 1).filter((line) => line.trim() !== '');
+  const found = findCodexInputBox(lines);
+  if (!found) return false;
+  const box = found.at;
+  const footer = lines.slice(box + 1, found.end).filter((line) => line.trim() !== '');
   if (!footer.length || footer.length > 3 || !footer.every((line) => /^ {2}\S/.test(line))) return false;
   if (!footer.some((line) => / · |\? for shortcuts/.test(line))) return false;
   // The working line can sit a few lines up, with the turn's output below it.
@@ -214,13 +233,61 @@ export function readCodexInputReady(paneText: string): boolean {
   return !/esc to interrupt/i.test(above);
 }
 
+/**
+ * Codex CLI 0.163.0's sign-in screen, with no credentials in its
+ * CODEX_HOME (isolated tmux, 2026-10-16): "Sign in with ChatGPT to use
+ * Codex …" over "1. Sign in with ChatGPT" / "2. Sign in with Device Code" /
+ * "3. Provide your own API key", each with a line of its own below, and
+ * "Press enter to continue" last. 0.180.0 (2026-12-25) asks "Choose how
+ * you want to use Codex." and words the third "Sign in another way": the
+ * first two are what tells it. The user's to answer.
+ * Capture: test/fixtures/launch-screens/codex/sign_in.*.
+ */
+export function readCodexSignIn(paneText: string): boolean {
+  const end = screenEnd(paneText, 10);
+  return /^Press enter to continue$/.test(end.at(-1) ?? '')
+    && end.some((line) => /^(?:[›>]\s*)?\d\.\s+Sign in with ChatGPT$/.test(line))
+    && end.some((line) => /^(?:[›>]\s*)?\d\.\s+Sign in with Device Code$/.test(line));
+}
+
+/**
+ * Codex CLI 0.160.0's working-folder menu on a resume whose thread last
+ * ran elsewhere (isolated tmux, 2026-10-05): "Working directory · resume"
+ * over "Use session directory (…)" / "Use current directory (…)" / two
+ * "Always …", key hints "enter continue · esc use session · ctrl+c quit".
+ * Kept away by -C (buildCodexResume, buildCodexFork).
+ * Capture: test/fixtures/launch-screens/codex/folder_choice.*.
+ */
+export function readCodexFolderChoice(paneText: string): boolean {
+  const end = screenEnd(paneText, 8);
+  return /^enter continue · esc use session · ctrl\+c quit$/.test(end.at(-1) ?? '') && end.some((line) => /^Working directory · resume$/.test(line));
+}
+
+/** Codex CLI's launch screens, in the order they are told apart (ADR 0046). */
+export const codexLaunchScreens: readonly LaunchScreenSpec[] = [
+  {
+    id: 'codex.workspace_trust', kind: 'workspace_trust', menu: codexTrustPrompt,
+    answers: { trust: 'menu', decline: CODEX_TRUST_DECLINE }, verified: '0.169.0',
+  },
+  {
+    id: 'codex.update_prompt', kind: 'update_prompt', menu: codexUpdatePrompt,
+    // Esc: the menu's own "esc skip" (0.163.0, 2026-10-24).
+    answers: { skip: { key: 'Escape' } }, verified: '0.163.0', avoidedBy: CODEX_UPDATE_CHECK_OFF.join(' '),
+  },
+  { id: 'codex.cli_updated', kind: 'cli_updated', detect: readCodexUpdated, verified: '0.163.0', avoidedBy: CODEX_UPDATE_CHECK_OFF.join(' ') },
+  // Esc leaves it by exiting Codex (verified 0.160.0).
+  { id: 'codex.resume_conflict', kind: 'resume_conflict', detect: readCodexResumeConflict, answers: { leave: { key: 'Escape' } }, verified: '0.160.0' },
+  { id: 'codex.sign_in', kind: 'sign_in', detect: readCodexSignIn, verified: '0.180.0' },
+  { id: 'codex.folder_choice', kind: 'folder_choice', detect: readCodexFolderChoice, verified: '0.160.0', avoidedBy: 'resume/fork -C <cwd>' },
+];
+
 export const codexCliRuntime: RuntimeDriver = {
   ...codexAdapter,
   runtimeId: 'codex-cli',
   provider: 'codex',
   label: RUNTIME_LABELS['codex-cli'],
   nativeProfile: { configKey: 'codex', label: () => t('launch.native.codex'), defaultExecutable: 'codex' },
-  janus: { conversationSubdir: 'sessions' },
+  accountHome: { conversationSubdir: 'sessions' },
   accountStatus: { probe: (account) => probeCodex(account) },
   // Installed through npm, the pane's foreground process is a node wrapper.
   processIdentity: { commands: ['codex'], wrappers: ['node'] },
@@ -237,8 +304,6 @@ export const codexCliRuntime: RuntimeDriver = {
   buildResume: buildCodexResume,
   resume: { kind: 'in_place' },
   fork: { buildFork: buildCodexFork },
-  // Esc leaves the conflict screen by exiting Codex (verified 0.160.0).
-  resumeConflict: { detect: readCodexResumeConflict, dismissKey: 'Escape' },
   interruptReply: 'Escape',
   // Codex can render injected text but treat an immediately-following Enter
   // as a line break. A live 0.156.1 pane reproduces this without a pause and
@@ -250,20 +315,27 @@ export const codexCliRuntime: RuntimeDriver = {
   // an Esc interrupt all arrived whole with this same 100ms (2026-10-05).
   submitDelayMs: 100,
   textInput: 'paste',
-  readStartupPrompt: readCodexStartupPrompt,
+  // A message ending in `@a.ts`, typed or pasted, opens the TUI's file list
+  // and the Enter inserts `src/a.ts` instead of sending; with a space after
+  // it, it goes (0.166.0 typed, 0.167.0 pasted, 2026-11-09).
+  closesTrailingMention: true,
+  launchScreens: codexLaunchScreens,
   models: codexModels,
   identity: {
     kind: 'observed_after_start',
-    observe: ({ pid, profile }) => profile.home
-      ? observeCodexSession({ pid, home: profile.home })
-      : Promise.resolve({ status: 'pending', reason: 'launch_profile_has_no_codex_home' }),
+    observe: ({ pid, profile, expected }) => {
+      if (!profile.home) return Promise.resolve({ status: 'pending', reason: 'launch_profile_has_no_codex_home' });
+      // A resume through the daemon: the daemon, not the pane, holds the thread.
+      if (profile.attach === 'daemon' && expected) return observeCodexDaemonResume({ pid, home: profile.home, expected }, observeCodexSession);
+      return observeCodexSession({ pid, home: profile.home });
+    },
   },
   updateCheckOff: { args: CODEX_UPDATE_CHECK_OFF },
   readInputReady: readCodexInputReady,
-  updatePrompt: { read: readCodexUpdatePrompt, updated: readCodexUpdated },
+  moveIn: createCodexMoveIn({ observe: observeCodexSession }),
   nativeLocations: () => ({ home: NATIVE_PROVIDER_HOMES.codex, conversationRoot: PROVIDER_ROOTS.codex }),
   // A native codex must use the snapshot's home, not whatever the pane's
-  // shell happens to export. Janus sets CODEX_HOME for its own profiles.
+  // shell happens to export. An account source sets CODEX_HOME for its own accounts.
   nativeLaunchEnv: (profile): Record<string, string> => (profile.home ? { CODEX_HOME: profile.home } : {}),
   permissionArgs: codexPermissionArgs,
   // auto runs every command in Codex's workspace-write sandbox: not offered

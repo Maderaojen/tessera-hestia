@@ -89,7 +89,8 @@ export type TurnGitChanges = { since: string | null; until: string | null; repos
 export type RetentionAccount = {
   id: string;
   name: string;
-  source: 'native' | 'janus';
+  // 'native', or the opaque id of the account source the account came from.
+  source: 'native' | (string & {});
   file: string;
   state: 'ok' | 'unreadable';
   days: number | null;

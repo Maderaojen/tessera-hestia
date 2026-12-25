@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { claudeAdapter } from '../../src/providers/claude.js';
 import { clearProcessCache, readTranscriptProcess } from '../../src/process/cache.js';
-import { claudeItemDetail, claudeProcessTurns } from '../../src/process/claude.js';
+import { claudeEditedFiles, claudeItemDetail, claudeProcessTurns } from '../../src/process/claude.js';
 
 // Records shaped like Claude Code 2.1.296's (one content block per
 // assistant record); the content and ids are made up.
@@ -223,5 +223,29 @@ describe('readTranscriptProcess', () => {
 
   it('says so when the transcript is gone', async () => {
     expect(await readTranscriptProcess(path.join(dir, 'gone.jsonl'), 'claude')).toEqual({ status: 'missing' });
+  });
+});
+
+describe('claudeEditedFiles', () => {
+  it('names the files the turn\'s edits that succeeded changed, a relative one against the cwd', () => {
+    n = 0;
+    const records = [
+      user('改一下'),
+      tool('toolu_a', 'Edit', { file_path: `${CWD}/src/a.ts`, old_string: 'a', new_string: 'b' }),
+      result('toolu_a', 'ok'),
+      tool('toolu_b', 'Write', { file_path: 'notes/b.md', content: 'x' }),
+      result('toolu_b', 'ok'),
+      tool('toolu_c', 'Edit', { file_path: `${CWD}/src/failed.ts`, old_string: 'a', new_string: 'b' }),
+      result('toolu_c', 'no match', {}, true),
+      tool('toolu_d', 'Read', { file_path: `${CWD}/src/read.ts` }),
+      result('toolu_d', 'x'),
+      tool('toolu_e', 'NotebookEdit', { notebook_path: `${CWD}/nb.ipynb`, new_source: 'x' }),
+      result('toolu_e', 'ok'),
+      text('好了。', 'end_turn'),
+      turnEnd(),
+    ];
+    const [turn] = claudeProcessTurns(records);
+    expect(claudeEditedFiles(records, turn!).map((edit) => edit.file)).toEqual([`${CWD}/src/a.ts`, `${CWD}/notes/b.md`, `${CWD}/nb.ipynb`]);
+    expect(claudeEditedFiles(records, turn!)[0]!.at).toMatch(/^2026-10-12T01:00:/);
   });
 });

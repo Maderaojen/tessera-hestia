@@ -1,0 +1,40 @@
+[me@host] ~/work/project
+$ env CLAUDE_CODE_DISABLE_AGENT_VIEW=1 DISABLE_AUTOUPDATER=1 /Users/me/.local/bin/janus run claude-work --session-id b6f6adc1-c5
+f1-45e0-b461-19e9543ffa8d
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Allow external CLAUDE.md file imports?
+
+  This project's CLAUDE.md or .claude/rules imports files outside the current working directory. Never allow this for third-party
+  repositories.
+
+  External imports:
+    /Users/me/work/shared/scripts/common/claude/CLAUDE.md
+
+  Important: Only use Claude Code with files you trust. Accessing untrusted files may pose security risks
+  https://code.claude.com/docs/en/security
+
+  ❯ No, disable external imports
+    Yes, allow external imports
+
+  Enter to confirm · Esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { searchPersistedSessions } from '../src/services/session-search.js';
-import type { ManagedSession } from '../src/types.js';
+import type { ManagedSession } from '../src/records/types.js';
 
 function fixture(turns: Array<{ user: string; followUps?: string[]; assistant: string }>): ManagedSession[] {
   return [{ id: 'session-a', sessionNumber: 3, createdAt: '2025-01-01', conversations: [{
@@ -16,6 +16,17 @@ describe('persisted conversation search', () => {
     expect(page.results.map((hit) => [hit.part, hit.followUpIndex])).toEqual([['user', null], ['followUp', 0], ['assistant', null]]);
     expect(Array.from(page.results[2]!.snippet).length).toBeLessThanOrEqual(160);
     expect(page.nextCursor).toBeNull();
+  });
+
+  // Found where the chat shows it: a
+  // reply's Markdown read as its text, NFKC and case folded, one space for a run.
+  it('finds a reply by its text as shown, never its Markdown', () => {
+    const sessions = fixture([{ user: 'q', assistant: 'See **the** [release notes](https://example.com/notes) for `npm  ci`.' }]);
+    expect(searchPersistedSessions(sessions, 'the release notes', 20).results.map((hit) => hit.snippet)).toEqual(['See the release notes for npm ci.']);
+    expect(searchPersistedSessions(sessions, 'example.com', 20).results).toEqual([]);
+    expect(searchPersistedSessions(sessions, '**the**', 20).results).toEqual([]);
+    expect(searchPersistedSessions(sessions, 'NPM CI', 20).results).toHaveLength(1);
+    expect(searchPersistedSessions(fixture([{ user: 'ＡＰＩ 的錯', assistant: '' }]), 'api', 20).results).toHaveLength(1);
   });
 
   it('pages by stable message coordinate and binds cursor to query', () => {

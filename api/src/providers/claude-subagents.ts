@@ -1,8 +1,9 @@
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileExists } from './locate.js';
-import { readJsonlLines } from './jsonl.js';
-import type { OpenSubagent, SubagentStatus, SubagentSummary } from './types.js';
+import { readJsonlDerived } from './jsonl.js';
+import type { SubagentStatus, SubagentSummary } from '../contract/subagents.js';
+import type { OpenSubagent } from './types.js';
 
 // Claude Code keeps each Agent-tool subagent in its own transcript, never in
 // the main one (verified 2.1.283):
@@ -60,19 +61,11 @@ function recordTexts(rec: Record<string, unknown>): string[] {
 
 const NOTIFICATION = /<task-notification>([\s\S]*?)<\/task-notification>/g;
 
-// The poller asks every tick (openClaudeSubagents): the parse cache hands
-// back the same array, grown in place, until the transcript changes, so a
-// walk is redone only when there is something new in it. Callers never
+// The poller asks every tick (openClaudeSubagents): worked out again only
+// when the transcript changes (jsonl.ts readJsonlDerived). Callers never
 // mutate what comes back.
-const memo = new WeakMap<readonly unknown[], { length: number; agents: SubagentSummary[] }>();
-
-export async function listClaudeSubagents(sessionFilePath: string): Promise<SubagentSummary[]> {
-  const records = await readJsonlLines(sessionFilePath);
-  const known = memo.get(records);
-  if (known && known.length === records.length) return known.agents;
-  const agents = subagentsOf(records);
-  memo.set(records, { length: records.length, agents });
-  return agents;
+export function listClaudeSubagents(sessionFilePath: string): Promise<SubagentSummary[]> {
+  return readJsonlDerived(sessionFilePath, 'subagents', subagentsOf);
 }
 
 // The background agents still out by the main transcript: launched (or set
@@ -147,6 +140,16 @@ function subagentsOf(records: readonly unknown[]): SubagentSummary[] {
   }
 
   return [...byAgent.values()].map(({ toolUseId: _toolUseId, ...summary }) => summary);
+}
+
+/**
+ * The folder Claude Code keeps beside a conversation's transcript for that
+ * conversation (`<session>/subagents/`, `<session>/tool-results/`): what
+ * the conversation's files are besides its transcript
+ * (module-host/sessions.ts files; observed on Claude Code 2.1.329).
+ */
+export function claudeConversationFolder(sessionFilePath: string): string {
+  return path.join(path.dirname(sessionFilePath), path.basename(sessionFilePath, '.jsonl'));
 }
 
 // The subagent's own transcript, found only by an agentId the listing

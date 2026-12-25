@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { codexAdapter } from '../../src/providers/codex.js';
-import { codexItemDetail, codexProcessTurns } from '../../src/process/codex.js';
+import { codexEditedFiles, codexItemDetail, codexProcessTurns } from '../../src/process/codex.js';
 
 // Records shaped like Codex 0.162.1's rollout; content and ids made up.
 let n = 0;
@@ -84,5 +84,25 @@ describe('codexWholeTurn', () => {
     const turn = codexWholeTurn(records)!;
     expect(turn.parts.map((part) => part.kind)).toContain('reply');
     expect(turn.parts.map((part) => part.text).join('\n\n')).toBe(turn.assistantText);
+  });
+});
+
+describe('codexEditedFiles', () => {
+  it('names the files a turn\'s patches that succeeded changed, a relative one against the turn\'s cwd', () => {
+    n = 0;
+    const records = [
+      { timestamp: at(), type: 'session_meta', payload: { id: 'x', cwd: CWD } },
+      event({ type: 'task_started' }),
+      { timestamp: at(), type: 'turn_context', payload: { cwd: CWD } },
+      userMessage('改一下'),
+      item({ type: 'FileChange', id: 'p-1', status: 'completed', changes: { [`${CWD}/README.md`]: { type: 'update' }, 'src/new.ts': { type: 'add' } } }),
+      item({ type: 'FileChange', id: 'p-2', status: 'failed', changes: { [`${CWD}/failed.ts`]: { type: 'update' } } }),
+      item({ type: 'CommandExecution', id: 'exec-1', command: ['/bin/bash', '-lc', 'sed -i s/a/b/ x.ts'], parsed_cmd: [{ type: 'unknown' }], status: 'completed', exit_code: 0 }),
+      reply('好了。', 'final_answer'),
+      event({ type: 'task_complete' }),
+    ];
+    const [turn] = codexProcessTurns(records);
+    // A shell command's change isn't seen.
+    expect(codexEditedFiles(records, turn!, null).map((edit) => edit.file)).toEqual([`${CWD}/README.md`, `${CWD}/src/new.ts`]);
   });
 });

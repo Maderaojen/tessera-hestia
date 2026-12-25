@@ -4,6 +4,7 @@
 import type { PermissionMode } from './permissions.js';
 import type { SpawnIsolation, SpawnStartup, SpawnWorkspace } from './workspace.js';
 import { typedText, type TypedKey } from './typed.js';
+import { squeeze } from './promptMarks.js';
 
 /**
  * proposed      an LLM asked (llmInitiated 'ask'); waiting for the user to
@@ -34,6 +35,8 @@ export const DELEGATION_TERMINAL_STATUSES: readonly DelegationStatus[] = ['accep
  * Why a delegation needs attention, or stopped:
  * - needs_attention: 'idle', 'cli_exited', 'blocked', 'workspace_trust',
  *   'startup_prompt', 'brief_not_delivered';
+ * - working: 'asked_parent' (blocked on a technical question, the
+ *   delegating conversation answers it; ADR 0124);
  * - stopped: 'user', 'parent' (the delegating LLM's `hestia delegate stop`),
  *   'declined', 'expired' (a proposal), 'launch_failed', 'child_gone';
  * - delivered: null (no LLM review), 'passed' (the delegating LLM passed
@@ -44,7 +47,10 @@ export const DELEGATION_TERMINAL_STATUSES: readonly DelegationStatus[] = ['accep
  */
 export type DelegationStateReason = string;
 
-export type DelegationInitiator = 'user' | 'llm' | 'organizer';
+// 'system': started for Hestia itself, by a module through ModuleHost.delegations
+// (ADR 0107), never an LLM nor the user. Records from before 2026-12-23 hold
+// the older name for it; decodeDelegationState reads any value but these as it.
+export type DelegationInitiator = 'user' | 'llm' | 'system';
 export type DelegationIsolation = SpawnIsolation;
 
 export type DelegationReportKind = 'understanding' | 'delivery' | 'blocked' | 'review' | 'decision';
@@ -125,6 +131,17 @@ export type Delegation = {
   permissionMode?: PermissionMode;
   profileHistory: { profileId: string; at: string }[];
   workspace: DelegationWorkspace;
+  // The folder the delegating LLM asked it to work in (`hestia agent new
+  // --ticket`: the ticket's own workspace, ADR 0078 §2), shared, never a
+  // worktree of its own; a proposal approved later is planned in it again.
+  // Absent: the delegating session's folder (or its own worktree).
+  folder?: string | null;
+  // `folder`, when the system started it there (initiator system) on its
+  // module's word that the folder is a ticket's worktree it made and
+  // recorded (ModuleHost.delegations' `ticketWorktree`, 2026-12-13, 工單
+  // Q-T1224): its trust prompt may be answered (ADR 0015 決策 4a). Absent
+  // on every other delegation.
+  trustFolder?: string | null;
   // The task as the delegator wrote it.
   task: string;
   // Absolute path of the brief: <delegate's cwd>/.hestia/delegations/<id>/brief.md.
@@ -224,6 +241,14 @@ export type StartDelegationRequest = {
   profileId?: string;
   title?: string;
   isolation?: DelegationIsolation;
+  // A folder to work in, shared (not with isolation 'worktree'): one the
+  // delegating session's project may be read under (files/project-roots.ts),
+  // such as a ticket's workspace. Refused otherwise ('path_outside_project').
+  cwd?: string;
+  // The system's only (initiator system): `cwd` is a ticket's worktree its
+  // module made and recorded, so the trust prompt there may be answered
+  // (Delegation.trustFolder). Ignored from anyone else, and without `cwd`.
+  ticketWorktree?: boolean;
   confirmLowQuota?: boolean;
   // The permission mode its delegate starts in (permissions.ts): only with
   // the user's login (the tool token's is refused). Absent: the delegating
@@ -236,7 +261,10 @@ export type StartDelegationRequest = {
 export type StopDelegationRequest = { fromSessionId?: string };
 
 /** POST /delegations/:id/deliver */
-export type DeliverDelegationRequest = { fromSessionId: string; report: string; blocked?: boolean };
+// `blocked` is a question for the delegating conversation; `needsUser` too
+// says only the user can answer it — a product decision, or a person's own
+// hands (ADR 0124): only then is the user told.
+export type DeliverDelegationRequest = { fromSessionId: string; report: string; blocked?: boolean; needsUser?: boolean };
 
 /**
  * POST /delegations/:id/review. With the local tool token it is the
@@ -262,8 +290,17 @@ export type ReviewDelegationRequest = { fromSessionId?: string; verdict: 'pass' 
  */
 export type CleanupDelegationRequest = { deleteBranch?: boolean };
 
-/** POST /delegations and every action on one. */
-export type DelegationResponse = { delegation: Delegation };
+/**
+ * POST /delegations asked again this soon by the same session's LLM (the
+ * tool token; the user's presses carry an Idempotency-Key) — the same
+ * task, title, profile and folder, the first not ended (`hestia agent new`
+ * run again after a time out) — is the one started: 200 with it and
+ * `already`, nothing more made (ADR 0123, 工單 Q-T1366; ms).
+ */
+export const DELEGATION_REPEAT_WITHIN_MS = 10 * 60_000;
+
+/** POST /delegations and every action on one; `already` (ADR 0123, only added): the action was made already, nothing changed. */
+export type DelegationResponse = { delegation: Delegation; already?: true };
 
 /**
  * GET /delegations/:id: the delegation, and `deliveryMergedInto` — the
@@ -304,7 +341,6 @@ export const DELEGATION_MESSAGES = {
 
 export type DelegationMessageKind = 'brief' | 'parent' | 'feedback';
 
-const squeeze = (text: string) => text.replace(/\s+/g, '');
 const BRIEF_HEAD = squeeze(DELEGATION_MESSAGES.brief('')).slice(0, 2);
 const BRIEF_TAIL = squeeze(DELEGATION_MESSAGES.brief(''));
 // The parent line's fixed opening (before the id) and closing (after the file).
@@ -312,8 +348,9 @@ const PARENT_SHAPE = DELEGATION_MESSAGES.parent('delivered', '\u0000', '\u0001')
 const PARENT_SQUEEZED_HEAD = squeeze(PARENT_SHAPE.slice(0, PARENT_SHAPE.indexOf('\u0000')));
 const PARENT_TAIL = squeeze(PARENT_SHAPE.slice(PARENT_SHAPE.indexOf('\u0001') + 1));
 // What only a send-back says; also on lines recorded with the head cut off
-// (whatever the command is called: hestia, hestia-dev).
-const FEEDBACK_MARKS = ['你的交付被退回了', 'delegatedone交付'];
+// (whatever the command is called: hestia, hestia-dev; `agent done` since
+// 2026-11-15, `delegate done` on lines recorded before).
+const FEEDBACK_MARKS = ['你的交付被退回了', 'agentdone交付', 'delegatedone交付'];
 
 /**
  * Which delegation message `text` is, if it is one — so a client labels it

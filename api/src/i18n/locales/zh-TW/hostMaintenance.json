@@ -1,0 +1,4 @@
+{
+  "hostMaintenance.push.title": "主機軟體",
+  "hostMaintenance.push.security": "{host} 的 {name} {version} 有安全更新（{fixedIn} 修正），點一下查看更新方式。"
+}

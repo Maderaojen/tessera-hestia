@@ -1,0 +1,40 @@
+  34. The sky on the Moon always appears black, even during the daytime, due to lack of atmospheric scattering.
+  35. The Moon has an iron-rich inner core surrounded by a fluid outer core.
+  36. China's Chang'e 4 mission made the first soft landing on the Moon's far side in 2019.
+  37. A "supermoon" occurs when a full moon coincides with the Moon's closest orbital approach (perigee).
+  38. A "blue moon" traditionally refers to either an extra full moon in a season or the second full moon in a
+  calendar month.
+  39. The Moon contains scarce but valuable resources, including Helium-3 embedded by solar wind.
+  40. Because sound requires a physical medium to travel, the Moon's surface is virtually completely silent.
+
+────────────────────────────────────────────────────────────
+> Write a 60-line poem about tides, numbered lines. No tools.
+
+────────────────────────────────────────────────────────────
+> Write a 60-line poem about rivers, each line starting with RIVER-<n>. No tools.
+
+  RIVER-1: Born of the glacier’s melting, crystalline eye,
+  RIVER-2: A fragile vein beneath the silent sky,
+  RIVER-3: Trickling softly down the granite face,
+  RIVER-4: Beginning here its everlasting race.
+  RIVER-5: It gathers strength among the highland
+
+────────────────────────────────────────────────────────────
+> Write a 60-line poem about lakes, each line starting with LAKE-<n>. No tools.
+
+  LAKE-1: A cradle carved in ancient granite deep,
+  LAKE-2: Where quiet waters wake and shadows sleep.
+  LAKE-3: The silver mirror of a mountain dawn,
+  LAKE-4: Before the mist of morning is withdrawn.
+  LAKE-5: Cold ripples stir beneath the silent pine,
+  LAKE-6
+
+
+ ┃ Introducing Gemini 4 Hydrogen
+ ┃ Our daily driver for rapid coding and dependable agentic execution!
+ ┃ esc to dismiss
+  ⎿  Interrupted · What should Antigravity CLI do instead?
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                                   Gemini 3.8 Flash · low

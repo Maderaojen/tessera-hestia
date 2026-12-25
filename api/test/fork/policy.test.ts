@@ -9,6 +9,8 @@ describe('fork policy', () => {
     expect(chooseMemory({ parentProfileId: null, profileId: 'native:claude', forkBlocked: null })).toEqual({ memory: 'brief', reason: 'other_profile' });
     expect(chooseMemory({ parentProfileId: 'native:agy', profileId: 'native:agy', forkBlocked: 'runtime_unsupported' })).toEqual({ memory: 'brief', reason: 'runtime_unsupported' });
     expect(chooseMemory({ parentProfileId: 'native:codex', profileId: 'native:codex', forkBlocked: 'conversation_unforkable' })).toEqual({ memory: 'brief', reason: 'conversation_unforkable' });
+    // A new conversation asked for: a brief, though the CLI could fork it.
+    expect(chooseMemory({ parentProfileId: 'native:claude', profileId: 'native:claude', forkBlocked: null, fresh: true })).toEqual({ memory: 'brief', reason: null });
   });
 
   it('reads its status from its fields', () => {

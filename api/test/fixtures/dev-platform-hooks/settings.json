@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ": dev-platform-hook=heavy-run-guard; command -v heavy-run >/dev/null 2>&1 && heavy-run guard --hook || true",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

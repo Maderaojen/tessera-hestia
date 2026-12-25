@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
-import { sessionAccountForRequest } from '../auth.js';
-import { sendError } from './errors.js';
+import { sessionAccountForRequest } from '../auth/index.js';
+import { sendError } from '../http/errors.js';
 
 // For what only the user may decide (ADR 0015 決策 5, 10): accepting or
 // rejecting delivered work, and changing what an LLM may do. Behind

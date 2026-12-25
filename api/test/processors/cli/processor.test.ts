@@ -6,7 +6,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProcessorRequest } from '../../../src/contract/processor.js';
-import type { LaunchProfileSnapshot } from '../../../src/types.js';
+import type { LaunchProfileSnapshot } from '../../../src/records/types.js';
 
 const spawnMock = vi.hoisted(() => vi.fn());
 vi.mock('node:child_process', async (importOriginal) => {

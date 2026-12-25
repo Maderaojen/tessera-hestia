@@ -13,7 +13,7 @@
 // last N turns of those, `--turns a..b` the turns whose Turn.index is a to b
 // (either end may be left out).
 import type { ConversationDetail, SessionDto } from '../contract/sessions.js';
-import { formatConversationExport } from '../continuity/brief.js';
+import { formatConversationExport } from '../upstream/export.js';
 import { t } from '../i18n/index.js';
 
 export type ConversationDeps = {
@@ -24,6 +24,8 @@ export type ConversationDeps = {
   tmuxName(): string | null;
   now(): Date;
   log(text: string): void;
+  // The usage a wrong call is shown: `hestia agent`'s when it runs this (agent.ts).
+  usage?: string;
 };
 
 export const CONVERSATION_USAGE = 'usage: hestia conversation show [--upstream | --session <id> [--conversation <cid>]] [--last N | --turns a..b]';
@@ -120,9 +122,10 @@ async function upstreamOf(deps: ConversationDeps): Promise<Upstream> {
 
 export async function conversationCommand(args: string[], deps: ConversationDeps): Promise<void> {
   const [sub, ...rest] = args;
-  if (sub !== 'show') deps.fail(CONVERSATION_USAGE);
+  const usage = deps.usage ?? CONVERSATION_USAGE;
+  if (sub !== 'show') deps.fail(usage);
   const parsed = parseShowArgs(rest);
-  if (typeof parsed === 'string') deps.fail(`${parsed}\n${CONVERSATION_USAGE}`);
+  if (typeof parsed === 'string') deps.fail(`${parsed}\n${usage}`);
   let sessionId: string;
   let conversationId: string | null = null;
   // `--upstream` stops where the branch line was forked, or the delegation made.

@@ -1,8 +1,7 @@
-import * as notesStore from '../notes-store.js';
-import * as projectStore from '../project-store.js';
-import { getRuntimeDriverForProvider, runtimeForProvider } from '../runtimes/index.js';
+import * as projectStore from '../project-store/index.js';
+import { getRuntimeDriver, runtimeForProvider } from '../runtimes/index.js';
 import { LEGACY_INTERRUPTED_MARKER } from '../contract/sessions.js';
-import { STUCK_HINT_TEXT, turnPhaseOf, type ConversationSegment, type LaunchProfileSnapshot, type LegacySessionStatus, type ManagedSession, type Provider, type SessionStatus, type Turn, type TurnPhase } from '../types.js';
+import { STUCK_HINT_TEXT, turnPhaseOf, type ConversationSegment, type LaunchProfileSnapshot, type LegacySessionStatus, type ManagedSession, type Provider, type SessionStatus, type Turn, type TurnPhase } from '../records/types.js';
 
 // Every older registry.json shape, upgraded to the current one on load.
 
@@ -50,7 +49,7 @@ function migrateTurnPhase(s: ManagedSession): ManagedSession {
 // registry.json written before turnsSourceFile existed has no such key at
 // all (not null — genuinely absent), which is indistinguishable at the
 // type level from "we know this session's turns came from a different file
-// than the current one". Without this, polling.ts would read that absence
+// than the current one". Without this, polling/index.ts would read that absence
 // as "file changed", replaying (and duplicating) every turn already in
 // `turns` on the very first poll after upgrading. Best-available guess for
 // pre-existing data: assume the turns on file already match whatever file
@@ -146,9 +145,11 @@ function migrateSession(s: StoredSession, defaultProjectId: string | null): Mana
 }
 
 // A record from before launch profiles was launched natively by the runtime
-// its provider had then; it is given that runtime's native profile.
-function legacyNativeProfile(provider: Provider): LaunchProfileSnapshot {
-  const runtime = getRuntimeDriverForProvider(provider);
+// its provider had then; it is given that runtime's native profile, or none
+// when that runtime is unknown now.
+function legacyNativeProfile(provider: Provider): LaunchProfileSnapshot | null {
+  const runtime = getRuntimeDriver(runtimeForProvider(provider));
+  if (!runtime) return null;
   const { home, conversationRoot } = runtime.nativeLocations();
   return {
     id: `native:${runtime.nativeProfile.configKey}`,
@@ -171,9 +172,10 @@ function legacyNativeProfile(provider: Provider): LaunchProfileSnapshot {
  * still read it (it ignores the stamp and re-checks shapes as it always did).
  *
  * To change the shape: bump this, and add an upgrade from the previous
- * version run on records older than the new one.
+ * version run on records older than the new one. The file is backed up
+ * before an upgraded one is written (store.ts load).
  */
-export const REGISTRY_SCHEMA_VERSION = 4;
+export const REGISTRY_SCHEMA_VERSION = 5;
 
 export function encodeSession(session: ManagedSession): Record<string, unknown> {
   return { schemaVersion: REGISTRY_SCHEMA_VERSION, ...session };
@@ -198,7 +200,8 @@ export async function migrateLoadedRegistry(records: unknown[]): Promise<{ sessi
     const session = upgraded.get(entry.session.id) ?? entry.session;
     const v2 = entry.version < 2 ? upgradeToV2(session) : session;
     const v3 = entry.version < 3 ? upgradeToV3(v2) : v2;
-    return entry.version < 4 ? { ...v3, sessionNumber: undefined } : v3;
+    const v4 = entry.version < 4 ? { ...v3, sessionNumber: undefined } : v3;
+    return entry.version < 5 ? upgradeToV5(v4) : v4;
   });
   const counts = new Map<string, number>();
   for (const session of [...sessions].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
@@ -238,6 +241,48 @@ function upgradeToV3(session: ManagedSession): ManagedSession {
   return { ...session, turns, ...(conversations ? { conversations } : {}) };
 }
 
+// A program recorded inside a versioned install, e.g. an account source's
+// ~/.local/share/<name>/versions/0.2.0-<hash>/bin/<name>: gone once that
+// version is cleaned up. The install's stable entry is ~/.local/bin/<name>
+// in the same home, a link to the current version (the user's program
+// folder, module-host paths.userBin).
+const VERSIONED_PROGRAM = /^(.*)\/\.local\/share\/([^/]+)\/versions\/[^/]+\/bin\/([^/]+)$/;
+
+/** `file` at its install's stable entry when it is a versioned install's program of the install's own name; else itself. */
+export function stableProgramPath(file: string): string {
+  const found = VERSIONED_PROGRAM.exec(file);
+  return found && found[2] === found[3] ? `${found[1]}/.local/bin/${found[3]}` : file;
+}
+
+/**
+ * v5: a snapshot whose delegate is recorded inside a versioned install
+ * (builds that kept the path a source's program resolved to) records the
+ * install's stable entry instead: the session's, its pending launch's and
+ * clear's (with the clear's command) and every conversation's. A source
+ * still finds its program itself at launch (accounts/registry.ts
+ * accountCommand); the recorded one is only its fallback.
+ */
+function upgradeToV5(session: ManagedSession): ManagedSession {
+  const profile = <T extends LaunchProfileSnapshot | null | undefined>(snapshot: T): T => {
+    if (!snapshot?.delegate) return snapshot;
+    const executable = stableProgramPath(snapshot.delegate.executable);
+    return executable === snapshot.delegate.executable ? snapshot : { ...snapshot, delegate: { ...snapshot.delegate, executable } };
+  };
+  const next: ManagedSession = { ...session, launchProfile: profile(session.launchProfile) };
+  if (session.launchProfile === undefined) delete next.launchProfile;
+  if (session.launchPending) next.launchPending = { ...session.launchPending, launchProfile: profile(session.launchPending.launchProfile) };
+  if (session.clearPending) {
+    const { launchArgv, launchProfile } = session.clearPending;
+    next.clearPending = {
+      ...session.clearPending,
+      ...(Array.isArray(launchArgv) && launchArgv.length > 0 ? { launchArgv: [stableProgramPath(launchArgv[0]!), ...launchArgv.slice(1)] } : {}),
+      ...(launchProfile ? { launchProfile: profile(launchProfile) } : {}),
+    };
+  }
+  if (session.conversations) next.conversations = session.conversations.map((conversation) => ({ ...conversation, launchProfile: profile(conversation.launchProfile) }));
+  return next;
+}
+
 function endsInMarker(turn: Turn): boolean {
   return !turn.assistant.interrupted && turn.assistant.text.endsWith(LEGACY_INTERRUPTED_MARKER);
 }
@@ -251,8 +296,9 @@ function flagInterrupted(turn: Turn): Turn {
 /**
  * Every shape from before versioning (all idempotent: a record already in
  * the v1 shape comes out unchanged). Sessions from before projects are
- * placed in the default project, which also takes over their notes and
- * learns their paths. `all` is every record in the file, for the project
+ * placed in the default project, which learns their paths. (It took over
+ * their notes too, until 便箋 went, ADR 0129: a note file left from then
+ * stays where it is.) `all` is every record in the file, for the project
  * path backfill.
  */
 async function upgradeToV1(records: StoredSession[], all: StoredSession[]): Promise<Map<string, ManagedSession>> {
@@ -263,13 +309,6 @@ async function upgradeToV1(records: StoredSession[], all: StoredSession[]): Prom
     defaultProjectId = defaultProject.id;
   }
   const sessions = new Map(records.map((s) => [s.id, migrateSession(s, defaultProjectId)]));
-  // Notes migration (per-legacy-session file → one file for the project it
-  // now belongs to) runs here, in the same load, triggered by the same
-  // legacySessions batch.
-  for (const legacy of legacySessions) {
-    const migrated = sessions.get(legacy.id) as ManagedSession;
-    await notesStore.migrateLegacySessionNotes(legacy.id, migrated.projectId);
-  }
   // The default project those sessions just joined may be new itself, so it
   // learns their paths here rather than from the backfill below.
   for (const legacy of [...legacySessions].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {

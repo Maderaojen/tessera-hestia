@@ -1,30 +1,32 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import * as auth from '../../src/auth.js';
+import * as auth from '../../src/auth/index.js';
 import { STATE_DIR } from '../../src/config.js';
 import { createApp } from '../../src/server.js';
-import type { Project } from '../../src/project-store.js';
+import { addOutsideFileRefs } from '../../src/files/outside-refs.js';
+import type { Project } from '../../src/project-store/index.js';
 import type { FileRefResult } from '../../src/contract/session-files.js';
-import type { ManagedSession } from '../../src/types.js';
+import type { ManagedSession } from '../../src/records/types.js';
 
 // The chat's file links end to end, against
 // real folders in a temp dir: which roots a session may read, what each
 // path names there, and reading a file or an image.
 
-vi.mock('../../src/registry.js', () => ({
+vi.mock('../../src/registry/index.js', () => ({
   getSession: vi.fn(),
   getSessionRecord: vi.fn(),
   listSessions: vi.fn(async () => []),
   reconcile: vi.fn(async () => {}),
 }));
-const registry = await import('../../src/registry.js');
+const registry = await import('../../src/registry/index.js');
 
 const store = vi.hoisted(() => ({ project: null as Project | null, spawnRoots: [] as { path: string; kind: 'delegation' | 'fork'; id: string; title: string; branch: string | null }[], spawned: [] as unknown[] }));
-vi.mock('../../src/project-store.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/project-store.js')>();
+vi.mock('../../src/project-store/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/project-store/index.js')>();
   return { ...actual, getProject: vi.fn(async (id: string) => (store.project?.id === id ? store.project : undefined)) };
 });
 vi.mock('../../src/spawn/roots.js', async (importOriginal) => {
@@ -98,7 +100,7 @@ beforeEach(() => {
   vi.mocked(registry.getSession).mockImplementation(async (id: string) => (id === 's1' ? session() : undefined));
   store.project = {
     id: 'p1', name: 'proj', createdAt: '2026-10-01T00:00:00.000Z', deletedAt: null,
-    paths: [project, other].map((p, i) => ({ path: p, primary: i === 0, addedAt: '2026-10-01T00:00:00.000Z' })),
+    root: project, links: [{ path: other, addedAt: '2026-10-01T00:00:00.000Z' }], nextSessionNumber: 1,
   };
   store.spawnRoots = [{ path: spawnPath, kind: 'fork', id: 'f1', title: 'fork', branch: 'b' }];
   store.spawned = [{
@@ -160,6 +162,31 @@ describe('POST /api/sessions/:id/file-refs', () => {
     expect(found[path.join(STATE_DIR, 'auth.json')]!.status).not.toBe('file');
     expect(found['~/x.ts']!.status).toBe('outside');
     expect(found['https://x.dev/a.ts']!.status).toBe('outside');
+  });
+
+  it('outside every root, an absolute path a module serves (host-files) is what that module says; relative ones never ask', async () => {
+    const asked: string[] = [];
+    const remove = addOutsideFileRefs(async (absolute) => {
+      asked.push(absolute);
+      if (absolute.endsWith('secret.txt')) return { status: 'file', size: 7 };
+      if (absolute.endsWith('id_ed25519')) return { status: 'blocked' };
+      if (absolute.endsWith('gone.png')) return { status: 'missing' };
+      return null;
+    });
+    try {
+      const found = byInput((await refs([`${path.join(elsewhere, 'secret.txt')}:2`, path.join(elsewhere, 'id_ed25519'), path.join(elsewhere, 'gone.png'), path.join(elsewhere, 'other.md'), '../elsewhere/secret.txt'])).body);
+      expect(found[`${path.join(elsewhere, 'secret.txt')}:2`]).toEqual({
+        input: `${path.join(elsewhere, 'secret.txt')}:2`, status: 'file', path: path.join(elsewhere, 'secret.txt'), line: 2, size: 7, kind: 'text',
+      });
+      expect(found[path.join(elsewhere, 'id_ed25519')]).toEqual({ input: path.join(elsewhere, 'id_ed25519'), status: 'blocked' });
+      expect(found[path.join(elsewhere, 'gone.png')]).toMatchObject({ status: 'missing', path: path.join(elsewhere, 'gone.png') });
+      expect(found[path.join(elsewhere, 'other.md')]!.status).toBe('outside');
+      expect(found['../elsewhere/secret.txt']!.status).toBe('outside');
+      expect(asked).not.toContain('../elsewhere/secret.txt');
+      expect(asked.every((target) => path.isAbsolute(target))).toBe(true);
+    } finally {
+      remove();
+    }
   });
 
   it('kinds: image, binary_or_large, text', async () => {
@@ -231,5 +258,40 @@ describe('GET /api/sessions/:id/files/raw', () => {
     expect((await get(`/api/sessions/s1/files/raw?${q('keys/server.pem')}`)).body.code).toBe('path_sensitive');
     expect((await get(`/api/sessions/s1/files/raw?${q(path.join(elsewhere, 'secret.txt'))}`)).body.code).toBe('path_outside_project');
     expect((await request(createApp()).get(`/api/sessions/s1/files/raw?${q('img/logo.png')}`).set('X-Hestia-Token', TOOL_TOKEN)).status).toBe(403);
+  });
+});
+
+describe('worktrees the CLI added itself', () => {
+  let repo: string;
+  let cliWorktree: string;
+
+  beforeAll(() => {
+    repo = path.join(base, 'repo');
+    cliWorktree = path.join(base, 'cli-made-wt');
+    write(path.join(repo, 'src/main.ts'), 'main\n');
+    const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { stdio: 'ignore' });
+    git('init', '-q');
+    git('add', '.');
+    git('commit', '-q', '-m', 'init');
+    git('worktree', 'add', '-q', '-b', 'cli-branch', cliWorktree);
+    write(path.join(cliWorktree, 'docs/review.md'), '# review\n');
+    write(path.join(cliWorktree, 'only-here.ts'), 'x\n');
+  });
+
+  beforeEach(() => {
+    store.project = { ...store.project!, root: repo, links: [], nextSessionNumber: 1 };
+    store.spawnRoots = [];
+    store.spawned = [];
+  });
+
+  it('opens an absolute path in any worktree of the project repo, read-only', async () => {
+    const target = path.join(cliWorktree, 'docs/review.md');
+    const found = byInput((await refs([target])).body);
+    expect(found[target]).toMatchObject({ status: 'file', root: cliWorktree, relative: 'docs/review.md', repoRoot: false });
+  });
+
+  it('never resolves a relative path into one: it may be a stale copy', async () => {
+    const found = byInput((await refs(['only-here.ts'])).body);
+    expect(found['only-here.ts']).toMatchObject({ status: 'missing' });
   });
 });

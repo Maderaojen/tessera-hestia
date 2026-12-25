@@ -1,7 +1,7 @@
 import { STUCK_HINT_MS } from '../config.js';
-import { activeTurnPhase, type ManagedSession, type PaneActivity, type PendingInteraction, type TurnPhase } from '../types.js';
+import { activeTurnPhase, type ManagedSession, type PaneActivity, type PendingInteraction, type TurnEndReason, type TurnPhase } from '../records/types.js';
 import type { TurnChanges } from './turns.js';
-import type { PastedTextMark } from '../pastedText.js';
+import type { PastedTextMark } from '../records/pastedText.js';
 
 // What nextTurn needs to know about the session. `phase` is null while the
 // CLI lifecycle isn't 'ready' (idle / launching / dead): no turn exists then.
@@ -16,7 +16,7 @@ export type TurnState = {
 
 export type TurnEvent =
   // Routes.
-  // pastes: the parts of `text` sent as pasted text (pastedText.ts).
+  // pastes: the parts of `text` sent as pasted text (records/pastedText.ts).
   | { type: 'send'; text: string; at: string; pastes?: PastedTextMark[] }
   | { type: 'stop' }
   | { type: 'manual_resume' }
@@ -50,16 +50,36 @@ export type TurnEvent =
   // turnOpen: the transcript ends on a turn still going (TranscriptAdapter.openTurnAtEnd);
   // while idle, what it has written so far is imported all the same.
   | { type: 'transcript_settled'; turnComplete: boolean | null; paneIdleLongEnough: boolean; awaitedLanded: boolean; changes: TurnChanges; turnOpen?: boolean }
+  // The CLI's hook said the turn ended (cli-events/ turnView): over, whatever
+  // the transcript and the pane show. at: when it said so; changes: what the
+  // transcript has of it so far (the rest is imported as it is written,
+  // like any turn while idle). Also while idle: the end of a turn the app
+  // had ended on a guess, or of the CLI's own turn, noted for the
+  // turn-ended watch.
+  | { type: 'cli_turn_ended'; at: string; changes: TurnChanges }
+  // The transcript changed while replying (sync/transcriptWatch.ts), not yet
+  // quiet: what is written so far shows; whether the turn is over is left
+  // to transcript_settled.
+  | { type: 'transcript_written'; changes: TurnChanges }
   // After a stop: the interrupted reply is in the transcript (or the wait
   // for its marker timed out).
-  | { type: 'interrupted_reply'; changes: TurnChanges };
+  | { type: 'interrupted_reply'; changes: TurnChanges }
+  // The CLI took back the latest send before any reply: an Esc (the stop
+  // button, the terminal, the control keys) while nothing was written yet
+  // puts its text back into the CLI's input box (sync/cancelledSend.ts).
+  // offer: it was the app's send, so it is offered back to the user; one
+  // typed in the terminal is left where it is.
+  | { type: 'send_cancelled'; text: string; at: string; offer: boolean };
 
 // Plain data; sync/turnEffects.ts applyTurnEffects performs them.
 export type TurnEffect =
-  // Writes turnPhase — the only thing that ever changes it.
-  | { kind: 'enter_phase'; phase: TurnPhase }
+  // Writes turnPhase — the only thing that ever changes it. endedBy: on a
+  // move to idle, what said the turn was over (records/types.ts TurnEndReason).
+  | { kind: 'enter_phase'; phase: TurnPhase; endedBy?: TurnEndReason }
   // fromTerminal: typed in the terminal, not sent by the app.
   | { kind: 'record_sent'; at: string; text: string; fromTerminal?: true; pastes?: PastedTextMark[] }
+  // The send at `at` never reached the CLI's conversation (send_cancelled).
+  | { kind: 'record_cancelled'; at: string; text: string; offer: boolean }
   | { kind: 'import_turns'; changes: TurnChanges }
   | { kind: 'set_pending'; interaction: PendingInteraction }
   | { kind: 'clear_pending' }
@@ -69,7 +89,9 @@ export type TurnEffect =
   | { kind: 'clear_last_error' }
   | { kind: 'set_pane_activity'; value: PaneActivity }
   // The watched turn is over: its stability and pane idle clocks restart.
-  | { kind: 'restart_turn_watch' };
+  | { kind: 'restart_turn_watch' }
+  // The CLI's hook said a turn ended at `at` (ManagedSession.cliTurnEndedAt).
+  | { kind: 'note_cli_turn_end'; at: string };
 
 export type TurnResult = { phase: TurnPhase | null; effects: TurnEffect[] };
 
@@ -86,11 +108,16 @@ export function turnStateOf(
 }
 
 // A reply that's over: import what's there and unlock.
-const FINISH_TURN: TurnEffect[] = [
+const finishTurn = (endedBy: TurnEndReason): TurnEffect[] => [
   { kind: 'restart_turn_watch' },
-  { kind: 'enter_phase', phase: 'idle' },
+  { kind: 'enter_phase', phase: 'idle', endedBy },
   { kind: 'clear_last_error' },
   { kind: 'set_pane_activity', value: 'unknown' },
+];
+
+// The user ended the turn (stop, manual unlock): no reply to wait for.
+const unlockTurn = (endedBy: TurnEndReason): TurnEffect[] => [
+  { kind: 'enter_phase', phase: 'idle', endedBy }, { kind: 'clear_pending' }, { kind: 'clear_last_error' },
 ];
 
 // The transition table of docs/decisions/0007-session-state-machine.md §2. Every
@@ -98,7 +125,6 @@ const FINISH_TURN: TurnEffect[] = [
 export function nextTurn(current: TurnState, event: TurnEvent): TurnResult {
   const { phase } = current;
   const stay: TurnResult = { phase, effects: [] };
-  const hasChanges = (changes: TurnChanges) => changes.newTurns.length > 0 || changes.grownLast !== null;
 
   switch (event.type) {
     case 'send':
@@ -174,46 +200,76 @@ export function nextTurn(current: TurnState, event: TurnEvent): TurnResult {
     case 'transcript_settled':
       if (phase === 'idle') {
         // A turn still going shows as it is written, whoever opened it.
-        if ((event.turnComplete === false && !event.turnOpen) || !hasChanges(event.changes)) return stay;
+        if ((event.turnComplete === false && !event.turnOpen) || !hasTurnChanges(event.changes)) return stay;
         return { phase, effects: [{ kind: 'import_turns', changes: event.changes }] };
       }
       if (phase !== 'replying') return stay;
       {
         const imports: TurnEffect[] = [{ kind: 'import_turns', changes: event.changes }];
         // Over when the transcript says so (or can't say, and quiescence
-        // stands in) once the reply being waited on has landed — not on an
-        // earlier turn growing — or when a transcript that never says
-        // "done" (e.g. a tool interrupted before its tool_result) is settled
-        // by the pane.
-        const over = event.turnComplete === false ? event.paneIdleLongEnough : event.awaitedLanded;
-        if (over) return { phase: 'idle', effects: [...FINISH_TURN, ...imports] };
+        // stands in while the pane isn't visibly busy) once the reply being
+        // waited on has landed — not on an earlier turn growing — or when a
+        // transcript that never says "done" (e.g. a tool interrupted before
+        // its tool_result) is settled by the pane.
+        const over = event.turnComplete === false
+          ? event.paneIdleLongEnough
+          : event.awaitedLanded && (event.turnComplete === true || current.paneActivity !== 'busy');
+        if (over) {
+          const endedBy: TurnEndReason = event.turnComplete === true ? 'transcript' : event.turnComplete === null ? 'quiescence' : 'pane';
+          return { phase: 'idle', effects: [...finishTurn(endedBy), ...imports] };
+        }
         // Still replying: what is written so far shows already (a CLI's
         // progress notes, text between tool calls), and keeps growing in place.
-        return hasChanges(event.changes) ? { phase, effects: imports } : stay;
+        return hasTurnChanges(event.changes) ? { phase, effects: imports } : stay;
       }
 
-    case 'interrupted_reply':
-      if (phase !== 'idle' || !hasChanges(event.changes)) return stay;
+    case 'cli_turn_ended': {
+      if (phase === null) return stay;
+      const noted: TurnEffect = { kind: 'note_cli_turn_end', at: event.at };
+      const imports: TurnEffect[] = hasTurnChanges(event.changes) ? [{ kind: 'import_turns', changes: event.changes }] : [];
+      if (phase === 'idle') return { phase, effects: [noted, ...imports] };
+      // A prompt left showing is over with the turn. Clearing it writes the
+      // conversation, which an import can't carry: the import then waits
+      // for the next idle poll, like any turn's late lines.
+      if (current.pendingToolUseId !== null) return { phase: 'idle', effects: [...finishTurn('hook'), { kind: 'clear_pending' }, noted] };
+      return { phase: 'idle', effects: [...finishTurn('hook'), noted, ...imports] };
+    }
+
+    case 'transcript_written':
+      if (phase !== 'replying' || !hasTurnChanges(event.changes)) return stay;
       return { phase, effects: [{ kind: 'import_turns', changes: event.changes }] };
 
-    case 'stop':
-      if (phase !== 'replying' && phase !== 'awaiting_approval') return stay;
+    case 'interrupted_reply':
+      if (phase !== 'idle' || !hasTurnChanges(event.changes)) return stay;
+      return { phase, effects: [{ kind: 'import_turns', changes: event.changes }] };
+
+    case 'send_cancelled': {
+      if (phase === null) return stay;
+      const record: TurnEffect = { kind: 'record_cancelled', text: event.text, at: event.at, offer: event.offer };
+      // After a stop the turn is over already; only the send is left to settle.
+      if (phase === 'idle') return { phase, effects: [record] };
       return {
         phase: 'idle',
-        effects: [{ kind: 'enter_phase', phase: 'idle' }, { kind: 'clear_pending' }, { kind: 'clear_last_error' }],
+        effects: [
+          { kind: 'restart_turn_watch' },
+          { kind: 'enter_phase', phase: 'idle', endedBy: 'cancelled' },
+          { kind: 'clear_pending' },
+          { kind: 'clear_last_error' },
+          { kind: 'set_pane_activity', value: 'unknown' },
+          record,
+        ],
       };
+    }
 
+    case 'stop':
     case 'manual_resume':
       if (phase !== 'replying' && phase !== 'awaiting_approval') return stay;
-      return {
-        phase: 'idle',
-        effects: [{ kind: 'enter_phase', phase: 'idle' }, { kind: 'clear_pending' }, { kind: 'clear_last_error' }],
-      };
+      return { phase: 'idle', effects: unlockTurn(event.type) };
 
     case 'runtime_left_ready': {
       // No enter_phase: with the CLI not 'ready' there is no turn whatever
       // turnPhase holds, and the next entry into 'ready' starts it over (see
-      // registry.ts lifecycleTransition). Only what the ended turn left
+      // registry/index.ts lifecycleTransition). Only what the ended turn left
       // behind is cleared; a lifecycle error message in lastError is kept.
       const effects: TurnEffect[] = [];
       if (current.pendingToolUseId !== null) effects.push({ kind: 'clear_pending' });
@@ -222,4 +278,9 @@ export function nextTurn(current: TurnState, event: TurnEvent): TurnResult {
       return { phase: 'idle', effects };
     }
   }
+}
+
+/** The transcript brought something: a new turn, or the last one grown. */
+export function hasTurnChanges(changes: TurnChanges): boolean {
+  return changes.newTurns.length > 0 || changes.grownLast !== null;
 }

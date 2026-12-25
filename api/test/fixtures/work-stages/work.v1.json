@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "work": "Maderaojen/tessera-hestia-dev#215",
+  "title": "deploy timeline",
+  "tickets": [{ "id": "01a2065c-5613-7404-aca3-6b264b4c5266", "title": "dev 的上線時間線：哪些已經上線、什麼時候、順序，我現在用的是不是最新的", "quote": "我現在根本不知道誰已經上線，時間續長怎樣", "state": "working", "session": "#89" }],
+  "stages": [
+    { "stage": "change",   "state": "pass",    "host": "quasar", "lane": "fast", "started": 1795413000, "ended": 1795413090 },
+    { "stage": "premerge", "state": "running", "host": "quasar", "lane": "slow", "started": 1795413300, "eta": 1795414020, "parts": 2, "done": 1 },
+    { "stage": "e2e",      "state": "waiting" }
+  ],
+  "deploy": { "state": "pending", "eta": 1795414200 }
+}

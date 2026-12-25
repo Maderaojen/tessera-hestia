@@ -1,27 +1,32 @@
-import { probePath } from '../probe-path.js';
-import type { LaunchProfileSnapshot } from '../types.js';
+import type { AccountCommand } from './types.js';
+import { probePath } from '../programs/probe-path.js';
+import type { LaunchProfileSnapshot } from '../records/types.js';
 import type { ModelTerminal } from './types.js';
 
 /**
  * How to run one of a CLI's own subcommands (e.g. `agy models`) as the
- * account a conversation was launched with: through Janus for a Janus
- * profile, else the profile's executable with the runtime's native
- * environment, and `runtimeEnv` either way (e.g. what turns off the CLI's
- * own update check, ADR 0030). The profile's own launch args are left out;
- * they belong to the interactive CLI. PATH gets what a systemd service lacks (see probePath).
+ * account a conversation was launched with: a source's account through
+ * `account`, its source's command (accounts/registry.ts
+ * snapshotAccountCommand, asked by the caller), else the profile's
+ * executable with the runtime's native environment, and `runtimeEnv`
+ * either way (e.g. what turns off the CLI's own update check, ADR 0030).
+ * The profile's own launch args are left out; they belong to the
+ * interactive CLI. PATH gets what a systemd service lacks (see probePath).
+ * `unsetEnv`: what the caller must keep out of the child's environment.
  */
 export function profileCommand(
   profile: LaunchProfileSnapshot,
   args: string[],
   nativeEnv: Record<string, string> = {},
   runtimeEnv: Readonly<Record<string, string>> = {},
-): { argv: string[]; env: Record<string, string> } | null {
+  account: AccountCommand | null = null,
+): { argv: string[]; env: Record<string, string>; unsetEnv: string[] } | null {
   const PATH = probePath();
-  if (profile.source === 'janus' && profile.delegate.kind === 'janus' && profile.profileName) {
-    return { argv: [profile.delegate.executable, 'run', profile.profileName, ...args], env: { PATH, ...runtimeEnv } };
+  if (profile.source !== 'native' && profile.delegate.kind === profile.source && account && account.argv.length > 0) {
+    return { argv: [...account.argv, ...args], env: { PATH, ...runtimeEnv, ...account.env }, unsetEnv: [...account.unsetEnv] };
   }
   if (profile.source === 'native' && profile.delegate.kind === 'native') {
-    return { argv: [profile.delegate.executable, ...args], env: { PATH, ...runtimeEnv, ...nativeEnv } };
+    return { argv: [profile.delegate.executable, ...args], env: { PATH, ...runtimeEnv, ...nativeEnv }, unsetEnv: [] };
   }
   return null;
 }

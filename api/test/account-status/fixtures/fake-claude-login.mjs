@@ -1,5 +1,5 @@
 // Stand-in for `claude auth login --claudeai` / `claude auth status --json`,
-// with Claude Code 2.1.296's own wording (account-status/claude-login.ts).
+// with Claude Code 2.1.296's own wording (account-readers/claude-login.ts).
 // FAKE_LOGIN_MODE: ok (default) | fail (any well-formed code fails) |
 // nourl (exits at once) | hang (prints nothing). A code starting with
 // "short" is refused the way the CLI refuses one without '#'.

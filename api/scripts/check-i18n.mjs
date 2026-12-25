@@ -8,24 +8,25 @@
 // (bin/hestia, scripts/install.sh and its scripts/install/platform-*.sh) read theirs from scripts/i18n/locales.
 // Run with `npm run i18n:check` (also a test); exits 1 on any problem. Kept
 // inside api/ because the public release is api/ alone (without modules/);
-// the rules match the web app's (web/scripts/check-i18n.mjs).
+// the rules it shares with the web app's check are in i18n-rules.mjs.
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import console from 'node:console';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
+import { files, IDEOGRAPH, KEY_PATTERN, LOCALES, placeholders, stripScriptComments, usesEnglishTermOutsideNames, wordingProblems as textWordingProblems } from './i18n-rules.mjs';
 
-export const LOCALES = ['zh-TW', 'en-US'];
-// area.feature.name, lowerCamel segments; the area is the file's name.
-export const KEY_PATTERN = /^[a-z][a-zA-Z0-9]*(?:\.[a-z][a-zA-Z0-9]*){2,4}$/;
-// Chinese characters, and the full-width punctuation that goes with them
-// (，：（）「」・): code joining text with them shows Chinese punctuation
-// in English too (common.format.* words it per language). The u flag
-// keeps an emoji's surrogate pair from reading as one of them.
-const IDEOGRAPH = /[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\u30fb\uff00-\uffef]/u;
-// Chinese interface text uses 專案／工作階段／對話 (docs/reference/terminology.md);
-// part of a hyphenated command name (tmux kill-session) is a name, not wording.
-const ENGLISH_TERMS = /(?<![-\w])(?:sessions?|projects?|conversations?)\b/i;
+// A text that breaks a wording rule on purpose: { key, rule, reason }. Each
+// must still match, so one left behind after its text changes is reported.
+export const ALLOWED_WORDING = [
+  { key: 'cli.pair.badUrl', rule: 'loopback', reason: 'the only addresses http:// is accepted for, as they are typed' },
+  { key: 'cli.sshAuthorize.sshdUnreachable', rule: 'loopback', reason: 'the address sshd was tried at, for the person fixing sshd' },
+];
+/** The wording rules on the API's text; the hestia command's own output (cli.*) faces tmux, so the tmux rule leaves it alone. */
+export function wordingProblems(messages, allowed = ALLOWED_WORDING, used = new Set(), skip = (rule, key) => rule.id === 'tmux' && key.startsWith('cli.')) {
+  return textWordingProblems(messages, allowed, used, skip);
+}
+
 // Each set of text checked on its own keys: Hestia's, each optional module's
 // (modules/<name>, which the public release leaves out) and the shell
 // scripts'. `locales`: what a person reads, both languages; `prompts`:
@@ -48,80 +49,33 @@ const moduleScope = (base) => ({
 });
 // The shell can't import the translator: scripts/i18n/msg.sh reads the
 // JSON line by line, so each file must be written one key to a line.
-const SHELL = { locales: 'scripts/i18n/locales', prompts: [], registries: {}, shell: ['bin/hestia', 'scripts/install.sh', 'scripts/install/platform-linux.sh', 'scripts/install/platform-darwin.sh', 'scripts/i18n/msg.sh'] };
+// Of the wording rules, the install scripts' text gets the command and
+// backend ones, and the pairing words' tailnet and thisDevice (the end of
+// the install asks about remote control in the app's words,
+// docs/plans/connect-tightening.md 詞彙表): the rest it says in its own
+// words, about logging in to a desktop or Tailscale and the machine it
+// installs on.
+const SHELL = { locales: 'scripts/i18n/locales', prompts: [], registries: {}, wording: ['command', 'backend', 'tailnet', 'thisDevice'], shell: ['bin/hestia', 'scripts/install.sh', 'scripts/install/platform-linux.sh', 'scripts/install/platform-darwin.sh', 'scripts/install/user-tools.sh', 'scripts/i18n/msg.sh'] };
 
 // Chinese in code that isn't text to move: matching what CLIs wrote and
 // older versions stored, and character classes. Each entry must still match
-// a line, so one left behind after its code goes is reported too.
+// a line, so one left behind after its code goes is reported too. A module
+// lists its own beside its text (modules/<name>/i18n/allowed-cjk.json: file
+// relative to the module, match a regular expression's source, reason), so
+// this file, which the public release carries, never names a module's.
 export const ALLOWED_CJK = [
-  { file: 'src/attachments.ts', match: /請看這張圖片：/, reason: 'the prompt older app versions sent with an image; matched in transcripts byte for byte' },
+  { file: 'src/uploads/attachments.ts', match: /請看這張圖片：/, reason: 'the prompt older app versions sent with an image; matched in transcripts byte for byte' },
   { file: 'src/contract/continuity.ts', match: /額度快用完了，接下來會交給另一個LLM接手。/, reason: 'the opening an older version typed for a handoff, still recognized in transcripts' },
   { file: 'src/contract/delegation.ts', match: /你的交付被退回了/, reason: 'recognizes a send-back line in transcripts, also one recorded with its head cut off' },
   { file: 'src/contract/sessions.ts', match: /LEGACY_INTERRUPTED_MARKER = '（已中斷）'/, reason: 'the marker older versions appended to an interrupted reply, stripped when read' },
-  { file: 'src/types.ts', match: /STUCK_HINT_TEXT = /, reason: 'what older records hold in lastError, matched to migrate them' },
+  { file: 'src/records/types.ts', match: /STUCK_HINT_TEXT = /, reason: 'what older records hold in lastError, matched to migrate them' },
+  { file: 'src/contract/textRefs.ts', match: /const SESSION_WORDS = /, reason: 'the words an LLM writes right before a session\'s number in its replies (「工作階段 #28」), matched in text, not text shown' },
   { file: 'src/contract/spawnTitle.ts', match: /const WIDE = /, reason: 'a character class (double-width characters), not text' },
   { file: 'src/contract/spawnTitle.ts', match: /const CLAUSE_END = /, reason: 'a character class (where a clause ends, Chinese punctuation too), not text' },
-  { file: 'src/continuity/segment-backfill.ts', match: /const BRIEF_FILE = /, reason: 'parses a brief\'s file name out of what was typed into a CLI, full-width parentheses around it included' },
-  { file: 'src/continuity/handoff.ts', match: /ctx\.record\('handoff_brief'/, reason: 'the handoff_brief event\'s detail as the records have always held it: the source, then the brief\'s own (Chinese) reason; the app words the reason from briefNoteCode' },
+  { file: 'src/extensions/continuity/segment-backfill.ts', match: /const BRIEF_FILE = /, reason: 'parses a brief\'s file name out of what was typed into a CLI, full-width parentheses around it included' },
+  { file: 'src/extensions/continuity/handoff.ts', match: /ctx\.record\('handoff_brief'/, reason: 'the handoff_brief event\'s detail as the records have always held it: the source, then the brief\'s own (Chinese) reason; the app words the reason from briefNoteCode' },
   { file: 'src/providers/claude-suggestion.ts', match: /const WIDE = /, reason: 'a character class (double-width characters), not text' },
 ];
-
-function files(directory) {
-  if (!existsSync(directory)) return [];
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const name = join(directory, entry.name);
-    return entry.isDirectory() ? files(name) : [name];
-  });
-}
-
-const blank = (text) => text.replace(/[^\n]/g, ' ');
-
-/** TypeScript with its comments blanked out (line numbers kept); strings, templates and regex literals stay. */
-export function stripComments(text) {
-  let out = '';
-  let i = 0;
-  let last = '';
-  while (i < text.length) {
-    const c = text[i];
-    const next = text[i + 1];
-    if (c === '/' && next === '/') {
-      const end = text.indexOf('\n', i);
-      const stop = end === -1 ? text.length : end;
-      out += blank(text.slice(i, stop));
-      i = stop;
-      continue;
-    }
-    if (c === '/' && next === '*') {
-      const end = text.indexOf('*/', i + 2);
-      const stop = end === -1 ? text.length : end + 2;
-      out += blank(text.slice(i, stop));
-      i = stop;
-      continue;
-    }
-    if (c === '\'' || c === '"' || c === '`' || (c === '/' && (!last || /[(,=:[!&|?{};+\-*%<>~^]/.test(last)))) {
-      let j = i + 1;
-      let inClass = false;
-      while (j < text.length) {
-        if (text[j] === '\\') { j += 2; continue; }
-        if (c === '/' && text[j] === '[') inClass = true;
-        else if (c === '/' && text[j] === ']') inClass = false;
-        else if (text[j] === c && !inClass) break;
-        else if (c !== '`' && text[j] === '\n') break;
-        j++;
-      }
-      out += text.slice(i, j + 1);
-      i = j + 1;
-      last = c;
-      continue;
-    }
-    out += c;
-    if (!/\s/.test(c)) last = c;
-    i++;
-  }
-  return out;
-}
-
-const placeholders = (message) => [...message.matchAll(/\{\w+\}/g)].map(([match]) => match).sort().join(',');
 
 function readArea(problems, path, label) {
   const area = path.split('/').at(-1).slice(0, -'.json'.length);
@@ -141,14 +95,35 @@ export function checkI18n(api) {
   const modules = existsSync(join(api, 'modules'))
     ? readdirSync(join(api, 'modules')).filter((name) => statSync(join(api, 'modules', name)).isDirectory()).sort()
     : [];
-  for (const scope of [HESTIA, ...modules.map((name) => moduleScope(`modules/${name}`)), SHELL]) checkScope(api, scope, problems, allowedUsed);
-  ALLOWED_CJK.forEach((entry, index) => {
-    if (!allowedUsed.has(index) && existsSync(join(api, entry.file))) problems.push(`ALLOWED_CJK entry for ${entry.file} matches nothing; remove it`);
+  const wordingUsed = new Set();
+  const allowedCjk = [...ALLOWED_CJK, ...modules.flatMap((name) => moduleAllowedCjk(api, `modules/${name}`, problems))];
+  for (const scope of [HESTIA, ...modules.map((name) => moduleScope(`modules/${name}`)), SHELL]) checkScope(api, scope, problems, allowedUsed, wordingUsed, allowedCjk);
+  ALLOWED_WORDING.forEach((entry, index) => {
+    if (!wordingUsed.has(index)) problems.push(`ALLOWED_WORDING entry for ${entry.key} (${entry.rule}) matches nothing; remove it`);
   });
+  for (const entry of allowedCjk) {
+    if (!allowedUsed.has(entry) && existsSync(join(api, entry.file))) problems.push(`${entry.listedIn ?? 'ALLOWED_CJK'} entry for ${entry.file} matches nothing; remove it`);
+  }
   return problems;
 }
 
-function checkScope(api, scope, problems, allowedUsed) {
+/** A module's own ALLOWED_CJK entries (modules/<name>/i18n/allowed-cjk.json), their files made relative to api/. */
+function moduleAllowedCjk(api, base, problems) {
+  const listedIn = `${base}/i18n/allowed-cjk.json`;
+  if (!existsSync(join(api, listedIn))) return [];
+  let entries;
+  try { entries = JSON.parse(readFileSync(join(api, listedIn), 'utf8')); } catch (error) { problems.push(`${listedIn}: not JSON (${error.message})`); return []; }
+  if (!Array.isArray(entries)) { problems.push(`${listedIn}: not a list`); return []; }
+  return entries.flatMap((entry, index) => {
+    if (!entry || typeof entry.file !== 'string' || typeof entry.match !== 'string' || typeof entry.reason !== 'string' || !entry.reason.trim()) {
+      problems.push(`${listedIn}: entry ${index + 1} needs file, match and reason`);
+      return [];
+    }
+    return [{ file: `${base}/${entry.file}`, match: new RegExp(entry.match), reason: entry.reason, listedIn }];
+  });
+}
+
+function checkScope(api, scope, problems, allowedUsed, wordingUsed = new Set(), allowedCjk = ALLOWED_CJK) {
   const rel = (path) => relative(api, path).replaceAll('\\', '/');
 
   // Interface text: both languages, the same files and keys.
@@ -175,12 +150,16 @@ function checkScope(api, scope, problems, allowedUsed) {
   for (const key of Object.keys(zh)) if (!(key in en)) problems.push(`English is missing: ${key}`);
   for (const key of Object.keys(en)) if (!(key in zh)) problems.push(`Chinese is missing: ${key}`);
   for (const [key, chinese] of Object.entries(zh)) {
-    // Placeholders and command options (--session) are names, not wording.
-    if (ENGLISH_TERMS.test(chinese.replace(/\{\w+\}|--[\w-]+/g, ''))) problems.push(`Chinese uses an English term (專案／工作階段／對話): ${key}`);
+    if (usesEnglishTermOutsideNames(chinese)) problems.push(`Chinese uses an English term (專案／工作階段／對話): ${key}`);
     const english = en[key];
     if (english === undefined) continue;
     if (placeholders(chinese) !== placeholders(english)) problems.push(`Placeholders differ between languages: ${key}`);
     if (IDEOGRAPH.test(english)) problems.push(`English has Chinese characters: ${key}`);
+  }
+
+  if (scope.wording !== false) {
+    const only = scope.wording;
+    problems.push(...wordingProblems(messages, ALLOWED_WORDING, wordingUsed, ...(only ? [(rule) => !only.includes(rule.id)] : [])));
   }
 
   // Prompts: Chinese only, one directory per kind; a key lives in one place.
@@ -214,15 +193,15 @@ function checkScope(api, scope, problems, allowedUsed) {
   const used = new Set();
   const chineseIn = (file, text) => text.split('\n').forEach((line, index) => {
     if (!IDEOGRAPH.test(line)) return;
-    const allowed = ALLOWED_CJK.findIndex((entry) => entry.file === file && entry.match.test(line));
-    if (allowed >= 0) allowedUsed.add(allowed);
-    else problems.push(`${file}:${index + 1}: Chinese in code; move it to a locale or prompt file (or, if it is matched against what a CLI or an older version wrote, to ALLOWED_CJK in scripts/check-i18n.mjs): ${line.trim().slice(0, 80)}`);
+    const allowed = allowedCjk.find((entry) => entry.file === file && entry.match.test(line));
+    if (allowed) allowedUsed.add(allowed);
+    else problems.push(`${file}:${index + 1}: Chinese in code; move it to a locale or prompt file (or, if it is matched against what a CLI or an older version wrote, to ALLOWED_CJK in scripts/check-i18n.mjs, a module's to its i18n/allowed-cjk.json): ${line.trim().slice(0, 80)}`);
   });
   for (const directory of scope.code ?? []) {
     for (const path of files(join(api, directory))) {
       const file = rel(path);
       if (!file.endsWith('.ts') || file.endsWith('.test.ts') || (scope.skip && file.startsWith(scope.skip))) continue;
-      const text = stripComments(readFileSync(path, 'utf8'));
+      const text = stripScriptComments(readFileSync(path, 'utf8'));
       for (const { pattern, known, what } of calls) {
         for (const match of text.matchAll(pattern)) {
           const argument = match[2];

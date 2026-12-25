@@ -1,11 +1,12 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { childEnv } from '../child-env.js';
-import type { AccountLoginProtocol, AccountRef } from './types.js';
+import { childEnv } from '../programs/child-env.js';
+import { runProgram } from '../programs/run-program.js';
+import type { AccountLoginProtocol, AccountRef } from '../account-readers/types.js';
 
 // Logging an account in again from the app (ADR 0028), the way the user
 // would in a terminal: the account's own CLI login command, started the way
-// the account is (`janus run <name> …`, or the bare CLI with the parent's
+// the account is (its source's command, or the bare CLI with the parent's
 // CLAUDE_CONFIG_DIR cleared), over pipes. The CLI prints a sign-in URL and
 // waits for the code the sign-in page shows; the app relays the code to its
 // stdin. The CLI itself exchanges and stores the credentials — Hestia
@@ -29,10 +30,8 @@ const STATUS_TIMEOUT_MS = 15_000;
 const MAX_BUFFER = 64 * 1024;
 
 export type LoginFlowState = 'awaiting_code' | 'verifying';
-export type CodeOutcome = 'succeeded' | 'invalid_code' | 'failed';
-
-export type StartedLogin = { loginId: string; url: string; state: 'awaiting_code'; expectedEmail: string | null };
-export type CodeResult = { state: CodeOutcome; email: string | null; emailMatches: boolean | null };
+export type { AccountLoginOutcome as CodeOutcome, AccountLoginStart as StartedLogin, AccountLoginResult as CodeResult } from '../contract/accountStatus.js';
+import type { AccountLoginStart as StartedLogin, AccountLoginResult as CodeResult } from '../contract/accountStatus.js';
 
 export class LoginError extends Error {
   constructor(readonly code: 'login_in_progress' | 'login_start_failed' | 'login_not_found' | 'login_busy', message: string) {
@@ -67,12 +66,12 @@ export type LoginDeps = {
   verifyTimeoutMs: number;
 };
 
-function runStatusDefault(argv: string[], env: NodeJS.ProcessEnv): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile(argv[0], argv.slice(1), { env, timeout: STATUS_TIMEOUT_MS, maxBuffer: MAX_BUFFER }, (error, stdout) => {
-      resolve(error ? null : stdout);
-    });
-  });
+async function runStatusDefault(argv: string[], env: NodeJS.ProcessEnv): Promise<string | null> {
+  try {
+    return (await runProgram(argv[0]!, argv.slice(1), { env, timeoutMs: STATUS_TIMEOUT_MS, maxBuffer: MAX_BUFFER })).stdout;
+  } catch {
+    return null;
+  }
 }
 
 const defaultDeps: LoginDeps = {

@@ -3,6 +3,7 @@ import { textFromContent } from '../providers/msg.js';
 import { buildTurns, openTail, wholeTurn } from './turns.js';
 import { clipDetail, linesDiff, relativeTo, structuredPatchDiff } from './text.js';
 import { listProcessImages, type RawProcessImage } from './images.js';
+import { omittedDataOf } from '../providers/jsonl.js';
 import type { ProcessEvent, ProcessItemDetail, ProcessTurn, ToolKind } from './types.js';
 
 // Claude Code transcripts (verified 2.1.296, docs/reference/cli-version-
@@ -180,7 +181,11 @@ function resultImages(content: unknown): RawProcessImage[] {
   if (!Array.isArray(content)) return [];
   return content.flatMap((block): RawProcessImage[] => {
     const source = rec(rec(block)?.type === 'image' ? rec(block)?.source : null);
-    const data = source?.type === 'base64' ? str(source.data) : null;
+    if (source?.type !== 'base64') return [];
+    // Left out of the cached transcript: read back when asked for (providers/jsonl.ts).
+    const omitted = omittedDataOf(source);
+    if (omitted) return [{ source: 'result', omitted }];
+    const data = str(source.data);
     return data ? [{ source: 'result', data }] : [];
   });
 }
@@ -203,4 +208,25 @@ function resultText(content: unknown): string {
     if (b?.type === 'image') return '[image]';
     return '';
   }).filter(Boolean).join('\n');
+}
+
+/**
+ * The files the turn's edit tools changed, as their inputs name them
+ * (absolute as Claude Code writes them; a relative one against the
+ * record's cwd). Only edits that succeeded.
+ */
+export function claudeEditedFiles(records: readonly unknown[], turn: ProcessTurn): { file: string; at: string | null }[] {
+  const files: { file: string; at: string | null }[] = [];
+  for (const event of turn.events) {
+    if (event.type !== 'tool' || event.kind !== 'edit' || event.status !== 'ok') continue;
+    const record = rec(records[event.src]);
+    if (!record) continue;
+    const block = contentBlocks(record).find((candidate) => candidate.type === 'tool_use' && candidate.id === event.id);
+    const input = rec(block?.input);
+    const file = str(input?.file_path) ?? str(input?.notebook_path);
+    if (!file) continue;
+    const cwd = str(record.cwd);
+    files.push({ file: file.startsWith('/') || !cwd ? file : `${cwd.replace(/\/$/, '')}/${file}`, at: event.at });
+  }
+  return files;
 }

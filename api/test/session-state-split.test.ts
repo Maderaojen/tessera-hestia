@@ -4,27 +4,27 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LIFECYCLE_TRANSITIONS } from '../src/registry/lifecycle.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { deriveSessionActivity, STUCK_HINT_TEXT, type LegacySessionStatus, type ManagedSession, type PaneActivity, type SessionActivity, type SessionStatus, type TurnPhase } from '../src/types.js';
-import { toPublicManagedSession } from '../src/session-dto.js';
+import { deriveSessionActivity, STUCK_HINT_TEXT, type LegacySessionStatus, type ManagedSession, type PaneActivity, type SessionActivity, type SessionStatus, type TurnPhase } from '../src/records/types.js';
+import { toPublicManagedSession } from '../src/session-dto/index.js';
 
 // Phase 2 of docs/decisions/0007-session-state-machine.md: `status` holds only the CLI
 // lifecycle, the turn phase lives in `turnPhase`.
 
-vi.mock('../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+vi.mock('../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
 }));
 
 let stateDir: string;
-let registry: typeof import('../src/registry.js');
+let registry: typeof import('../src/registry/index.js');
 let turnEffects: typeof import('../src/sync/turnEffects.js');
 
 beforeEach(async () => {
   vi.resetModules();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-state-split-test-'));
   process.env.HESTIA_STATE_DIR = stateDir;
-  registry = await import('../src/registry.js');
+  registry = await import('../src/registry/index.js');
   turnEffects = await import('../src/sync/turnEffects.js');
 });
 
@@ -102,7 +102,7 @@ describe('registry load migrates the pre-split status', () => {
     const migratedRaw = await readFile(path.join(stateDir, 'registry.json'), 'utf-8');
 
     vi.resetModules();
-    registry = await import('../src/registry.js');
+    registry = await import('../src/registry/index.js');
     const second = await loadAll();
 
     expect(second).toEqual(first);
@@ -120,7 +120,7 @@ describe('registry load migrates the pre-split status', () => {
 });
 
 describe('lifecycle transitions', () => {
-  // Every lifecycle write in registry.ts, driven through its real path.
+  // Every lifecycle write in registry/index.ts, driven through its real path.
   // Records each move so the test can also show which table rows it used.
   async function drive(warn: ReturnType<typeof vi.spyOn>) {
     const seen: [SessionStatus, SessionStatus][] = [];
@@ -170,15 +170,16 @@ describe('lifecycle transitions', () => {
     const switched = await step(() => registry.commitPendingClear(id, 's1'));
     expect(switched).toMatchObject({ status: 'ready', activeConversationId: first, turnPhase: 'idle' });
 
-    // ready → dead (reconcile) → launching → dead (resume rolled back) →
-    // launching → ready (resume commit)
-    const reconcileDead = async () => (await registry.markDeadUnlessRunning(new Set()))[0];
+    // ready → dead (reconcile) → launching → dead (a continue whose tmux
+    // couldn't be opened again) → launching → ready (the continue commits)
+    const reconcileDead = async () => (await registry.markTmuxGone(new Set([registry.tmuxNameFor(id)])))[0];
     await stale(id);
     await step(reconcileDead);
-    await step(() => registry.beginPendingResume(id, { attemptId: 'r1', conversationId: first, startedAt: t }));
-    await step(() => registry.rollbackPendingResume(id, 'r1', 'failed'));
-    await step(() => registry.beginPendingResume(id, { attemptId: 'r2', conversationId: first, startedAt: t }));
-    const resumed = await step(() => registry.commitPendingResume(id, 'r2'));
+    await step(() => registry.beginConversationSwitch(id, { ...clear('r1', first), previousStatus: 'dead', targetConversationId: first }));
+    await step(() => registry.failPendingClear(id, 'r1', 'failed', { exited: false, tmuxMissing: true }));
+    await step(() => registry.beginConversationSwitch(id, { ...clear('r2', first), previousStatus: 'dead', targetConversationId: first }));
+    await registry.beginPendingClearLaunch(id, 'r2');
+    const resumed = await step(() => registry.commitPendingClear(id, 'r2'));
     expect(resumed.turnPhase).toBe('idle');
 
     // ready → launching → dead (tmux gone mid-clear); dead → launching → idle
@@ -220,10 +221,13 @@ describe('lifecycle transitions', () => {
   it('logs an unexpected transition and still applies it', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { id } = await registry.createSession('/p', 'proj-1');
-    // idle → ready with no launch claim: no real path does this.
+    // A status the table doesn't know (a hand-edited or future record):
+    // every move between the four known ones is some path's now (dead →
+    // ready: registry.reviveFound).
+    await registry.updateSession(id, { status: 'stopped' as never });
     const updated = await registry.commitConversationLaunch(id, { provider: 'codex', providerSessionId: null, providerLaunchedAt: 't', launchProfile: null });
     expect(updated).toMatchObject({ status: 'ready', turnPhase: 'idle' });
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('idle → ready'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('stopped → ready'));
   });
 
   it('restores the previous turn phase when a launch over a running CLI rolls back', async () => {
@@ -242,7 +246,7 @@ describe('runtime_left_ready', () => {
     const { id } = await registry.createSession('/p', 'proj-1');
     const prompt = { kind: 'tool_permission' as const, toolUseId: 't1', toolName: 'Bash', input: {}, detectedAt: 'x' };
     await registry.updateSession(id, { status: 'ready', turnPhase: 'awaiting_approval', pendingInteraction: prompt, stuckSince: 'T', paneActivity: 'busy' });
-    const [died] = await registry.markDeadUnlessRunning(new Set());
+    const [died] = await registry.markTmuxGone(new Set([registry.tmuxNameFor(id)]));
     const cleared = await turnEffects.applyRuntimeLeftReady(died!);
     expect(cleared).toMatchObject({ status: 'dead', pendingInteraction: null, stuckSince: null, lastError: null, paneActivity: 'unknown' });
 
@@ -308,12 +312,12 @@ describe('turnPhase write sites', () => {
     // enter_phase: the only change of phase.
     'sync/turnEffects.ts': ['applyTurnEffects'],
     // The reset/restore on a lifecycle move, the load migration, a new session.
-    'registry.ts': ['createSession'],
+    'registry/index.ts': ['createSession', 'createAdoptedSession'],
     'registry/lifecycle.ts': ['lifecycleTransition'],
     'registry/migrations.ts': ['splitLegacyStatus', 'migrateTurnPhase'],
     // The field itself, and the public projection (a read).
-    'types.ts': ['SessionCore'],
-    'session-dto.ts': ['toSessionDto'],
+    'records/types.ts': ['SessionCore'],
+    'session-dto/index.ts': ['toSessionDto'],
     // The DTO's declaration in the shared contract.
     'contract/sessions.ts': ['SessionDto'],
   };

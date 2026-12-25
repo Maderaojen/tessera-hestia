@@ -92,8 +92,8 @@ describe('the delegating LLM reviewing a delivery', () => {
     expect(sentTo('p1')).toEqual([DELEGATION_MESSAGES.parent('review', id, reportFile)]);
     const report = world.parentReports.get(reportFile)!;
     expect(report).toContain('## 請你審查');
-    expect(report).toContain(`hestia delegate review ${id} --pass`);
-    expect(report).toContain(`hestia delegate review ${id} --send-back --feedback-file`);
+    expect(report).toContain(`hestia agent review ${id} --pass`);
+    expect(report).toContain(`hestia agent review ${id} --send-back --feedback-file`);
     expect(report).toContain('- added --json');
   });
 
@@ -106,7 +106,7 @@ describe('the delegating LLM reviewing a delivery', () => {
     expect(result.delegation.reports.at(-1)).toMatchObject({ kind: 'review', by: 'parent', verdict: 'pass', text: 'Tests pass.' });
     // The request to review, never typed in, is moot.
     expect(result.delegation.outbox).toEqual([]);
-    expect(world.notices.at(-1)).toEqual({ id, body: 'LLM 審過，待你驗收' });
+    expect(world.notices.at(-1)).toEqual({ id, body: 'LLM 已審查通過，等你驗收' });
     // Then only the user's verdict.
     expect(await engine.review(id, { verdict: 'pass' }, parent)).toMatchObject({ ok: false, code: 'delegation_state' });
     expect(await engine.accept(id)).toMatchObject({ ok: true, delegation: { state: 'accepted' } });
@@ -130,7 +130,7 @@ describe('the delegating LLM reviewing a delivery', () => {
     expect(feedback).toContain('交付被退回（第 2 輪）');
     expect(feedback).toContain('發起的 LLM');
     expect(feedback).toContain('The flag is missing from --help.');
-    expect(feedback).toContain('hestia delegate done --report-file /work/hestia-delegate-ab12cd34/api/.hestia/delegations/ab12cd34/report.md');
+    expect(feedback).toContain('hestia agent done --report-file /work/hestia-delegate-ab12cd34/api/.hestia/delegations/ab12cd34/report.md');
     // Read back, then gone from the outbox.
     later(world, 4_000);
     await engine.advance();
@@ -144,7 +144,7 @@ describe('the delegating LLM reviewing a delivery', () => {
     await engine.setSettings({ preferences: { notify: 'all' } });
     const id = await reviewing(engine);
     await engine.review(id, { verdict: 'send_back', feedback: 'Add a test.' }, parent);
-    expect(world.notices.at(-1)).toEqual({ id, body: '發起的 LLM 退回了（第 2 輪）：Add a test.' });
+    expect(world.notices.at(-1)).toEqual({ id, body: '發起的 LLM 已退回（第 2 輪）：Add a test.' });
   });
 
   it('counts only the LLM\'s send-backs against maxReviewRounds, then goes to the user', async () => {
@@ -155,7 +155,7 @@ describe('the delegating LLM reviewing a delivery', () => {
     // Used up: delivered straight to the user, saying why.
     const again = await engine.deliver(id, { fromSessionId: 'child-1', report: 'fixed' });
     expect(again).toMatchObject({ ok: true, delegation: { state: 'delivered', stateReason: 'review_rounds' } });
-    expect(world.notices.at(-1)?.body).toBe('已交付，LLM 退回的次數已用完，等你驗收');
+    expect(world.notices.at(-1)?.body).toBe('已交付；LLM 退回次數已用完，等你驗收');
     // The user's own send-back doesn't count, and isn't limited.
     await engine.review(id, { verdict: 'send_back', feedback: 'One more thing.' }, user);
     expect((await engine.get(id))).toMatchObject({ state: 'working', round: 3 });
@@ -229,7 +229,7 @@ describe('the delegating LLM reviewing a delivery', () => {
     await engine.advance();
     const held = world.notices.filter((n) => n.body.includes('額度上限'));
     expect(held).toHaveLength(1);
-    expect(held[0]!.body).toMatch(/^發起的對話已達額度上限，要等 .+ 重置後才會審；你也可以直接驗收或退回$/);
+    expect(held[0]!.body).toMatch(/^發起的對話已達額度上限，.+ 重置後才會審查；你也可以直接驗收或退回$/);
     expect(await engine.get(id)).toMatchObject({ state: 'reviewing' });
     // Sent back and delivered again: a new review, told again.
     await engine.review(id, { verdict: 'send_back', feedback: 'More.' }, user);
@@ -333,8 +333,8 @@ describe('cleaning up the worktree', () => {
     expect(removed.ok && removed.delegation.workspace.branchDeletedAt).toBeUndefined();
     expect(world.removals).toEqual([{ worktree: '/work/hestia-delegate-ab12cd34', deleteBranch: false }]);
     expect(removed.ok && removed.delegation.reports.at(-1)?.text).toContain('移除了 worktree');
-    // Again, without the branch: nothing left to do.
-    expect(await engine.cleanup(id, {})).toMatchObject({ ok: false, code: 'invalid_request' });
+    // Again, without the branch: nothing left to do — made already (ADR 0123).
+    expect(await engine.cleanup(id, {})).toMatchObject({ ok: true, already: true });
     const branch = await engine.cleanup(id, { deleteBranch: true });
     // The worktree went already: nothing more to close.
     expect(world.closed).toEqual([]);

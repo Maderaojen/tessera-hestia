@@ -1,11 +1,13 @@
 import { createHmac } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parsePublicKey } from '../../src/ssh-access/authorizedKeys.js';
-import { checkAuthorizeRequest, macMatches, parseSshAuthorizeArgs, sshAuthorize, type SshAuthorizeDeps } from '../../src/cli/sshAuthorize.js';
-import { parseSshAuthorizeLink, sshAuthorizeMacInput, type SshAuthorizeLink } from '../../src/contract/sshAuthorize.js';
+import { parseSshAuthorizeArgs, sshAuthorize, type SshAuthorizeDeps } from '../../src/cli/sshAuthorize.js';
+import { checkAuthorizeRequest, macMatches } from '../../src/ssh-access/authorize.js';
+import { sshAuthorizeMacInput, type SshAuthorizeLink } from '../../src/contract/sshAuthorize.js';
+import { parseConnectLink } from '../../src/contract/connect.js';
 
 // The whole command in a temporary HOME: its own ~/.ssh, its own host keys,
 // no sshd (the banner is given) and no app (the test posts to the
@@ -31,6 +33,19 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
+/** A ~/.ssh and authorized_keys as sshd wants them (0700, 0600), whatever the
+ * host's umask: with umask 0002 (Debian/Ubuntu) a plain writeFileSync makes the
+ * file 0664, which the command rightly refuses (host-platform caveat
+ * linux.umask.group-writable). */
+function writeKeyFile(content: string): void {
+  const dir = path.join(home, '.ssh');
+  mkdirSync(dir, { mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const file = path.join(dir, 'authorized_keys');
+  writeFileSync(file, content, { mode: 0o600 });
+  chmodSync(file, 0o600);
+}
+
 function harness(overrides: Partial<SshAuthorizeDeps> = {}): Harness {
   const out: string[] = [];
   const hostKeyDir = path.join(home, 'etc-ssh');
@@ -47,6 +62,7 @@ function harness(overrides: Partial<SshAuthorizeDeps> = {}): Harness {
     home,
     files,
     hestiaPort: 4792,
+    forwardPort: () => 14792,
     commandName: 'hestia-dev',
     scheme: 'hestia-dev',
     remoteLoginSetting: false,
@@ -61,8 +77,9 @@ function harness(overrides: Partial<SshAuthorizeDeps> = {}): Harness {
       markAsked(question);
     }),
     banner: async () => ({ kind: 'banner', text: 'SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13' }),
-    tailscaleStatus: async () => ({ Self: { DNSName: 'box.tail1.ts.net.', TailscaleIPs: ['100.64.0.1', 'fd7a::1'] } }),
+    tailscaleStatus: async () => ({ backendState: 'Running', version: '1.104.1', dnsName: 'box.tail1.ts.net', ipv4: ['100.64.0.1'], ipv6: ['fd7a::1'], certDomains: [] }),
     localAddresses: () => ['box'],
+    outsideAddress: async () => null,
     issuePairingCode: async () => 'PAIRCODE',
     onInterrupt: (cleanup) => {
       interrupt = cleanup;
@@ -82,12 +99,14 @@ function harness(overrides: Partial<SshAuthorizeDeps> = {}): Harness {
 
 /** The link the command printed, once it has. */
 async function printedLink(h: Harness): Promise<SshAuthorizeLink> {
-  for (let i = 0; i < 200; i++) {
-    const line = h.out.join('\n').split('\n').find((each) => each.includes('hestia-dev://ssh-authorize?'));
-    if (line) return parseSshAuthorizeLink(line.slice(line.indexOf('hestia-dev://')))!;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error(`no link printed:\n${h.out.join('\n')}`);
+  const line = await vi.waitFor(() => {
+    const found = h.out.join('\n').split('\n').find((each) => each.includes('HESTIA/ssh-authorize?'));
+    if (!found) throw new Error(`no link printed:\n${h.out.join('\n')}`);
+    return found;
+  }, { timeout: 2_000, interval: 10 });
+  // The scan text: never a hestia:// link.
+  expect(h.out.join('\n')).not.toContain('://ssh-authorize');
+  return parseConnectLink(line.slice(line.indexOf('HESTIA/')))!.ssh!;
 }
 
 function post(link: SshAuthorizeLink, body: unknown): Promise<{ status: number; json: Record<string, unknown> }> {
@@ -112,19 +131,23 @@ describe('hestia ssh-authorize', () => {
     const h = harness();
     const run = sshAuthorize([], h.deps);
     const link = await printedLink(h);
-    expect(link).toMatchObject({ username: 'jen', addresses: ['box.tail1.ts.net', '100.64.0.1'], sshPort: 22, commandName: 'hestia-dev', hestiaPort: 4792 });
+    // The SSH listener's port too: a new app forwards there, an older one to hestiaPort.
+    expect(link).toMatchObject({ username: 'jen', addresses: ['box', 'box.tail1.ts.net', '100.64.0.1'], sshPort: 22, commandName: 'hestia-dev', hestiaPort: 4792, forwardPort: 14792 });
     expect(link.hostKeyFingerprints).toEqual([parsePublicKey(HOST_KEY)!.fingerprint]);
     // While waiting: one line, the one-time key, forwarding only to the listener.
     const waiting = h.file();
-    expect(waiting).toMatch(new RegExp(`^restrict,port-forwarding,permitopen="127\\.0\\.0\\.1:${link.listenerPort}",expiry-time="\\d{12}Z" ssh-ed25519 \\S+ hestia-authorize-\\S+\\n$`));
+    expect(waiting).toMatch(new RegExp(`^restrict,port-forwarding,command="\\/usr\\/bin\\/false",permitlisten="127\\.0\\.0\\.1:1",permitopen="127\\.0\\.0\\.1:${link.listenerPort}",expiry-time="\\d{12}Z" ssh-ed25519 \\S+ hestia-authorize-\\S+\\n$`));
 
     const response = post(link, signed(link));
-    expect(await h.asked).toContain('4792');
-    expect(h.out.join('\n')).toContain(parsePublicKey(PHONE)!.fingerprint);
+    // The device by its name, one question; no fingerprint to compare.
+    expect(await h.asked).toContain('按 y 允許');
+    expect(h.out.join('\n')).toContain('「hestia-iPhone」想連到這台主機的 Hestia');
+    expect(h.out.join('\n')).not.toContain('指紋');
     h.answer(true);
-    expect(await response).toEqual({ status: 200, json: { ok: true, result: 'added', pairingCode: 'PAIRCODE', port: 4792, name: 'hestia-dev' } });
+    expect(await response).toEqual({ status: 200, json: { ok: true, result: 'added', pairingCode: 'PAIRCODE', port: 4792, forwardPort: 14792, name: 'hestia-dev' } });
     expect(await run).toEqual({ exitCode: 0, pairingCode: 'PAIRCODE' });
-    expect(h.file()).toBe(`restrict,port-forwarding,permitopen="127.0.0.1:4792" ${PHONE.split(' ').slice(0, 2).join(' ')} hestia-iPhone\n`);
+    // Both ports until the device has shown it forwards to the listener (forwardMove.ts).
+    expect(h.file()).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitlisten="127.0.0.1:1",permitopen="127.0.0.1:4792",permitopen="127.0.0.1:14792" ${PHONE.split(' ').slice(0, 2).join(' ')} hestia-iPhone\n`);
   });
 
   it('turns away a wrong mac and keeps waiting for the right one', async () => {
@@ -185,8 +208,7 @@ describe('hestia ssh-authorize', () => {
 
   it('N writes nothing, and the one-time line still goes', async () => {
     const h = harness();
-    mkdirSync(path.join(home, '.ssh'), { mode: 0o700 });
-    writeFileSync(path.join(home, '.ssh', 'authorized_keys'), '# mine\n');
+    writeKeyFile('# mine\n');
     const run = sshAuthorize([], h.deps);
     const link = await printedLink(h);
     const response = post(link, signed(link));
@@ -240,7 +262,6 @@ describe('hestia ssh-authorize', () => {
     const response = post(link, signed(link));
     await h.asked;
     // ~/.ssh turns loose between the start and the write: the write stops.
-    const { chmodSync } = await import('node:fs');
     chmodSync(path.join(home, '.ssh', 'authorized_keys'), 0o666);
     h.answer(true);
     expect(await response).toEqual({ status: 500, json: { ok: false, code: 'write_failed' } });
@@ -252,9 +273,8 @@ describe('hestia ssh-authorize', () => {
 
   it('merges the port into a line Hestia wrote for the other install', async () => {
     const h = harness();
-    mkdirSync(path.join(home, '.ssh'), { mode: 0o700 });
-    const existing = `restrict,port-forwarding,permitopen="127.0.0.1:4791" ${PHONE}\n`;
-    writeFileSync(path.join(home, '.ssh', 'authorized_keys'), existing);
+    const existing = `restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4791" ${PHONE}\n`;
+    writeKeyFile(existing);
     const run = sshAuthorize([], h.deps);
     const link = await printedLink(h);
     const response = post(link, signed(link));
@@ -262,13 +282,12 @@ describe('hestia ssh-authorize', () => {
     h.answer(true);
     expect((await response).json.result).toBe('merged');
     await run;
-    expect(h.file()).toBe(`restrict,port-forwarding,permitopen="127.0.0.1:4791",permitopen="127.0.0.1:4792" ${PHONE}\n`);
+    expect(h.file()).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4791",permitlisten="127.0.0.1:1",permitopen="127.0.0.1:4792",permitopen="127.0.0.1:14792" ${PHONE}\n`);
   });
 
   it('a key already allowed without restrictions is left alone', async () => {
     const h = harness();
-    mkdirSync(path.join(home, '.ssh'), { mode: 0o700 });
-    writeFileSync(path.join(home, '.ssh', 'authorized_keys'), `${PHONE}\n`);
+    writeKeyFile(`${PHONE}\n`);
     const run = sshAuthorize([], h.deps);
     const link = await printedLink(h);
     const response = post(link, signed(link));
@@ -306,7 +325,6 @@ describe('hestia ssh-authorize', () => {
     expect((await sshAuthorize([], dropbear.deps)).exitCode).toBe(1);
     mkdirSync(path.join(home, '.ssh'), { mode: 0o700 });
     writeFileSync(path.join(home, '.ssh', 'authorized_keys'), '', { mode: 0o666 });
-    const { chmodSync } = await import('node:fs');
     chmodSync(path.join(home, '.ssh', 'authorized_keys'), 0o666);
     const loose = harness();
     expect((await sshAuthorize([], loose.deps)).exitCode).toBe(1);
@@ -325,8 +343,16 @@ describe('hestia ssh-authorize', () => {
   it('--public-key writes the same restricted line without a QR code', async () => {
     const h = harness({ interactive: false });
     expect(await sshAuthorize(['--public-key', PHONE], h.deps)).toEqual({ exitCode: 0, pairingCode: null });
-    expect(h.file()).toBe(`restrict,port-forwarding,permitopen="127.0.0.1:4792" ${PHONE}\n`);
+    expect(h.file()).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitlisten="127.0.0.1:1",permitopen="127.0.0.1:4792",permitopen="127.0.0.1:14792" ${PHONE}\n`);
     expect((await sshAuthorize(['--public-key', 'ssh-dss AAAA'], h.deps)).exitCode).toBe(1);
+  });
+
+  it('--public-key for an sshd not known to read permitlisten leaves it out (an older one would refuse the whole line)', async () => {
+    for (const banner of [{ kind: 'banner', text: 'SSH-2.0-OpenSSH_7.7' }, { kind: 'refused' }] as const) {
+      const h = harness({ interactive: false, banner: async () => banner });
+      expect((await sshAuthorize(['--public-key', PHONE], h.deps)).exitCode).toBe(0);
+      expect(h.file()).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4792",permitopen="127.0.0.1:14792" ${PHONE}\n`);
+    }
   });
 
   it('reads its options', () => {

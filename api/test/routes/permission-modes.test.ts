@@ -5,14 +5,14 @@ import express from 'express';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { jsonFileStore } from '@maderaojen/json-file-store';
-import * as auth from '../../src/auth.js';
+import * as auth from '../../src/auth/index.js';
 import { decodePermissionModeState, emptyPermissionModeState, resolveLaunchMode, capForLlm, effectiveMode } from '../../src/permission-modes/policy.js';
 import { createPermissionModeService, type PermissionModeService } from '../../src/permission-modes/service.js';
 import { refreshCodexSandbox, refreshCodexSandboxIfStale } from '../../src/permission-modes/codex-sandbox.js';
 import { __setCodexSandboxForTests, codexSandboxState } from '../../src/runtimes/codex-sandbox-state.js';
 
-vi.mock('../../src/registry.js', () => ({ getSession: vi.fn(), listSessions: vi.fn(async () => []) }));
-const registry = await import('../../src/registry.js');
+vi.mock('../../src/registry/index.js', () => ({ getSession: vi.fn(), listSessions: vi.fn(async () => []) }));
+const registry = await import('../../src/registry/index.js');
 const { permissionModeSettingsRouter, sessionPermissionModesRouter } = await import('../../src/routes/permission-modes.js');
 
 // Launch permission modes:

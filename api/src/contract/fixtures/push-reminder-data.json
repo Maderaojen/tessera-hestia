@@ -1,0 +1,80 @@
+{
+  "about": "The FCM data a reminder reaches the app with (contract/push.ts RelayReminderData) and how every reader reads it. Checked by push-relay/src/index.spec.ts (what the relay sends), web/src/native/reminderData.spec.ts (the page, and the header in the native sources), web/android/app/src/test/java/com/maderaotech/hestia/NoticeReminderTest.java and web/ios/App/NotificationServiceTests/NoticeFetchTests.swift. `reads` null: not a reminder.",
+  "header": "x-hestia-notice-key",
+  "sent": {
+    "reminder": { "v": 1, "id": "n_abc-123", "kind": "approval", "hostId": "lab-1", "collapse": "c0ffee" },
+    "data": { "notice": "n_abc-123", "kind": "approval", "host": "lab-1", "collapse": "c0ffee" }
+  },
+  "cases": [
+    {
+      "name": "the relay's data",
+      "data": { "notice": "n_abc-123", "kind": "approval", "host": "lab-1", "collapse": "c0ffee" },
+      "reads": { "notice": "n_abc-123", "kind": "approval", "host": "lab-1", "collapse": "c0ffee" }
+    },
+    {
+      "name": "a subscription made without a host id: an empty host",
+      "data": { "notice": "n1", "kind": "finished", "host": "", "collapse": "c1" },
+      "reads": { "notice": "n1", "kind": "finished", "host": null, "collapse": "c1" }
+    },
+    {
+      "name": "no host at all",
+      "data": { "notice": "n1", "kind": "stalled", "collapse": "c1" },
+      "reads": { "notice": "n1", "kind": "stalled", "host": null, "collapse": "c1" }
+    },
+    {
+      "name": "a kind this app doesn't know reads as attention",
+      "data": { "notice": "n1", "kind": "brand_new", "host": "lab", "collapse": "c1" },
+      "reads": { "notice": "n1", "kind": "attention", "host": "lab", "collapse": "c1" }
+    },
+    {
+      "name": "no kind reads as attention",
+      "data": { "notice": "n1", "host": "lab", "collapse": "c1" },
+      "reads": { "notice": "n1", "kind": "attention", "host": "lab", "collapse": "c1" }
+    },
+    {
+      "name": "no collapse key: the notice id",
+      "data": { "notice": "n1", "kind": "limit", "host": "lab" },
+      "reads": { "notice": "n1", "kind": "limit", "host": "lab", "collapse": "n1" }
+    },
+    {
+      "name": "a collapse key that isn't URL-safe: the notice id",
+      "data": { "notice": "n1", "kind": "limit", "host": "lab", "collapse": "a/b" },
+      "reads": { "notice": "n1", "kind": "limit", "host": "lab", "collapse": "n1" }
+    },
+    {
+      "name": "a notification with its own text is no reminder",
+      "data": { "url": "/session/s1?host=lab", "tag": "s1:reply" },
+      "reads": null
+    },
+    {
+      "name": "an id that would leave the path",
+      "data": { "notice": "../../auth", "kind": "approval", "host": "lab", "collapse": "c" },
+      "reads": null
+    },
+    {
+      "name": "an empty id",
+      "data": { "notice": "", "kind": "approval", "host": "lab", "collapse": "c" },
+      "reads": null
+    },
+    {
+      "name": "an id over 64 characters",
+      "data": { "notice": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "kind": "approval", "host": "lab", "collapse": "c" },
+      "reads": null
+    },
+    {
+      "name": "a non-ASCII id",
+      "data": { "notice": "ｎ1", "kind": "approval", "host": "lab", "collapse": "c" },
+      "reads": null
+    },
+    {
+      "name": "a host id with a slash: not a reminder, nothing fetched from the wrong place",
+      "data": { "notice": "n1", "kind": "approval", "host": "lab/1", "collapse": "c" },
+      "reads": null
+    },
+    {
+      "name": "a host id with a space",
+      "data": { "notice": "n1", "kind": "approval", "host": "lab 1", "collapse": "c" },
+      "reads": null
+    }
+  ]
+}

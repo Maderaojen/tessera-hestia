@@ -1,6 +1,6 @@
 import { Router, type Request } from 'express';
 import type { UsageQuery } from '../contract/usage-analytics.js';
-import { sendError } from '../routes/errors.js';
+import { sendError } from '../http/errors.js';
 import { validateUsageQuery, type UsageAnalyticsService } from './service.js';
 import { usageAnalytics } from './wiring.js';
 

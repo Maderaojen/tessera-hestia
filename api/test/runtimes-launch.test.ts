@@ -1,18 +1,27 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { __setCodexSandboxForTests } from '../src/runtimes/codex-sandbox-state.js';
 import { claudeCodeRuntime } from '../src/runtimes/claude-code.js';
+import { launchSettingsFile } from '../src/runtimes/launch-settings-file.js';
 import { codexCliRuntime } from '../src/runtimes/codex-cli.js';
 import { agyRuntime } from '../src/runtimes/agy.js';
-import { geminiCliRuntime } from '../src/runtimes/gemini-cli.js';
 import {
-  buildLaunchCommand, permissionModeRefusal, runtimeLaunchEnv, snapshotLaunchProfile, supportedPermissionModes, unavailablePermissionModes, usablePermissionModes,
+  buildLaunchCommand as build, permissionModeRefusal, runtimeLaunchEnv, snapshotLaunchProfile, supportedPermissionModes, unavailablePermissionModes, usablePermissionModes,
 } from '../src/runtimes/launch.js';
 import { AGY_UPDATE_CHECK_OFF_ENV } from '../src/runtimes/agy-models.js';
-import { profileCommand } from '../src/runtimes/model-switch.js';
+import { profileCommand as subcommand } from '../src/runtimes/model-switch.js';
 import { recordedRuntime, recordedRuntimeId } from '../src/runtimes/resolve.js';
-import type { ConversationSegment, LaunchProfileSnapshot, ManagedSession } from '../src/types.js';
+import type { ConversationSegment, LaunchProfileSnapshot, ManagedSession } from '../src/records/types.js';
+import { heavyRunSessionEnv } from '../src/host-load/tessera-queue.js';
 
 const SID = 'a13782f4-715f-4abc-9233-2207319a1234';
+
+// A source's account runs through the command its source gives; these
+// snapshots' is what Janus's gives (extensions/janus/source.ts, tested
+// there end to end): `<janus> run <name>`, nothing else set.
+const sourceCommand = (profile: LaunchProfileSnapshot) => (profile.source === 'native' || !profile.profileName
+  ? null : { argv: [profile.delegate.executable, 'run', profile.profileName], env: {}, unsetEnv: [] });
+const buildLaunchCommand = (...[driver, profile, cwd, intent]: Parameters<typeof build>) => build(driver, profile, cwd, intent, sourceCommand(profile));
+const profileCommand = (...[profile, args, nativeEnv, runtimeEnv]: Parameters<typeof subcommand>) => subcommand(profile, args, nativeEnv, runtimeEnv, sourceCommand(profile));
 
 const nativeCodex: LaunchProfileSnapshot = {
   id: 'native:codex', provider: 'codex', runtimeId: 'codex-cli', source: 'native',
@@ -50,9 +59,14 @@ describe('buildLaunchCommand', () => {
     expect(buildLaunchCommand(codexCliRuntime, janusCodex, '/p', { kind: 'fresh' })?.argv).toEqual(['/opt/janus', 'run', 'work', '-c', 'check_for_update_on_startup=false', '--no-daemon']);
   });
 
-  it('rejects an unsafe Janus profile name or mismatched delegate', () => {
-    expect(buildLaunchCommand(codexCliRuntime, { ...janusCodex, profileName: '--help' }, '/p', { kind: 'fresh' })).toBeNull();
+  it("rejects a source's account its source can't run, or with a mismatched delegate", () => {
+    expect(build(codexCliRuntime, janusCodex, '/p', { kind: 'fresh' }, null)).toBeNull();
     expect(buildLaunchCommand(codexCliRuntime, { ...janusCodex, delegate: { kind: 'native', executable: 'codex' } }, '/p', { kind: 'fresh' })).toBeNull();
+  });
+
+  it("sets what the source's command sets and keeps out what it unsets", () => {
+    expect(build(codexCliRuntime, janusCodex, '/p', { kind: 'fresh' }, { argv: ['/x/run-as', 'work'], env: { A: '1' }, unsetEnv: ['B'] })?.argv)
+      .toEqual(['env', '-u', 'B', 'A=1', '/x/run-as', 'work', '-c', 'check_for_update_on_startup=false', '--no-daemon']);
   });
 
   it('refuses a profile that belongs to a different runtime or provider', () => {
@@ -116,16 +130,14 @@ describe('buildLaunchCommand', () => {
     expect(buildLaunchCommand(codexCliRuntime, nativeCodex, 'wt', { kind: 'fork', fromProviderSessionId: SID })).toBeNull();
   });
 
-  it('has no fork for Agy or the legacy Gemini CLI', () => {
+  it('has no fork for Agy', () => {
     const agyProfile: LaunchProfileSnapshot = { ...nativeCodex, id: 'native:agy', provider: 'gemini', runtimeId: 'agy', delegate: { kind: 'native', executable: 'agy' } };
     expect(buildLaunchCommand(agyRuntime, agyProfile, '/wt', { kind: 'fork', fromProviderSessionId: SID })).toBeNull();
-    const geminiProfile: LaunchProfileSnapshot = { ...nativeCodex, id: 'native:gemini', provider: 'gemini', runtimeId: 'gemini-cli', delegate: { kind: 'native', executable: 'gemini' } };
-    expect(buildLaunchCommand(geminiCliRuntime, geminiProfile, '/wt', { kind: 'fork', fromProviderSessionId: SID })).toBeNull();
   });
 
   it('has no resume for a runtime that does not support one', () => {
-    const geminiProfile: LaunchProfileSnapshot = { ...nativeCodex, id: 'native:gemini', provider: 'gemini', runtimeId: 'gemini-cli', delegate: { kind: 'native', executable: 'gemini' } };
-    expect(buildLaunchCommand(geminiCliRuntime, geminiProfile, '/p', { kind: 'resume', providerSessionId: SID })).toBeNull();
+    const agyProfile: LaunchProfileSnapshot = { ...nativeCodex, id: 'native:agy', provider: 'gemini', runtimeId: 'agy', delegate: { kind: 'native', executable: 'agy' } };
+    expect(buildLaunchCommand({ ...agyRuntime, buildResume: undefined }, agyProfile, '/p', { kind: 'resume', providerSessionId: SID })).toBeNull();
   });
 });
 
@@ -142,7 +154,7 @@ describe('snapshotLaunchProfile', () => {
   it('keeps Janus-resolved paths and the canonical Janus executable', () => {
     const snapshot = snapshotLaunchProfile(codexCliRuntime, {
       id: 'janus:x', provider: 'codex', runtimeId: 'codex-cli', label: 'codex · work', source: 'janus', profileName: 'work',
-      home: '/j/home', conversationRoot: '/j/home/sessions', janusExecutable: '/opt/janus',
+      home: '/j/home', conversationRoot: '/j/home/sessions', executable: '/opt/janus',
     });
     expect(snapshot).toEqual({
       id: 'janus:x', provider: 'codex', runtimeId: 'codex-cli', source: 'janus', profileName: 'work',
@@ -175,7 +187,8 @@ describe('recordedRuntime', () => {
 describe('launch permission modes (ADR 0027)', () => {
   // Codex's auto needs its sandbox; the matrix assumes one that works.
   beforeEach(() => __setCodexSandboxForTests(true));
-  const CLAUDE_YOLO = ['--permission-mode', 'bypassPermissions', '--settings', '{"skipDangerousModePermissionPrompt":true}'];
+  // Its settings go by file (launch-settings-file.ts): the same content, the same file.
+  const CLAUDE_YOLO = ['--permission-mode', 'bypassPermissions', '--settings', launchSettingsFile('{"skipDangerousModePermissionPrompt":true}')!];
   const plainClaude: LaunchProfileSnapshot = { ...nativeClaude, args: [] };
   const janusClaude: LaunchProfileSnapshot = { ...janusCodex, id: 'janus:c', provider: 'claude', runtimeId: 'claude-code' };
   const agyProfile: LaunchProfileSnapshot = {
@@ -223,7 +236,6 @@ describe('launch permission modes (ADR 0027)', () => {
     expect(argv(agyRuntime, mode(agyProfile, 'auto'), fresh)).toBeNull();
     expect(permissionModeRefusal(agyRuntime, mode(agyProfile, 'auto'))).toBe('permission_mode_unsupported');
     expect(supportedPermissionModes(agyRuntime)).toEqual(['cli_default', 'yolo']);
-    expect(supportedPermissionModes(geminiCliRuntime)).toEqual(['cli_default']);
     expect(supportedPermissionModes(claudeCodeRuntime)).toEqual(['cli_default', 'auto', 'yolo']);
   });
 
@@ -316,14 +328,42 @@ describe('the CLI\'s own update check is off on every launch (ADR 0030)', () => 
     expect(argv(agyRuntime, janusAgy, intents[0]!)).toEqual(['env', 'AGY_CLI_DISABLE_AUTO_UPDATE=true', '/opt/janus', 'run', 'work']);
   });
 
-  it('the legacy Gemini CLI declares nothing (未處理)', () => {
-    expect(geminiCliRuntime.updateCheckOff).toBeUndefined();
-  });
-
   it('a CLI subcommand run as the profile (`agy models`, a processor) carries the same environment, native and Janus', () => {
     const env = AGY_UPDATE_CHECK_OFF_ENV;
     expect(profileCommand(agyProfile, ['models'], {}, env)?.env).toMatchObject({ AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
     expect(profileCommand(janusAgy, ['models'], {}, env)).toMatchObject({ argv: ['/opt/janus', 'run', 'work', 'models'], env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } });
     expect(runtimeLaunchEnv(claudeCodeRuntime)).toEqual({ CLAUDE_CODE_DISABLE_AGENT_VIEW: '1', DISABLE_AUTOUPDATER: '1' });
+  });
+});
+
+describe('every CLI a session launches names it to heavy-run (HEAVY_RUN_SESSION)', () => {
+  const agyProfile: LaunchProfileSnapshot = { ...nativeCodex, id: 'native:agy', provider: 'gemini', runtimeId: 'agy', home: undefined, delegate: { kind: 'native', executable: 'agy' } };
+  const janusClaude: LaunchProfileSnapshot = { ...janusCodex, id: 'janus:c', provider: 'claude', runtimeId: 'claude-code' };
+  // The `env NAME=value …` words before the program.
+  const envOf = (argv: string[] | undefined) => {
+    if (argv?.[0] !== 'env') return {};
+    const words = argv.slice(1);
+    return Object.fromEntries(words.slice(0, words.findIndex((word) => !/^[A-Z_][A-Z0-9_]*=/.test(word))).map((word) => word.split(/=(.*)/s).slice(0, 2)));
+  };
+  const launched = (driver: Parameters<typeof build>[0], profile: LaunchProfileSnapshot, intent: Parameters<typeof build>[3]) =>
+    envOf(build(driver, profile, '/p', intent, sourceCommand(profile), heavyRunSessionEnv(driver.runtimeId, 'sess-1'))?.argv).HEAVY_RUN_SESSION;
+
+  it.each([
+    ['claude-code', claudeCodeRuntime, nativeClaude],
+    ['claude-code', claudeCodeRuntime, janusClaude],
+    ['codex-cli', codexCliRuntime, nativeCodex],
+    ['codex-cli', codexCliRuntime, janusCodex],
+    ['agy', agyRuntime, agyProfile],
+  ] as const)('%s (%#): a fresh launch carries <cli>:<session id>', (cli, driver, profile) => {
+    expect(launched(driver, profile, { kind: 'fresh' })).toBe(`${cli}:sess-1`);
+  });
+
+  it('resumes and forks carry it too', () => {
+    expect(launched(claudeCodeRuntime, nativeClaude, { kind: 'resume', providerSessionId: SID })).toBe('claude-code:sess-1');
+    expect(launched(codexCliRuntime, nativeCodex, { kind: 'fork', fromProviderSessionId: SID })).toBe('codex-cli:sess-1');
+  });
+
+  it('is left out without a session (a launch outside one)', () => {
+    expect(envOf(build(codexCliRuntime, nativeCodex, '/p', { kind: 'fresh' })?.argv).HEAVY_RUN_SESSION).toBeUndefined();
   });
 });

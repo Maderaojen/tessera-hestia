@@ -1,19 +1,18 @@
-import type { LaunchOption } from './meta.js';
-import type { ModelCatalog } from './models.js';
+import type { AssistModelCatalog, AssistProfilesResponse } from './assist.js';
 import type { Provider, RuntimeId } from './runtimes.js';
 
 // Conversation recaps: for each
 // conversation of a session, a short list of what the user asked for, each
 // with how far it got. Kept up to date in the background by a cheap model
 // on an account the user picked; the statuses the user set are never
-// overwritten. Needs the `recap` capability (meta.ts).
+// overwritten. Needs the `recap` capability, which the recap module
+// (src/extensions/recap/) adds while it is loaded.
+
+export const RECAP_CAPABILITIES = ['recap'] as const;
+export type RecapCapability = (typeof RECAP_CAPABILITIES)[number];
 
 export const RECAP_STATUSES = ['implemented', 'accepted', 'planned', 'not_implemented', 'uncertain'] as const;
 export type RecapStatus = (typeof RECAP_STATUSES)[number];
-
-export function isRecapStatus(value: unknown): value is RecapStatus {
-  return typeof value === 'string' && (RECAP_STATUSES as readonly string[]).includes(value);
-}
 
 /**
  * Why the last run for a conversation (or every run, for a pause) failed.
@@ -30,6 +29,19 @@ export const RECAP_ERROR_CODES = [
   'invalid_output', 'run_failed', 'run_timeout', 'account_limited', 'model_rejected', 'profile_unavailable', 'runner_unavailable',
 ] as const;
 export type RecapErrorCode = (typeof RECAP_ERROR_CODES)[number];
+
+/**
+ * The recap routes' own error codes, as an optional module's
+ * (contract/errors.ts): they are off (asking for one), the conversation
+ * can't have one (no provider), no such item. A client without the
+ * feature shows `message`.
+ */
+export const RECAP_REQUEST_ERROR_CODES = ['recap_disabled', 'recap_unavailable', 'recap_item_not_found'] as const;
+export type RecapRequestErrorCode = (typeof RECAP_REQUEST_ERROR_CODES)[number];
+
+export function isRecapRequestErrorCode(value: unknown): value is RecapRequestErrorCode {
+  return typeof value === 'string' && (RECAP_REQUEST_ERROR_CODES as readonly string[]).includes(value);
+}
 
 /** One thing the user asked for. */
 export type ConversationRecapItem = {
@@ -63,7 +75,13 @@ export type ConversationRecapSettings = {
   backfillOld: boolean;
 };
 
-export type ConversationRecapPauseCode = 'profile_unavailable' | 'model_rejected' | 'account_limited';
+/** The run errors that stop every run, not just one conversation's (ConversationRecapPause). */
+export const RECAP_PAUSE_CODES = ['profile_unavailable', 'model_rejected', 'account_limited'] as const satisfies readonly RecapErrorCode[];
+export type ConversationRecapPauseCode = (typeof RECAP_PAUSE_CODES)[number];
+
+export function isRecapPauseCode(value: unknown): value is ConversationRecapPauseCode {
+  return typeof value === 'string' && (RECAP_PAUSE_CODES as readonly string[]).includes(value);
+}
 
 /**
  * Every run stopped. profile_unavailable and model_rejected stay until the
@@ -82,11 +100,11 @@ export type ConversationRecapSettingsResponse = ConversationRecapSettings & {
   queue: { running: null | { sessionId: string; conversationId: string }; waiting: number };
 };
 
-/** GET /recap/profiles: the accounts a recap can run on (Codex and Claude Code only). */
-export type ConversationRecapProfilesResponse = { profiles: LaunchOption[] };
+/** GET /recap/profiles: the AI-assist accounts (GET /assist/profiles' answer), kept for older clients. */
+export type ConversationRecapProfilesResponse = AssistProfilesResponse;
 
-/** GET /recap/models: GET /sessions/:id/models' answer for one account, without `current`. */
-export type ConversationRecapModelCatalog = Omit<ModelCatalog, 'current'>;
+/** GET /recap/models: the AI-assist account's models (GET /assist/models' answer), kept for older clients. */
+export type ConversationRecapModelCatalog = AssistModelCatalog;
 
 export const CONVERSATION_RECAP_STATES = [
   'disabled', 'unavailable', 'empty', 'not_created', 'waiting', 'queued', 'running', 'up_to_date', 'behind', 'failed', 'paused',

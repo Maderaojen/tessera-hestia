@@ -1,0 +1,55 @@
+{
+ "cli": "claude",
+ "version": "2.1.322",
+ "captured": "2026-11-11",
+ "note": "claude -p --model haiku --settings <hooks that save stdin>; one stop hook blocks once",
+ "inputs": [
+  {
+   "session_id": "2e50e3c4-0fc5-4894-ad68-4541b951ea4c",
+   "transcript_path": "/Users/someone/.claude/projects/-tmp-run/2e50e3c4-0fc5-4894-ad68-4541b951ea4c.jsonl",
+   "cwd": "/Users/someone/run",
+   "prompt_id": "2f00cfd9-40b4-4b5c-8cf1-3dda24b17bec",
+   "permission_mode": "default",
+   "hook_event_name": "UserPromptSubmit",
+   "prompt": "<redacted prompt>"
+  },
+  {
+   "session_id": "2e50e3c4-0fc5-4894-ad68-4541b951ea4c",
+   "transcript_path": "/Users/someone/.claude/projects/-tmp-run/2e50e3c4-0fc5-4894-ad68-4541b951ea4c.jsonl",
+   "cwd": "/Users/someone/run",
+   "prompt_id": "2f00cfd9-40b4-4b5c-8cf1-3dda24b17bec",
+   "permission_mode": "default",
+   "effort": {
+    "level": "medium"
+   },
+   "hook_event_name": "Stop",
+   "stop_hook_active": false,
+   "last_assistant_message": "Understood. I'm ready to help, and I'll keep replies short and in Traditional Chinese as your global instructions ask.",
+   "background_tasks": [],
+   "session_crons": []
+  },
+  {
+   "session_id": "2e50e3c4-0fc5-4894-ad68-4541b951ea4c",
+   "transcript_path": "/Users/someone/.claude/projects/-tmp-run/2e50e3c4-0fc5-4894-ad68-4541b951ea4c.jsonl",
+   "cwd": "/Users/someone/run",
+   "prompt_id": "2f00cfd9-40b4-4b5c-8cf1-3dda24b17bec",
+   "permission_mode": "default",
+   "effort": {
+    "level": "medium"
+   },
+   "hook_event_name": "Stop",
+   "stop_hook_active": true,
+   "last_assistant_message": "Ready to help.\n\nDONE",
+   "background_tasks": [],
+   "session_crons": []
+  },
+  {
+   "session_id": "2e50e3c4-0fc5-4894-ad68-4541b951ea4c",
+   "transcript_path": "/Users/someone/.claude/projects/-tmp-run/2e50e3c4-0fc5-4894-ad68-4541b951ea4c.jsonl",
+   "cwd": "/Users/someone/run",
+   "prompt_id": "2f00cfd9-40b4-4b5c-8cf1-3dda24b17bec",
+   "hook_event_name": "SessionEnd",
+   "reason": "other"
+  }
+ ]
+}

@@ -10,8 +10,11 @@ export type LaunchGuard = {
   unknownSince: string | null;
   // The user was told about the screen (once, until it clears).
   noticeAt: string | null;
-  // The CLI's update menu was answered "Skip" on the user's behalf.
-  updateSkippedAt: string | null;
+  // The launch screen answered on the user's behalf (launch-guard/
+  // policy.ts: Skip in an update menu), and when. Absent from records
+  // before it, which kept only `updateSkippedAt` (read as the update's).
+  answered?: { kind: string; at: string } | null;
+  updateSkippedAt?: string | null;
   // Times the CLI was started again, same profile, same tmux (at most
   // MAX_RELAUNCHES automatically).
   relaunches: number;
@@ -22,5 +25,5 @@ export type LaunchGuard = {
 export const MAX_RELAUNCHES = 1;
 
 export function newLaunchGuard(): LaunchGuard {
-  return { unknownSince: null, noticeAt: null, updateSkippedAt: null, relaunches: 0, tail: null };
+  return { unknownSince: null, noticeAt: null, answered: null, relaunches: 0, tail: null };
 }

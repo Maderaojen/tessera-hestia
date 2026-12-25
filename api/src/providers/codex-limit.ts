@@ -1,4 +1,4 @@
-import { zonedTimeToUtc } from '../account-status/reset-time.js';
+import { zonedTimeToUtc } from '../account-readers/reset-time.js';
 import type { LimitHit } from '../contract/continuity.js';
 
 // How Codex CLI records stopping on a usage limit. Verified against the

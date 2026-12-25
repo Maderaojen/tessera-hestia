@@ -19,14 +19,14 @@ function incomingFile(stream: PassThrough): Express.Multer.File {
   return { stream, fieldname: 'file', originalname: 'x.txt', encoding: '7bit', mimetype: 'text/plain', size: 0, destination: '', filename: '', path: '', buffer: Buffer.alloc(0) };
 }
 let root: string;
-let storage: typeof import('../src/upload-storage.js');
+let storage: typeof import('../src/uploads/storage.js');
 beforeEach(async () => {
   vi.resetModules();
   root = await mkdtemp(path.join(os.tmpdir(), 'hestia-storage-'));
   vi.stubEnv('HESTIA_STATE_DIR', root);
   vi.stubEnv('HESTIA_UPLOAD_TOTAL_BYTES', '16');
   vi.stubEnv('HESTIA_UPLOAD_CONCURRENCY', '1');
-  storage = await import('../src/upload-storage.js');
+  storage = await import('../src/uploads/storage.js');
 });
 afterEach(async () => { failure.removal = false; vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); });
 

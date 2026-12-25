@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { reconcileDialogueArchive } from '../src/dialogue-reconciliation.js';
+import { reconcileDialogueArchive } from '../src/sync/dialogue-reconciliation.js';
 
 const args = process.argv.slice(2);
 const sourceIndex = args.indexOf('--source');

@@ -1,3 +1,4 @@
+import type { QuotaReading } from '../spawn/ports.js';
 import type { ErrorCode } from '../contract/errors.js';
 import type { Fork, ForkMemory, ForkMemoryReason } from '../contract/fork.js';
 import { forkDefaultTitle } from '../contract/spawnTitle.js';
@@ -11,13 +12,17 @@ export { forkStatus } from '../contract/fork.js';
 /**
  * Native fork only for the same profile (the same account and folders the
  * conversation was recorded under), a runtime that forks, and a
- * conversation that can be forked; a brief otherwise (決策 3).
+ * conversation that can be forked; a brief otherwise (決策 3). `fresh`
+ * (a new conversation asked for, the ledger's 分出去) is a brief whatever
+ * the CLI could do: no reason to show, it is what was asked.
  */
 export function chooseMemory(input: {
   parentProfileId: string | null;
   profileId: string;
   forkBlocked: 'runtime_unsupported' | 'conversation_unforkable' | null;
+  fresh?: boolean;
 }): { memory: ForkMemory; reason: ForkMemoryReason | null } {
+  if (input.fresh) return { memory: 'brief', reason: null };
   if (input.parentProfileId !== input.profileId) return { memory: 'brief', reason: 'other_profile' };
   if (input.forkBlocked) return { memory: 'brief', reason: input.forkBlocked };
   return { memory: 'native', reason: null };
@@ -31,8 +36,6 @@ export function forkTitle(input: { title?: string; instruction: string | null; p
 // The account's quota under this many percent asks the user to confirm
 // first (as the user's own delegation does with the default floor).
 export const FORK_MIN_REMAINING_PERCENT = 20;
-
-export type QuotaReading = { remainingPercent: number | null; limitedUntil: string | null };
 
 export type ForkRefusal = { ok: false; status: 400 | 403 | 404 | 409; code: ErrorCode; message: string; params?: Record<string, string> };
 

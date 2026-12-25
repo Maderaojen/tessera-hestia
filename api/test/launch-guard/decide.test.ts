@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { MISSING_GIVE_UP_MS } from '../../src/contract/send-stages.js';
 import { newLaunchGuard, type LaunchGuard } from '../../src/contract/launch-guard.js';
 import {
-  afterExit, beforeFirstMessage, confirmFirstDelivery, FIRST_DELIVERY_GIVE_UP_MS, FIRST_TURN_WATCH_MS, MISSING_GIVE_UP_MS,
-  UNKNOWN_NOTICE_MS, UPDATE_SETTLE_MS, watchFirstTurn, type ScreenReading,
+  afterExit, beforeFirstMessage, confirmFirstDelivery, FIRST_DELIVERY_GIVE_UP_MS, FIRST_TURN_WATCH_MS,
+  UNKNOWN_NOTICE_MS, ANSWER_SETTLE_MS, watchFirstTurn, type ScreenReading,
 } from '../../src/launch-guard/decide.js';
 
 // The launch guard's decisions (ADR 0030), shared by a handoff's briefing
@@ -19,7 +20,7 @@ describe('beforeFirstMessage', () => {
   it('sends only into the input box (or for a runtime with no reading, as before)', () => {
     expect(beforeFirstMessage(screen('input_ready'), newLaunchGuard(), T0).decision).toEqual({ do: 'send' });
     expect(beforeFirstMessage(screen('unverified'), newLaunchGuard(), T0).decision).toEqual({ do: 'send' });
-    for (const kind of ['unknown', 'startup_prompt', 'cli_updated'] as const) {
+    for (const kind of ['unknown', 'workspace_trust', 'cli_updated'] as const) {
       expect(beforeFirstMessage(screen(kind), newLaunchGuard(), T0).decision, kind).toEqual({ do: 'wait' });
     }
     // A screen that couldn't be read is not a go-ahead either.
@@ -28,15 +29,29 @@ describe('beforeFirstMessage', () => {
 
   it('the incident: Codex\'s update menu is never typed into; Skip is chosen once instead', () => {
     const first = beforeFirstMessage(update(), newLaunchGuard(), T0);
-    expect(first.decision).toEqual({ do: 'skip_update' });
-    expect(first.guard.updateSkippedAt).toBe(T0.toISOString());
+    expect(first.decision).toEqual({ do: 'answer', kind: 'update_prompt', choice: 'skip' });
+    expect(first.guard.answered).toEqual({ kind: 'update_prompt', at: T0.toISOString() });
     // Still there a moment later: wait for the redraw…
-    const soon = beforeFirstMessage(update(), first.guard, at(UPDATE_SETTLE_MS - 1));
+    const soon = beforeFirstMessage(update(), first.guard, at(ANSWER_SETTLE_MS - 1));
     expect(soon.decision).toEqual({ do: 'wait' });
     // …then hand it to the user, once.
-    const late = beforeFirstMessage(update(), first.guard, at(UPDATE_SETTLE_MS + 1));
-    expect(late.decision).toEqual({ do: 'notice', about: 'update_prompt', tail: 'update_prompt tail' });
-    expect(beforeFirstMessage(update(), late.guard, at(UPDATE_SETTLE_MS + 5_000)).decision).toEqual({ do: 'wait' });
+    const late = beforeFirstMessage(update(), first.guard, at(ANSWER_SETTLE_MS + 1));
+    expect(late.decision).toEqual({ do: 'notice', about: 'answered_still', kind: 'update_prompt', tail: 'update_prompt tail' });
+    expect(beforeFirstMessage(update(), late.guard, at(ANSWER_SETTLE_MS + 5_000)).decision).toEqual({ do: 'wait' });
+  });
+
+  it('reads a record from before `answered`: its update was skipped already', () => {
+    const legacy = { ...newLaunchGuard(), answered: undefined, updateSkippedAt: T0.toISOString() };
+    expect(beforeFirstMessage(update(), legacy, at(ANSWER_SETTLE_MS - 1)).decision).toEqual({ do: 'wait' });
+    expect(beforeFirstMessage(update(), legacy, at(ANSWER_SETTLE_MS + 1)).decision).toMatchObject({ do: 'notice', about: 'answered_still' });
+  });
+
+  it('tells the user at once about a screen that is theirs (sign-in, first-run setup, …), once', () => {
+    for (const kind of ['sign_in', 'first_run_setup', 'folder_choice', 'resume_conflict'] as const) {
+      const first = beforeFirstMessage(screen(kind, { id: `codex.${kind}`, selected: null, options: [] }), newLaunchGuard(), T0);
+      expect(first.decision, kind).toEqual({ do: 'notice', about: 'needs_user', kind, tail: `${kind} tail` });
+      expect(beforeFirstMessage(screen(kind), first.guard, at(1_000)).decision, kind).toEqual({ do: 'wait' });
+    }
   });
 
   it('waits on an unknown screen, and tells the user once after a while, with the pane\'s tail', () => {

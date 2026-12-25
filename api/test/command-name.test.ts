@@ -41,19 +41,19 @@ describe('the commands in the prompts', () => {
   it('are hestia by default', async () => {
     const { delegation: d, fork: f } = await briefs(undefined);
     const text = d.formatDelegationAddendum({ delegation, reportFile: '/w/report.md' });
-    expect(text).toContain('`hestia delegate done --report-file /w/report.md`');
-    expect(text).toContain('`hestia delegate status`');
-    expect(f.formatForkAddendum(fork as never)).toContain('`hestia conversation show --upstream`');
+    expect(text).toContain('`hestia agent done --report-file /w/report.md`');
+    expect(text).toContain('`hestia agent status`');
+    expect(f.formatForkAddendum(fork as never)).toContain('`hestia agent read --upstream`');
   });
 
   it('follow HESTIA_COMMAND_NAME, so a dev backend’s LLM runs hestia-dev', async () => {
     const { delegation: d, fork: f } = await briefs('hestia-dev');
     const text = d.formatDelegationAddendum({ delegation, reportFile: '/w/report.md' });
-    expect(text).toContain('`hestia-dev delegate done --report-file /w/report.md`');
-    expect(text).toContain('`hestia-dev delegate done --blocked');
+    expect(text).toContain('`hestia-dev agent done --report-file /w/report.md`');
+    expect(text).toContain('`hestia-dev agent done --blocked');
     expect(text).not.toMatch(/`hestia delegate/);
     expect(d.formatDelegatorAddendum([{ id: 'ab12cd34', title: 't', state: 'working', profileLabel: null, workspace: delegation.workspace }] as never))
-      .toContain('`hestia-dev delegate status [<id>]`');
-    expect(f.formatForkAddendum(fork as never)).toContain('`hestia-dev conversation show --upstream`');
+      .toContain('`hestia-dev agent status [<id>]`');
+    expect(f.formatForkAddendum(fork as never)).toContain('`hestia-dev agent read --upstream`');
   });
 });

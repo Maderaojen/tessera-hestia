@@ -1,0 +1,13 @@
+{
+  "imports": [],
+  "text": [
+    {"file":"contract/meta.ts","rule":"extension-name","name":"janus","reason":"Contract v1's LaunchOptionCatalog.janus, kept for apps older than accountDiscovery; goes in contract v2."},
+    {"file":"contract/providers.ts","rule":"extension-name","name":"janus","reason":"Contract v1's ProviderCatalog.janus, kept for apps older than multiAccount; goes in contract v2."},
+    {"file":"contract/runtimes.ts","rule":"extension-name","name":"janus","reason":"Contract v1's runtime capability janus, kept for apps older than account_homes; goes in contract v2."},
+    {"file":"routes/meta.ts","rule":"extension-name","name":"janus","reason":"Sends contract v1's runtime capability janus next to account_homes; goes in contract v2."},
+    {"file":"routes/launch-profiles.ts","rule":"extension-name","name":"janus","reason":"Sends contract v1's LaunchOptionCatalog.janus, derived from accountDiscovery; goes in contract v2."},
+    {"file":"extensions/provider-management/service.ts","rule":"extension-name","name":"janus","reason":"Sends contract v1's ProviderCatalog.janus, derived from multiAccount; goes in contract v2."},
+    {"file":"env/schema.ts","rule":"extension-name","name":"janus","reason":"HESTIA_JANUS_BIN's summary: the environment variables have one list (env/schema.ts)."},
+    {"file":"config.ts","rule":"extension-name","name":"janus","reason":"A comment on the Tessera family's shared data root, which Janus resolves the same way."}
+  ]
+}

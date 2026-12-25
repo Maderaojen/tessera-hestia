@@ -1,14 +1,15 @@
 import { Router, type Request, type Response } from 'express';
-import * as registry from '../registry.js';
+import * as registry from '../registry/index.js';
 import { itemDetailFor, itemImagesFor, itemsFor, lookupTurnProcess, type TurnProcessLookup, type TurnSelector } from '../process/service.js';
-import type { ConversationSegment, ManagedSession } from '../types.js';
+import type { ConversationSegment, ManagedSession } from '../records/types.js';
 import { turnGitChanges } from '../process/git.js';
 import { itemsOf } from '../process/classify.js';
 import { claudeItemDetail, claudeItemImages } from '../process/claude.js';
 import { codexItemDetail, codexItemImages } from '../process/codex.js';
 import { loadProcessImage, ProcessImageError, type RawProcessImage } from '../process/images.js';
 import { readSubagentProcess } from '../process/subagents.js';
-import { sendError } from './errors.js';
+import { sendError } from '../http/errors.js';
+import { requireSession } from './session-request.js';
 import { requireLogin } from './login-guard.js';
 
 // A turn's process beyond the brief in the conversation's detail: its
@@ -58,11 +59,8 @@ async function resolve(req: Request, res: Response): Promise<{ session: ManagedS
     sendError(res, 400, 'invalid_request', 'turn index must be a positive number or "open"');
     return null;
   }
-  const session = await registry.getSession(String(req.params.id));
-  if (!session) {
-    sendError(res, 404, 'not_found', 'not found');
-    return null;
-  }
+  const session = await requireSession(res, req.params.id);
+  if (!session) return null;
   const conversation = await registry.getConversation(session.id, String(req.params.conversationId));
   if (!conversation) {
     sendError(res, 404, 'conversation_not_found', 'conversation not found');
@@ -130,11 +128,8 @@ turnProcessRouter.get('/:id/conversations/:conversationId/turns/:index/git', req
     sendError(res, 400, 'invalid_request', 'turn index must be a positive number');
     return;
   }
-  const session = await registry.getSession(String(req.params.id));
-  if (!session) {
-    sendError(res, 404, 'not_found', 'not found');
-    return;
-  }
+  const session = await requireSession(res, req.params.id);
+  if (!session) return;
   const conversation = await registry.getConversation(session.id, String(req.params.conversationId));
   if (!conversation) {
     sendError(res, 404, 'conversation_not_found', 'conversation not found');
@@ -161,11 +156,8 @@ async function subagentTurn(req: Request, res: Response) {
     sendError(res, 400, 'invalid_request', 'invalid subagent or turn');
     return null;
   }
-  const session = await registry.getSession(String(req.params.id));
-  if (!session) {
-    sendError(res, 404, 'not_found', 'not found');
-    return null;
-  }
+  const session = await requireSession(res, req.params.id);
+  if (!session) return null;
   const process = await readSubagentProcess(session, agentId);
   if (!process) {
     sendError(res, 404, 'subagent_not_found', 'subagent not found');

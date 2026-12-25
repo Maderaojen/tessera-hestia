@@ -1,0 +1,4 @@
+{
+  "claude": { "fixtures": "2.1.353" },
+  "codex": { "fixtures": "0.171.0" }
+}

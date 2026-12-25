@@ -1,4 +1,4 @@
-import { parseResetText } from '../../account-status/reset-time.js';
+import { parseResetText } from '../../account-readers/reset-time.js';
 import type { ProcessorOutcome, ProcessorParse } from '../../contract/processor.js';
 
 // What a finished CLI run means: the raw answer, or why there is none.

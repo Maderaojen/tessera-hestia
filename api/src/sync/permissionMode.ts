@@ -1,5 +1,5 @@
-import * as registry from '../registry.js';
-import { deriveSessionActivity, type ActualPermissionModeState, type ManagedSession } from '../types.js';
+import * as registry from '../registry/index.js';
+import { deriveSessionActivity, type ActualPermissionModeState, type ManagedSession } from '../records/types.js';
 import { resolvedBinding } from './binding.js';
 
 // The permission mode the running CLI is actually in, for the chat header

@@ -482,6 +482,64 @@ describe('claudeAdapter.parseTurns — interrupted replies', () => {
   });
 });
 
+// Captured from Claude Code 2.1.310 in a throwaway tmux (160 wide; the
+// working folder shortened). Its footer no longer says "esc to interrupt"
+// while it works: only the spinner line above the input box does, a glyph,
+// a word ending in "…", then the elapsed time.
+describe('claudeAdapter busy reading (captured from Claude Code 2.1.310)', () => {
+  const rule = '─'.repeat(160);
+  const box = [rule, '❯ ', rule, '  [user@host] /tmp/probe', '  ⏵⏵ auto mode on (shift+tab to cycle)'];
+  const runningTool = [
+    '  ⎿  $ time python3 /tmp/probe/count_primes.py (8s)',
+    '     (ctrl+b ctrl+b (twice) to run in background)',
+    '',
+    '✳ Doing… (15s · ↓ 937 tokens)',
+    '  ⎿  Tip: Run /install-slack-app to use Claude in Slack',
+    '',
+    ...box,
+  ].join('\n');
+  const longRun = runningTool.replace('✳ Doing… (15s · ↓ 937 tokens)', '✢ Doing… (1m 4s · ↓ 937 tokens)');
+  const thinking = [
+    '⏺ Sleeping for 40 seconds',
+    '  ⎿  $ sleep 40',
+    '',
+    '✳ Zesting… (6s · ↓ 82 tokens · thinking)',
+    '',
+    ...box,
+  ].join('\n');
+  const done = [
+    '⏺ done',
+    '',
+    '✻ Worked for 3s · done 上午9:13',
+    '',
+    ...box,
+  ].join('\n');
+  // The turn is over; background agents it started are still going.
+  const waitingOnAgents = [
+    '⏺ 兩邊都還在跑。',
+    '',
+    '✻ Waiting for 2 background agents to finish',
+    '',
+    ...box,
+  ].join('\n');
+  // A reply that happens to quote a spinner line, far above the input box.
+  const quoted = ['⏺ It showed:', '  ✳ Doing… (15s · ↓ 937 tokens)', '', 'and then finished.', '', '✻ Worked for 3s · done 上午9:13', '', ...box].join('\n');
+
+  it('reads the spinner as busy while a tool runs or the model thinks', () => {
+    expect(claudeAdapter.paneShowsBusy?.(runningTool)).toBe(true);
+    expect(claudeAdapter.paneShowsBusy?.(longRun)).toBe(true);
+    expect(claudeAdapter.paneShowsBusy?.(thinking)).toBe(true);
+    expect(claudeAdapter.paneShowsIdle?.(runningTool)).toBe(false);
+  });
+
+  it('reads a finished turn as idle', () => {
+    for (const pane of [done, waitingOnAgents, quoted]) {
+      expect(claudeAdapter.paneShowsBusy?.(pane)).toBe(false);
+      expect(claudeAdapter.paneShowsIdle?.(pane)).toBe(true);
+    }
+  });
+});
+
 describe('claudeAdapter pane reading (captured from Claude Code 2.1.281)', () => {
   const prompt = [
     '● Bash(touch probe-file.txt)',
@@ -654,5 +712,19 @@ describe('claudeAdapter.followContinuation', () => {
     await writeFile(fileOf(A), jsonlOf([record(A), ...filler, marker(A, B)]), 'utf-8');
     await writeFile(fileOf(B), jsonlOf([record(B)]), 'utf-8');
     expect(await claudeAdapter.followContinuation?.(fileOf(A))).toEqual({ file: fileOf(B), providerSessionId: B });
+  });
+});
+
+describe('claudeAdapter.parseCompactions', () => {
+  it('each compact summary record: when, and the text the model goes on from', async () => {
+    const file = path.join(dir, 'compacted.jsonl');
+    await writeFile(file, jsonlOf([
+      { type: 'user', uuid: 'u1', timestamp: '2026-11-24T12:00:00.000Z', message: { role: 'user', content: 'hello' } },
+      { type: 'system', subtype: 'compact_boundary', uuid: 'b1', timestamp: '2026-11-24T12:45:53.000Z' },
+      { type: 'user', uuid: 'c1', isCompactSummary: true, timestamp: '2026-11-24T12:45:53.502Z', message: { role: 'user', content: [{ type: 'text', text: 'This session is being continued from a previous conversation.\nSummary: kept' }] } },
+    ]));
+    expect(await claudeAdapter.parseCompactions!(file)).toEqual([
+      { id: 'c1', at: '2026-11-24T12:45:53.502Z', summary: 'This session is being continued from a previous conversation.\nSummary: kept' },
+    ]);
   });
 });

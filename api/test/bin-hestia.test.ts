@@ -69,6 +69,19 @@ describe('bin/hestia', () => {
     expect(runIn({ LC_ALL: 'C', LANG: 'en_US.UTF-8' }, 'pair').stderr).toContain('no settings at');
   });
 
+  it('runs with the settings already in the environment when a built release has no .env (a deploy tool\'s command wrapper)', () => {
+    const result = runIn({ HESTIA_STATE_DIR: path.join(tmp, 'state'), HESTIA_NODE_BIN: fakeNode }, 'pair');
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe(`ran ${fakeNode} ${api}/bin/../dist/src/cli/main.js pair`);
+  });
+
+  it('a .env of its own wins over the environment; a broken link still says so', async () => {
+    await symlink(path.join(tmp, 'gone', '.env'), path.join(api, '.env'));
+    const result = runIn({ HESTIA_STATE_DIR: path.join(tmp, 'state'), HESTIA_NODE_BIN: fakeNode }, 'pair');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('不見了');
+  });
+
   it('names the missing file when the settings link leads nowhere', async () => {
     await symlink(path.join(tmp, 'gone', '.env'), path.join(api, '.env'));
     const result = run('pair');

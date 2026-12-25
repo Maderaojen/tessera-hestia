@@ -2,10 +2,12 @@ import { Router, type Response } from 'express';
 import { z } from 'zod';
 import type { ForkEngine, ForkResult } from '../fork/engine.js';
 import { fork as defaultEngine } from '../fork/wiring.js';
-import { sendError } from './errors.js';
-import { refreshSpawnState } from '../services/spawn-closable.js';
+import { sendError } from '../http/errors.js';
+import { parseRequest } from '../http/parse.js';
+import { refreshSpawnState } from '../spawn/wiring.js';
 import { requireLogin } from './login-guard.js';
 import { PERMISSION_MODES } from '../contract/permissions.js';
+import { SESSION_ID_MAX_CHARS } from '../contract/sessionId.js';
 
 // Branch lines. The engine is passed in so tests can
 // drive one of their own.
@@ -18,7 +20,7 @@ import { PERMISSION_MODES } from '../contract/permissions.js';
 const MAX_TEXT = 100_000;
 
 const startSchema = z.object({
-  parentSessionId: z.string().min(1).max(256),
+  parentSessionId: z.string().min(1).max(SESSION_ID_MAX_CHARS),
   profileId: z.string().min(1).max(512).optional(),
   title: z.string().trim().max(200).optional(),
   instruction: z.string().max(MAX_TEXT).optional(),
@@ -29,12 +31,12 @@ const startSchema = z.object({
 const closeSchema = z.object({ force: z.boolean().optional() }).strict();
 
 const listSchema = z.object({
-  session: z.string().min(1).max(256).optional(),
+  session: z.string().min(1).max(SESSION_ID_MAX_CHARS).optional(),
   open: z.enum(['0', '1']).optional(),
 });
 
 const previewSchema = z.object({
-  parentSessionId: z.string().min(1).max(256),
+  parentSessionId: z.string().min(1).max(SESSION_ID_MAX_CHARS),
   profileId: z.string().min(1).max(512).optional(),
 });
 
@@ -52,22 +54,16 @@ export function forksRouter(engine: ForkEngine = defaultEngine, afterClose: () =
   const router = Router();
 
   router.get('/', async (req, res) => {
-    const parsed = listSchema.safeParse(req.query);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    res.json({ forks: await engine.list({ sessionId: parsed.data.session, open: parsed.data.open === '1' }) });
+    const parsed = parseRequest(res, listSchema, req.query);
+    if (!parsed) return;
+    res.json({ forks: await engine.list({ sessionId: parsed.session, open: parsed.open === '1' }) });
   });
 
   // Before /:id, which would take "preview" for an id.
   router.get('/preview', async (req, res) => {
-    const parsed = previewSchema.safeParse(req.query);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    const result = await engine.preview(parsed.data.parentSessionId, parsed.data.profileId);
+    const parsed = parseRequest(res, previewSchema, req.query);
+    if (!parsed) return;
+    const result = await engine.preview(parsed.parentSessionId, parsed.profileId);
     if (!result.ok) {
       sendError(res, result.status, result.code, result.message, result.params);
       return;
@@ -76,12 +72,9 @@ export function forksRouter(engine: ForkEngine = defaultEngine, afterClose: () =
   });
 
   router.post('/', requireLogin, async (req, res) => {
-    const parsed = startSchema.safeParse(req.body);
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    sendResult(res, await engine.startFork(parsed.data), 201);
+    const parsed = parseRequest(res, startSchema, req.body);
+    if (!parsed) return;
+    sendResult(res, await engine.startFork(parsed), 201);
   });
 
   router.get('/:id', async (req, res) => {
@@ -104,12 +97,9 @@ export function forksRouter(engine: ForkEngine = defaultEngine, afterClose: () =
   });
 
   router.post('/:id/close', requireLogin, async (req, res) => {
-    const parsed = closeSchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      sendError(res, 400, 'invalid_request', parsed.error.message);
-      return;
-    }
-    const result = await engine.close(String(req.params.id), parsed.data);
+    const parsed = parseRequest(res, closeSchema, req.body ?? {});
+    if (!parsed) return;
+    const result = await engine.close(String(req.params.id), parsed);
     if (!result.ok) {
       sendError(res, result.status, result.code, result.message, result.params);
       return;

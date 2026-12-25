@@ -1,5 +1,6 @@
 import type { SearchHit, SearchPart, SessionSearchPage } from '../contract/search.js';
-import type { ManagedSession } from '../types.js';
+import { findNeedle, findPlaces, foldFindChar, foldedMatches, foldText, textAsShown, type FindPlace } from '../contract/textFind.js';
+import type { ManagedSession } from '../records/types.js';
 
 const SCAN_LIMIT = 2000;
 export class InvalidSearchCursorError extends Error {}
@@ -34,19 +35,51 @@ function cursorPosition(cursor: string | undefined, query: string): Position | n
   }
 }
 
-function snippetFor(text: string, query: string): string {
-  const normalized = text.normalize('NFC');
-  const chars = Array.from(normalized);
-  const lower = normalized.toLocaleLowerCase();
-  const index = lower.indexOf(query.toLocaleLowerCase());
-  const before = Array.from(lower.slice(0, Math.max(index, 0))).length;
+// A message's text as shown (contract/textFind.ts), kept for the next
+// keystroke's search: reading a reply's Markdown on every page of every
+// query would be most of the work.
+const shownTexts = new Map<string, string>();
+function shownText(text: string, part: SearchPart): string {
+  if (part !== 'assistant') return text;
+  let shown = shownTexts.get(text);
+  if (shown === undefined) {
+    if (shownTexts.size >= 5000) shownTexts.clear();
+    shown = textAsShown(text, part);
+    shownTexts.set(text, shown);
+  }
+  return shown;
+}
+
+// The line around the first place found, cut from the text as shown.
+function snippetFor(text: string, needle: string): string | null {
+  const folded = foldText(text, foldFindChar, { collapseSpaces: true });
+  const [first] = foldedMatches(folded, needle);
+  if (!first) return null;
+  const chars = Array.from(text);
+  const before = Array.from(text.slice(0, first[0])).length;
   const start = Math.max(0, before - 48);
   const end = Math.min(chars.length, start + 158);
-  return `${start ? '…' : ''}${chars.slice(start, end).join('')}${end < chars.length ? '…' : ''}`;
+  const line = chars.slice(start, end).join('').replace(/\s+/g, ' ').trim();
+  return `${start ? '…' : ''}${line}${end < chars.length ? '…' : ''}`;
+}
+
+/**
+ * Every message of `session` where `query` is, in the timeline's order
+ * (its conversations by when they began), and how many times — what the
+ * find bar over the chat counts.
+ */
+export function findInSessionPlaces(session: ManagedSession, query: string): FindPlace[] {
+  return findPlaces(sortedConversations(session).map((conversation) => ({ id: conversation.id, turns: conversation.turns })), findNeedle(query));
+}
+
+function sortedConversations(session: ManagedSession) {
+  return [...(session.conversations ?? [])].sort((a, b) =>
+    compareText(a.startedAt, b.startedAt) || a.sequence - b.sequence || compareText(a.id, b.id));
 }
 
 export function searchPersistedSessions(sessions: ManagedSession[], query: string, limit: number, cursor?: string): SessionSearchPage {
   const normalizedQuery = query.trim().normalize('NFC');
+  const needle = findNeedle(normalizedQuery);
   const after = cursorPosition(cursor, normalizedQuery);
   const results: SearchHit[] = [];
   let scanned = 0;
@@ -58,8 +91,7 @@ export function searchPersistedSessions(sessions: ManagedSession[], query: strin
     const sessionBeforeCursor = after && (compareText(sessionPosition[0], after[0]) || compareText(sessionPosition[1], after[1]));
     if (sessionBeforeCursor && sessionBeforeCursor < 0) continue;
     const sameSession = !!after && sessionPosition[0] === after[0] && sessionPosition[1] === after[1];
-    const conversations = [...(session.conversations ?? [])].sort((a, b) =>
-      compareText(a.startedAt, b.startedAt) || a.sequence - b.sequence || compareText(a.id, b.id));
+    const conversations = sortedConversations(session);
     for (const conversation of conversations) {
       const conversationBeforeCursor = sameSession && after
         && (compareText(conversation.startedAt, after[2]) || conversation.sequence - after[3] || compareText(conversation.id, after[4]));
@@ -85,11 +117,12 @@ export function searchPersistedSessions(sessions: ManagedSession[], query: strin
           if (after && comparePosition(position, after) <= 0) continue;
           last = position;
           scanned++;
-          if (message.text.normalize('NFC').toLocaleLowerCase().includes(normalizedQuery.toLocaleLowerCase())) {
+          // Found in the text as the chat shows it (a reply's Markdown read as text).
+          const snippet = needle ? snippetFor(shownText(message.text, message.part), needle) : null;
+          if (snippet !== null) {
             results.push({ sessionId: session.id, sessionNumber: session.sessionNumber ?? 1,
               conversationId: conversation.id, conversationSequence: conversation.sequence, turnIndex: turn.index,
-              part: message.part, followUpIndex: message.followUpIndex, at: message.at,
-              snippet: snippetFor(message.text, normalizedQuery) });
+              part: message.part, followUpIndex: message.followUpIndex, at: message.at, snippet });
           }
           if (results.length >= limit || scanned >= SCAN_LIMIT) {
             return { results, nextCursor: Buffer.from(JSON.stringify({ v: 1, q: normalizedQuery, p: last })).toString('base64url') };

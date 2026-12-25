@@ -1,25 +1,26 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LaunchProfileSnapshot, ManagedSession } from '../src/types.js';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { withoutVerifiedInterrupt } from './support/unverified-interrupt.js';
+import type { LaunchProfileSnapshot, ManagedSession } from '../src/records/types.js';
 
-vi.mock('../src/tmux.js', () => ({
+vi.mock('../src/multiplexer/index.js', () => ({
   sessionPresence: vi.fn(async () => 'present'),
-  respawnPane: vi.fn(async () => {}),
-  sendText: vi.fn(async () => {}),
+  restartSession: vi.fn(async () => {}),
+  submitText: vi.fn(async () => {}),
   sendKey: vi.fn(async () => {}),
-  sendCommandLine: vi.fn(async () => {}),
+  runCommandLine: vi.fn(async () => {}),
 }));
-vi.mock('../src/launch-profiles.js', () => ({ getLaunchProfileCatalog: vi.fn() }));
+vi.mock('../src/launch-profiles/index.js', () => ({ getLaunchProfileCatalog: vi.fn() }));
 vi.mock('../src/runtimes/command-check.js', () => ({ checkCommandAvailable: vi.fn(async () => 'found') }));
 
 let stateDir: string;
-let registry: typeof import('../src/registry.js');
+let registry: typeof import('../src/registry/index.js');
 let transitions: typeof import('../src/services/transitions.js');
-let catalog: typeof import('../src/launch-profiles.js');
+let catalog: typeof import('../src/launch-profiles/index.js');
 let commandCheck: typeof import('../src/runtimes/command-check.js');
-let tmux: typeof import('../src/tmux.js');
+let tmux: typeof import('../src/multiplexer/index.js');
 let source: ManagedSession;
 const at = '2026-10-09T00:00:00Z';
 const profile: LaunchProfileSnapshot = {
@@ -33,12 +34,12 @@ beforeEach(async () => {
   vi.clearAllMocks();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-handoff-source-'));
   process.env.HESTIA_STATE_DIR = stateDir;
-  registry = await import('../src/registry.js');
+  registry = await import('../src/registry/index.js');
   transitions = await import('../src/services/transitions.js');
-  catalog = await import('../src/launch-profiles.js');
+  catalog = await import('../src/launch-profiles/index.js');
   commandCheck = await import('../src/runtimes/command-check.js');
-  tmux = await import('../src/tmux.js');
-  vi.mocked(catalog.getLaunchProfileCatalog).mockResolvedValue({ profiles: [target], discoveredAt: at, janus: { available: false, error: null } });
+  tmux = await import('../src/multiplexer/index.js');
+  vi.mocked(catalog.getLaunchProfileCatalog).mockResolvedValue({ profiles: [target], discoveredAt: at, problems: [], extraSourcesAvailable: false });
   vi.mocked(commandCheck.checkCommandAvailable).mockResolvedValue('found');
   const created = await registry.createSession('/project', 'project-1');
   await registry.beginPendingLaunch(created.id, { provider: 'gemini', providerSessionId: 'old-native', providerLaunchedAt: at, previousStatus: 'idle', launchProfile: profile });
@@ -63,10 +64,10 @@ async function replaceSource(): Promise<ManagedSession> {
 }
 
 function expectNoDispatch(): void {
-  expect(tmux.respawnPane).not.toHaveBeenCalled();
+  expect(tmux.restartSession).not.toHaveBeenCalled();
   expect(tmux.sendKey).not.toHaveBeenCalled();
-  expect(tmux.sendText).not.toHaveBeenCalled();
-  expect(tmux.sendCommandLine).not.toHaveBeenCalled();
+  expect(tmux.submitText).not.toHaveBeenCalled();
+  expect(tmux.runCommandLine).not.toHaveBeenCalled();
 }
 
 // Real registry claims protect dispatch across stale snapshots and
@@ -85,7 +86,7 @@ describe('handoff source ownership', () => {
     if (during === 'catalog') {
       vi.mocked(catalog.getLaunchProfileCatalog).mockImplementationOnce(async () => {
         replacement = await replaceSource();
-        return { profiles: [target], discoveredAt: at, janus: { available: false, error: null } };
+        return { profiles: [target], discoveredAt: at, problems: [], extraSourcesAvailable: false };
       });
     } else {
       vi.mocked(commandCheck.checkCommandAvailable).mockImplementationOnce(async () => {
@@ -114,9 +115,11 @@ describe('handoff source ownership', () => {
   });
 
   it('forces the same source successfully after its atomic claim', async () => {
+    // Forced over a reply it has no verified key to interrupt: the pane is reset.
+    onTestFinished(withoutVerifiedInterrupt((await import('../src/runtimes/agy.js')).agyRuntime));
     const result = await transitions.handOff(source, target.id, { force: true, expectedConversationId: source.activeConversationId! });
     expect(result.ok).toBe(true);
-    expect(tmux.respawnPane).toHaveBeenCalledOnce();
+    expect(tmux.restartSession).toHaveBeenCalledOnce();
     expect(tmux.sendKey).not.toHaveBeenCalled();
     const claimed = await registry.getSession(source.id);
     expect(claimed?.clearPending).toMatchObject({ conversationId: source.activeConversationId, exitProvider: 'gemini', provider: 'claude' });

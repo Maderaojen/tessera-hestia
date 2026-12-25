@@ -7,6 +7,13 @@
 # installer's own download, when the machine's is too old).
 api="$(dirname "$(readlink -f "$0")")/.."
 env="$api/.env"
+# A built release has no .env of its own: a deploy tool that installs releases
+# (dev-platform rollout's command wrapper, platform.json's run.hestia-dev) runs
+# this with the settings already in the environment, HESTIA_STATE_DIR among them.
+if [ ! -e "$env" ] && [ ! -L "$env" ] && [ -n "${HESTIA_STATE_DIR:-}" ]; then
+  if [ -n "${HESTIA_TMUX_DIR:-}" ]; then PATH="$HESTIA_TMUX_DIR:$PATH"; export PATH; fi
+  exec "${HESTIA_NODE_BIN:-node}" "$api/dist/src/cli/main.js" "$@"
+fi
 if [ ! -f "$env" ]; then
   # Its words are in scripts/i18n/locales, in the command's language.
   HESTIA_I18N_DIR="$api/scripts/i18n"
@@ -22,4 +29,9 @@ fi
 # writes it as a bare path. Installs from before it kept it in .node-bin.
 node="$(sed -n 's/^HESTIA_NODE_BIN=//p' "$env" | tail -n 1)"
 if [ -z "$node" ] && [ -f "$api/.node-bin" ]; then node="$(cat "$api/.node-bin")"; fi
+# This user's own tmux, when the installer put one in (HESTIA_TMUX_DIR, also
+# bare): first on PATH, so `hestia` talks to the tmux server with the same
+# tmux the service started it with.
+tmux_dir="$(sed -n 's/^HESTIA_TMUX_DIR=//p' "$env" | tail -n 1)"
+if [ -n "$tmux_dir" ]; then PATH="$tmux_dir:$PATH"; export PATH; fi
 exec "${node:-node}" --env-file="$env" "$api/dist/src/cli/main.js" "$@"

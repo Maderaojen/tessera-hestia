@@ -19,6 +19,11 @@ import {
   parseKeyLine,
   parsePublicKey,
   planAuthorize,
+  planNarrowToForward,
+  planRemoveKey,
+  planUpgrade,
+  restrictedLine,
+  upgradeHestiaLines,
   removeOneTimeLine,
   safeComment,
   splitLines,
@@ -87,6 +92,8 @@ describe('parseKeyLine and options', () => {
     expect(hestiaPermitOpens('restrict,port-forwarding,permitopen="127.0.0.1:4791",permitopen="127.0.0.1:4792"')).toEqual(['127.0.0.1:4791', '127.0.0.1:4792']);
     expect(hestiaPermitOpens('restrict,port-forwarding')).toEqual([]);
     expect(hestiaPermitOpens('restrict,port-forwarding,command="x"')).toBeNull();
+    expect(hestiaPermitOpens('restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4791"')).toEqual(['127.0.0.1:4791']);
+    expect(hestiaPermitOpens('restrict,port-forwarding,command="/usr/bin/false",command="/usr/bin/false"')).toBeNull();
     expect(hestiaPermitOpens('port-forwarding,permitopen="127.0.0.1:4791"')).toBeNull();
     expect(hestiaPermitOpens('restrict,restrict,port-forwarding')).toBeNull();
   });
@@ -102,28 +109,37 @@ describe('planAuthorize', () => {
   it('adds a restricted line to an empty or missing file', () => {
     const { outcome, after } = plan('');
     expect(outcome.result).toBe('added');
-    expect(after).toBe(`restrict,port-forwarding,permitopen="127.0.0.1:4792" ${body(PHONE)} hestia-phone\n`);
+    expect(after).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4792" ${body(PHONE)} hestia-phone\n`);
   });
 
   it('appends after other lines, giving a last line without a newline its newline', () => {
     const { after } = plan(`${OTHER}`);
-    expect(after).toBe(`${OTHER}\nrestrict,port-forwarding,permitopen="127.0.0.1:4792" ${body(PHONE)} hestia-phone\n`);
+    expect(after).toBe(`${OTHER}\nrestrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4792" ${body(PHONE)} hestia-phone\n`);
   });
 
   it('keeps CRLF files CRLF', () => {
     const { after } = plan(`# mine\r\n${OTHER}\r\n`);
-    expect(after).toBe(`# mine\r\n${OTHER}\r\nrestrict,port-forwarding,permitopen="127.0.0.1:4792" ${body(PHONE)} hestia-phone\r\n`);
+    expect(after).toBe(`# mine\r\n${OTHER}\r\nrestrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4792" ${body(PHONE)} hestia-phone\r\n`);
   });
 
   it('adds the port to a line Hestia wrote, leaving its comment and the rest alone', () => {
-    const before = `# top\n\n  restrict,port-forwarding,permitopen="127.0.0.1:4791" ${body(PHONE)} my  old\tname\n${OTHER}\n`;
+    const before = `# top\n\n  restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4791" ${body(PHONE)} my  old\tname\n${OTHER}\n`;
     const { outcome, after } = plan(before);
     expect(outcome.result).toBe('merged');
-    expect(after).toBe(`# top\n\n  restrict,port-forwarding,permitopen="127.0.0.1:4791",permitopen="127.0.0.1:4792" ${body(PHONE)} my  old\tname\n${OTHER}\n`);
+    expect(after).toBe(`# top\n\n  restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4791",permitopen="127.0.0.1:4792" ${body(PHONE)} my  old\tname\n${OTHER}\n`);
+  });
+
+  it('gives a line Hestia wrote before the forced command that command too, with the port', () => {
+    const before = `restrict,port-forwarding,permitopen="127.0.0.1:4791" ${PHONE}\n`;
+    const { outcome, after } = plan(before);
+    expect(outcome.result).toBe('merged');
+    expect(after).toBe(`restrict,port-forwarding,permitopen="127.0.0.1:4791",command="/usr/bin/false",permitopen="127.0.0.1:4792" ${PHONE}\n`);
+    // Already allowing the port: only the command is added.
+    expect(plan(before, 4791).after).toBe(`restrict,port-forwarding,permitopen="127.0.0.1:4791",command="/usr/bin/false" ${PHONE}\n`);
   });
 
   it('writes nothing when the port is already allowed', () => {
-    const before = `restrict,port-forwarding,permitopen="127.0.0.1:4791",permitopen="127.0.0.1:4792" ${PHONE}\n`;
+    const before = `restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4791",permitopen="127.0.0.1:4792" ${PHONE}\n`;
     const { outcome, after } = plan(before);
     expect(outcome.result).toBe('merged');
     expect(outcome.edit).toEqual({ remove: [], replace: new Map(), append: [] });
@@ -132,7 +148,7 @@ describe('planAuthorize', () => {
 
   it('leaves an unrestricted line alone and suggests the restricted one', () => {
     const { outcome, after } = plan(`${PHONE}\n`);
-    expect(outcome).toMatchObject({ result: 'present_unrestricted', suggested: `restrict,port-forwarding,permitopen="127.0.0.1:4792" ${body(PHONE)} hestia-phone` });
+    expect(outcome).toMatchObject({ result: 'present_unrestricted', suggested: `restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4792" ${body(PHONE)} hestia-phone` });
     expect(after).toBe(`${PHONE}\n`);
   });
 
@@ -151,6 +167,68 @@ describe('planAuthorize', () => {
   it('matches by the key itself, not its comment', () => {
     const { outcome } = plan(`${body(PHONE)} renamed-on-the-server\n`);
     expect(outcome.result).toBe('present_unrestricted');
+  });
+});
+
+describe('planUpgrade', () => {
+  it('gives only the lines Hestia wrote without it the forced command', () => {
+    const before = [
+      `# mine`,
+      `restrict,port-forwarding,permitopen="127.0.0.1:4791" ${PHONE}`,
+      `  restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4792" ${OTHER}`,
+      `${OTHER}`,
+      `from="10.0.0.0/8",restrict,port-forwarding,permitopen="127.0.0.1:4791" ${PHONE}`,
+      `restrict,port-forwarding,permitopen="127.0.0.1:1",expiry-time="209901010000Z" ssh-ed25519 AAAA hestia-authorize-x`,
+      '',
+    ].join('\n');
+    const lines = splitLines(before);
+    const edit = planUpgrade(lines, { noListen: false });
+    expect([...edit.replace.keys()]).toEqual([1]);
+    const after = joinLines(applyEdit(lines, edit));
+    expect(after.split('\n')[1]).toBe(`restrict,port-forwarding,permitopen="127.0.0.1:4791",command="/usr/bin/false" ${PHONE}`);
+    expect(onlyEdited(before, after, edit)).toBe(true);
+    expect(planUpgrade(splitLines(after), { noListen: false }).replace.size).toBe(0);
+  });
+
+  it('closes listening on Hestia’s lines when sshd reads permitlisten, once, and leaves other lines alone', () => {
+    const before = [
+      `restrict,port-forwarding,permitopen="127.0.0.1:4791" ${PHONE}`,
+      `restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4792" ${OTHER}`,
+      `${OTHER}`,
+      `restrict,port-forwarding,permitopen="127.0.0.1:1",expiry-time="209901010000Z" ssh-ed25519 AAAA hestia-authorize-x`,
+      '',
+    ].join('\n');
+    const lines = splitLines(before);
+    const edit = planUpgrade(lines, { noListen: true });
+    expect([...edit.replace.keys()]).toEqual([0, 1]);
+    const after = joinLines(applyEdit(lines, edit));
+    expect(after.split('\n')[0]).toBe(`restrict,port-forwarding,permitopen="127.0.0.1:4791",command="/usr/bin/false",permitlisten="127.0.0.1:1" ${PHONE}`);
+    expect(after.split('\n')[1]).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4792",permitlisten="127.0.0.1:1" ${OTHER}`);
+    expect(onlyEdited(before, after, edit)).toBe(true);
+    // Still Hestia's line afterwards: the same ports, and nothing left to add.
+    expect(hestiaPermitOpens(parseKeyLine(after.split('\n')[0]!)!.options!)).toEqual(['127.0.0.1:4791']);
+    expect(planUpgrade(splitLines(after), { noListen: true }).replace.size).toBe(0);
+  });
+});
+
+describe('closing listening (permitlisten)', () => {
+  it('is on the lines Hestia writes only when sshd reads it', () => {
+    expect(restrictedLine(key(PHONE), 4791, 'p', { noListen: true })).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitlisten="127.0.0.1:1",permitopen="127.0.0.1:4791" ${body(PHONE)} p`);
+    expect(restrictedLine(key(PHONE), 4791, 'p')).not.toContain('permitlisten');
+    expect(oneTimeLine('AAAA', 5000, NOW, 'hestia-authorize-x', { noListen: true })).toContain(',permitlisten="127.0.0.1:1",');
+    expect(oneTimeLine('AAAA', 5000, NOW, 'hestia-authorize-x')).not.toContain('permitlisten');
+  });
+
+  it('is added when authorizing again merges into an older line, and not twice', () => {
+    const before = `restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4791" ${PHONE}\n`;
+    const once = planAuthorize(splitLines(before), key(PHONE), 4791, 'x', { noListen: true });
+    expect(once.result).toBe('merged');
+    const after = joinLines(applyEdit(splitLines(before), once.edit));
+    expect(after).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4791",permitlisten="127.0.0.1:1" ${PHONE}\n`);
+    expect(planAuthorize(splitLines(after), key(PHONE), 4791, 'x', { noListen: true }).edit.replace.size).toBe(0);
+    // Any other permitlisten is someone else's line.
+    expect(hestiaPermitOpens('restrict,port-forwarding,permitlisten="0.0.0.0:80",permitopen="127.0.0.1:4791"')).toBeNull();
+    expect(hestiaPermitOpens('restrict,port-forwarding,permitlisten="127.0.0.1:1",permitlisten="127.0.0.1:1"')).toBeNull();
   });
 });
 
@@ -181,7 +259,7 @@ describe('one-time lines', () => {
   it('can only forward to the listener, and expire', () => {
     const line = oneTimeLine('AAAA', 51234, new Date('2026-10-22T08:03:10Z'), 'hestia-authorize-x');
     // Rounded up to the minute, in UTC.
-    expect(line).toBe('restrict,port-forwarding,permitopen="127.0.0.1:51234",expiry-time="202610220804Z" ssh-ed25519 AAAA hestia-authorize-x');
+    expect(line).toBe('restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:51234",expiry-time="202610220804Z" ssh-ed25519 AAAA hestia-authorize-x');
     expect(expiryTime(new Date('2026-01-02T03:04:59Z'))).toBe('202601020304Z');
   });
 
@@ -225,13 +303,20 @@ describe('the file', () => {
   afterEach(() => rmSync(home, { recursive: true, force: true }));
 
   const leftovers = () => readdirSync(files.sshDir).filter((name) => name !== 'authorized_keys');
+  // An authorized_keys as sshd wants it (0600), whatever the host's umask: with
+  // umask 0002 (Debian/Ubuntu) a plain writeFileSync makes it 0664, which the
+  // code rightly refuses (host-platform caveat linux.umask.group-writable).
+  const writeKeyFile = (content: string) => {
+    writeFileSync(file(), content, { mode: 0o600 });
+    chmodSync(file(), 0o600);
+  };
 
   it('creates ~/.ssh (0700) and the file (0600) when missing', async () => {
     const outcome = await authorizeKey(files, key(PHONE), 4791, 'hestia-phone', NOW);
     expect(outcome.result).toBe('added');
     expect(lstatSync(files.sshDir).mode & 0o777).toBe(0o700);
     expect(lstatSync(file()).mode & 0o777).toBe(0o600);
-    expect(readFileSync(file(), 'utf8')).toBe(`restrict,port-forwarding,permitopen="127.0.0.1:4791" ${body(PHONE)} hestia-phone\n`);
+    expect(readFileSync(file(), 'utf8')).toBe(`restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4791" ${body(PHONE)} hestia-phone\n`);
     expect(leftovers()).toEqual([]);
   });
 
@@ -243,7 +328,7 @@ describe('the file', () => {
     await authorizeKey(files, key(PHONE), 4791, 'hestia-phone', NOW);
     const after = readFileSync(file(), 'utf8');
     expect(after.startsWith(before)).toBe(true);
-    expect(after.slice(before.length)).toBe(`\r\nrestrict,port-forwarding,permitopen="127.0.0.1:4791" ${body(PHONE)} hestia-phone\r\n`);
+    expect(after.slice(before.length)).toBe(`\r\nrestrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:4791" ${body(PHONE)} hestia-phone\r\n`);
     expect(lstatSync(file()).mode & 0o777).toBe(0o644);
   });
 
@@ -256,6 +341,22 @@ describe('the file', () => {
     expect(error).toMatchObject({ code: 'file_mode', chmod: `chmod go-w ${file()}` });
     expect(readFileSync(file(), 'utf8')).toBe(`${OTHER}\n`);
     expect(lstatSync(file()).mode & 0o777).toBe(0o664);
+  });
+
+  it('under umask 0002 too: makes 0700 and 0600 itself, and refuses a file the umask left group-writable', async () => {
+    const previous = process.umask(0o002);
+    try {
+      expect((await authorizeKey(files, key(PHONE), 4791, 'x', NOW)).result).toBe('added');
+      expect(lstatSync(files.sshDir).mode & 0o777).toBe(0o700);
+      expect(lstatSync(file()).mode & 0o777).toBe(0o600);
+      rmSync(file());
+      writeFileSync(file(), `${OTHER}\n`);
+      expect(lstatSync(file()).mode & 0o777).toBe(0o664);
+      await expect(authorizeKey(files, key(PHONE), 4791, 'x', NOW)).rejects.toMatchObject({ code: 'file_mode' });
+      expect(readFileSync(file(), 'utf8')).toBe(`${OTHER}\n`);
+    } finally {
+      process.umask(previous);
+    }
   });
 
   it('stops on a ~/.ssh group or others can write, changing nothing', async () => {
@@ -294,7 +395,7 @@ describe('the file', () => {
     mkdirSync(files.sshDir, { mode: 0o700 });
     const stale = oneTimeLine('AAAAC3NzaC1lZDI1NTE5AAAAIB+Nh/1mdBbj0I7hdK8Fjs2R7PwuE0nSp53W/r8qClpq', 1, new Date('2026-10-22T07:00:00Z'), 'hestia-authorize-old');
     const live = oneTimeLine('AAAAC3NzaC1lZDI1NTE5AAAAIB+Nh/1mdBbj0I7hdK8Fjs2R7PwuE0nSp53W/r8qClpq', 2, new Date('2026-10-22T08:10:00Z'), 'hestia-authorize-other-run');
-    writeFileSync(file(), `${OTHER}\n${stale}\n${live}\n`);
+    writeKeyFile(`${OTHER}\n${stale}\n${live}\n`);
     const mine = oneTimeLine(PHONE.split(' ')[1]!, 3, new Date('2026-10-22T08:03:00Z'), 'hestia-authorize-mine');
     const added = await addOneTimeLine(files, mine, NOW);
     expect(added.cleaned).toBe(1);
@@ -308,7 +409,7 @@ describe('the file', () => {
 
   it('an interrupted write leaves the old file whole and no temporary file behind', async () => {
     mkdirSync(files.sshDir, { mode: 0o700 });
-    writeFileSync(file(), `${OTHER}\n`);
+    writeKeyFile(`${OTHER}\n`);
     const ops = { rename: async () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }); } };
     await expect(authorizeKey(files, key(PHONE), 4791, 'x', NOW, { ops })).rejects.toThrow('EIO');
     expect(readFileSync(file(), 'utf8')).toBe(`${OTHER}\n`);
@@ -319,7 +420,7 @@ describe('the file', () => {
 
   it('doesn’t overwrite an edit someone made while it was writing', async () => {
     mkdirSync(files.sshDir, { mode: 0o700 });
-    writeFileSync(file(), `${OTHER}\n`);
+    writeKeyFile(`${OTHER}\n`);
     const ops = {
       rename: (from: string, to: string) => import('node:fs/promises').then((fs) => fs.rename(from, to)),
       beforeRename: async () => writeFileSync(file(), `${OTHER}\n# typed by hand\n`),
@@ -331,7 +432,7 @@ describe('the file', () => {
 
   it('takes turns: concurrent writes in one process all land', async () => {
     mkdirSync(files.sshDir, { mode: 0o700 });
-    writeFileSync(file(), `${OTHER}\n`);
+    writeKeyFile(`${OTHER}\n`);
     const lines = Array.from({ length: 12 }, (_, i) => oneTimeLine(PHONE.split(' ')[1]!, 1000 + i, new Date('2026-10-22T09:00:00Z'), `hestia-authorize-${i}`));
     await Promise.all([
       ...lines.map((line) => addOneTimeLine(files, line, NOW)),
@@ -347,7 +448,7 @@ describe('the file', () => {
 
   it('takes turns across processes', async () => {
     mkdirSync(files.sshDir, { mode: 0o700 });
-    writeFileSync(file(), `${OTHER}\n`);
+    writeKeyFile(`${OTHER}\n`);
     const modulePath = fileURLToPath(new URL('../../src/ssh-access/authorizedKeys.ts', import.meta.url));
     const script = `
       import { addOneTimeLine, oneTimeLine } from ${JSON.stringify(modulePath)};
@@ -364,7 +465,7 @@ describe('the file', () => {
     expect(splitLines(content)).toHaveLength(21);
     for (let i = 0; i < 4; i++) for (let n = 0; n < 5; n++) expect(content).toContain(` hestia-authorize-p${i}-${n}\n`);
     expect(leftovers()).toEqual([]);
-  }, 60_000);
+  }, 60_000); // slow: many authorize processes at once, each a real child process
 
   it('clears a lock left by a process that is gone, and waits for a live one', async () => {
     mkdirSync(files.sshDir, { mode: 0o700 });
@@ -395,5 +496,56 @@ describe('the file', () => {
     writeFileSync(file(), before, { mode: 0o600 });
     await expect(authorizeKey(files, key(PHONE), 4791, 'phone', NOW)).rejects.toMatchObject({ code: 'not_utf8' });
     expect(readFileSync(file()).equals(before)).toBe(true);
+  });
+});
+
+describe('upgradeHestiaLines', () => {
+  it('makes no ~/.ssh and takes no lock when there is nothing to change', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "hestia-nocmd-"));
+    const files = { sshDir: path.join(dir, '.ssh'), uid: process.getuid!() };
+    expect(await upgradeHestiaLines(files, { noListen: false })).toBe(0);
+    expect(existsSync(files.sshDir)).toBe(false);
+  });
+
+  it('adds the forced command to the old lines in the file, everything else byte for byte', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "hestia-nocmd-"));
+    const files = { sshDir: path.join(dir, '.ssh'), uid: process.getuid!() };
+    mkdirSync(files.sshDir, { mode: 0o700 });
+    const target = path.join(files.sshDir, 'authorized_keys');
+    writeFileSync(target, `# mine\r\nrestrict,port-forwarding,permitopen="127.0.0.1:4791" ${PHONE}\r\n${OTHER}`, { mode: 0o600 });
+    expect(await upgradeHestiaLines(files, { noListen: false })).toBe(1);
+    expect(readFileSync(target, 'utf8')).toBe(`# mine\r\nrestrict,port-forwarding,permitopen="127.0.0.1:4791",command="/usr/bin/false" ${PHONE}\r\n${OTHER}`);
+    expect(await upgradeHestiaLines(files, { noListen: false })).toBe(0);
+  });
+});
+
+// docs/specs/ssh-servers.md §3.3 經 SSH 轉送的請求: a device's line moving to the SSH listener.
+describe('the SSH listener’s port', () => {
+  const key = parsePublicKey(PHONE)!;
+  const line = (targets: number[], comment = 'phone') => `restrict,port-forwarding,command="/usr/bin/false",${targets.map((port) => `permitopen="127.0.0.1:${port}"`).join(',')} ${PHONE.split(' ').slice(0, 2).join(' ')} ${comment}`;
+  const move = { from: 4792, to: 14792 };
+
+  it('a new line, or one Hestia wrote, allows every port asked for', () => {
+    const added = planAuthorize([], key, [4792, 14792], 'phone');
+    expect(added.result === 'added' && added.line).toBe(line([4792, 14792]));
+    const merged = planAuthorize(splitLines(`${line([4791])}\n`), key, [4792, 14792], 'phone');
+    expect(merged.result === 'merged' && merged.line).toBe(line([4791, 4792, 14792]));
+  });
+
+  it('narrowed only when the line allows the listener’s port, and only the API’s own port goes', () => {
+    const narrowed = planNarrowToForward(splitLines(`${line([4791, 4792, 14792])}\n`), key, move);
+    expect(narrowed.result).toBe('narrowed');
+    expect(narrowed.edit.replace.get(0)).toBe(line([4791, 14792]));
+    expect(planNarrowToForward(splitLines(`${line([4792])}\n`), key, move).result).toBe('not_ready');
+    expect(planNarrowToForward(splitLines(`${line([14792])}\n`), key, move).result).toBe('already');
+    expect(planNarrowToForward(splitLines(`${OTHER}\n`), key, move).result).toBe('absent');
+    expect(planNarrowToForward(splitLines(`${PHONE}\n`), key, move).result).toBe('not_ours');
+  });
+
+  it('taken back from both ports at once: the line goes when they were all it had', () => {
+    expect(planRemoveKey(splitLines(`${line([4792, 14792])}\n`), key, [4792, 14792]).result).toBe('removed');
+    const kept = planRemoveKey(splitLines(`${line([4791, 4792, 14792])}\n`), key, [4792, 14792]);
+    expect(kept.result).toBe('narrowed');
+    expect(kept.edit.replace.get(0)).toBe(line([4791]));
   });
 });

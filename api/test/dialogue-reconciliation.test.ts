@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ConversationSegment, ManagedSession } from '../src/types.js';
+import type { ConversationSegment, ManagedSession } from '../src/records/types.js';
 
 const sessionId = 'f036bd2e-572c-49f4-9b88-1e2e0c231c65';
 const conversationId = '7ef5e54a-6598-4263-a3bd-51d7f42a9196';
@@ -12,7 +12,7 @@ let source: string;
 let destination: string;
 let session: ManagedSession;
 let conversation: ConversationSegment;
-let reconcile: typeof import('../src/dialogue-reconciliation.js').reconcileDialogueArchive;
+let reconcile: typeof import('../src/sync/dialogue-reconciliation.js').reconcileDialogueArchive;
 
 beforeEach(async () => {
   vi.resetModules();
@@ -39,7 +39,7 @@ beforeEach(async () => {
     lastUserMessageText: null, deliveryUnconfirmedText: null, lastError: null, pendingInteraction: null,
     turns: [], turnsSourceFile: null, activeConversationId: conversationId, conversations: [conversation],
   };
-  reconcile = (await import('../src/dialogue-reconciliation.js')).reconcileDialogueArchive;
+  reconcile = (await import('../src/sync/dialogue-reconciliation.js')).reconcileDialogueArchive;
 });
 
 afterEach(async () => {
@@ -64,9 +64,9 @@ describe('dialogue archive reconciliation', () => {
 
   it('still finds a session that is in the trash', async () => {
     await putSource();
-    const registry = await import('../src/registry.js');
+    const registry = await import('../src/registry/index.js');
     const listAll = vi.spyOn(registry, 'listAllSessions').mockResolvedValueOnce([{ ...session, deletedAt: '2026-10-01T00:00:00Z' }]);
-    const fresh = (await import('../src/dialogue-reconciliation.js')).reconcileDialogueArchive;
+    const fresh = (await import('../src/sync/dialogue-reconciliation.js')).reconcileDialogueArchive;
     expect((await fresh(source)).status).toBe('would_copy');
     expect(listAll).toHaveBeenCalled();
   });
@@ -116,6 +116,17 @@ describe('dialogue archive reconciliation', () => {
     expect(await reconcile(source, { sessions: [session] })).toMatchObject({
       status: 'rejected', reason: expect.stringContaining('canonical Hestia name'),
     });
+  });
+
+  it('copies to the folder the store archives into when the tmux name needs encoding', async () => {
+    session = { ...session, tmuxName: 'hestia-a b/c%ç' };
+    await putSource();
+    const result = await reconcile(source, { apply: true, sessions: [session] });
+    const encoded = path.join(root, os.hostname(), 'claude', 'hestia-a%20b%2Fc%25%C3%A7', `${conversationId}.jsonl`);
+    expect(result).toMatchObject({ status: 'copied', destination: encoded });
+    expect(await readFile(encoded)).toEqual(await readFile(source));
+    const store = await import('../src/dialogue/store.js');
+    expect(store.dialogueFile(session, conversation)).toBe(encoded);
   });
 
   it('rejects the legacy flat provider/tmux layout without scanning or modifying it', async () => {

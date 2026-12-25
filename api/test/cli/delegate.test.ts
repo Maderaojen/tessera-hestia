@@ -29,8 +29,11 @@ function deps(patch: Partial<DelegateDeps> & { routes?: Record<string, unknown> 
 
 describe('hestia delegate', () => {
   it('parses done\'s options', () => {
-    expect(parseDoneArgs(['--report', 'ok'])).toEqual({ report: { text: 'ok' }, blocked: false });
-    expect(parseDoneArgs(['--report-file', 'r.md', '--blocked'])).toEqual({ report: { file: 'r.md' }, blocked: true });
+    expect(parseDoneArgs(['--report', 'ok'])).toEqual({ report: { text: 'ok' }, blocked: false, needsUser: false });
+    expect(parseDoneArgs(['--report-file', 'r.md', '--blocked'])).toEqual({ report: { file: 'r.md' }, blocked: true, needsUser: false });
+    // Only what only the user can answer goes to them (ADR 0124).
+    expect(parseDoneArgs(['--report', 'q', '--blocked', '--needs-user'])).toEqual({ report: { text: 'q' }, blocked: true, needsUser: true });
+    expect(parseDoneArgs(['--report', 'q', '--needs-user'])).toBe('--needs-user goes with --blocked');
     expect(parseDoneArgs([])).toMatch(/exactly one/);
     expect(parseDoneArgs(['--report', 'a', '--report-file', 'b'])).toMatch(/exactly one/);
     expect(parseDoneArgs(['--report'])).toMatch(/needs/);
@@ -118,6 +121,13 @@ describe('hestia delegate start / stop / status (the delegating LLM)', () => {
     });
     expect(logs[0]).toBe('ef56ab78 proposed');
     expect(logs[1]).toContain('等使用者在 App 核准');
+  });
+
+  it('says a start asked again is the one started already, not a second (ADR 0123)', async () => {
+    const { value, logs } = asParent({ routes: { '/delegations': { delegation: { id: 'ef56ab78', state: 'working', profileLabel: 'Codex CLI' }, already: true } } });
+    await delegateCommand(['start', '--task', 'Add a --json flag'], value);
+    expect(logs[0]).toBe('ef56ab78 working');
+    expect(logs[1]).toContain('剛才已經指派過');
   });
 
   it('refuses to start outside a tmux the app manages, or with an empty task', async () => {
@@ -209,6 +219,6 @@ describe('hestia delegate review (the delegating LLM)', () => {
       routes: { '/delegations/ab12cd34/deliver': { delegation: { id: 'ab12cd34', state: 'reviewing', workspace: { branch: 'delegate/ab12cd34' } } } },
     });
     await delegateCommand(['done', '--report', 'done'], value);
-    expect(logs[0]).toContain('先給發起的 LLM 審');
+    expect(logs[0]).toContain('先由發起的 LLM 審查');
   });
 });

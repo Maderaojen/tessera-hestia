@@ -1,0 +1,33 @@
+{
+  "Version": "1.104.1-t7f4efe814-g4939ea2e4",
+  "TUN": true,
+  "BackendState": "Running",
+  "HaveNodeKey": true,
+  "AuthURL": "",
+  "TailscaleIPs": [
+    "100.64.0.1",
+    "fd7a:115c:a1e0::1"
+  ],
+  "Self": {
+    "ID": "nSELF",
+    "HostName": "host-a",
+    "DNSName": "host-a.tail0000.ts.net.",
+    "OS": "macOS",
+    "TailscaleIPs": [
+      "100.64.0.1",
+      "fd7a:115c:a1e0::1"
+    ],
+    "Online": true
+  },
+  "MagicDNSSuffix": "tail0000.ts.net",
+  "CurrentTailnet": {
+    "Name": "example.github",
+    "MagicDNSSuffix": "tail0000.ts.net",
+    "MagicDNSEnabled": true
+  },
+  "CertDomains": [
+    "host-a.tail0000.ts.net"
+  ],
+  "Peer": {},
+  "User": {}
+}

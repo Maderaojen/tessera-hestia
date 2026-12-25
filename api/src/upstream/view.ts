@@ -1,7 +1,7 @@
 import { stat } from 'node:fs/promises';
-import { dialogueFile } from '../dialogue-store.js';
-import { recapFilePath } from '../recap/store.js';
-import * as registry from '../registry.js';
+import { dialogueFile } from '../dialogue/store.js';
+import { conversationRecapFile } from '../module-host/conversation-recaps.js';
+import * as registry from '../registry/index.js';
 import { segmentRuntime } from '../runtimes/resolve.js';
 
 // Where an upstream conversation can be read (ADR 0023): a branch line's
@@ -15,7 +15,7 @@ export type UpstreamLocations = {
   // The CLI's own transcript, and its format (Agy's is a SQLite database).
   transcriptFile: string | null;
   transcriptFormat: 'jsonl' | 'sqlite' | null;
-  // Its recap, when it has one.
+  // Its recap, when it has one (the recap module's, module-host/conversation-recaps.ts).
   recapFile: string | null;
   // The user's request in the last turn read.
   lastRequest: string | null;
@@ -42,7 +42,7 @@ export async function readUpstream(sessionId: string, conversationId: string, up
   if (!session || !conversation) return { ...EMPTY };
   const archive = conversation.provider ? dialogueFile(session, conversation) : null;
   const recap = conversation.provider
-    ? recapFilePath({ sessionId, tmuxName: session.tmuxName, projectId: session.projectId, conversationId, provider: conversation.provider })
+    ? await conversationRecapFile({ sessionId, tmuxName: session.tmuxName, projectId: session.projectId ?? null, conversationId, provider: conversation.provider })
     : null;
   const transcript = conversation.transcript.state === 'resolved' ? conversation.transcript.file : null;
   const last = conversation.turns[Math.min(upTo ?? conversation.turns.length, conversation.turns.length) - 1];
@@ -50,7 +50,7 @@ export async function readUpstream(sessionId: string, conversationId: string, up
     archiveFile: archive && await exists(archive) ? archive : null,
     transcriptFile: transcript,
     transcriptFormat: transcript ? (segmentRuntime(conversation)?.runtimeId === 'agy' ? 'sqlite' : 'jsonl') : null,
-    recapFile: recap && await exists(recap) ? recap : null,
+    recapFile: recap,
     lastRequest: last?.user.text ?? null,
     turns: conversation.turns.length,
     lastIndex: last?.index ?? null,

@@ -1,4 +1,4 @@
-import type { ConversationSegment, ManagedSession } from '../types.js';
+import type { ConversationSegment, ManagedSession } from '../records/types.js';
 
 type SegmentStart = Pick<ConversationSegment,
   'id' | 'provider' | 'runtimeId' | 'launchProfile' | 'providerSessionId' | 'startedAt' | 'startReason' | 'transcriptTurnOffset'>;

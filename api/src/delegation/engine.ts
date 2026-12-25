@@ -4,20 +4,22 @@ import type {
   DelegationSettingsPatch, DelegationSettingsResponse, DeliverDelegationRequest, ReviewDelegationRequest, SessionDelegationPatch,
   SessionDelegationResponse, StartDelegationRequest,
 } from '../contract/delegation.js';
+import { DELEGATION_REPEAT_WITHIN_MS } from '../contract/delegation.js';
 import type { ErrorCode } from '../contract/errors.js';
-import { newLaunchGuard } from '../contract/launch-guard.js';
 import type { JsonFileStore } from '@maderaojen/json-file-store';
 import { prompt, t } from '../i18n/index.js';
 import { advanceOutbox } from './outbox.js';
 import {
-  allows, applyOverridePatch, branchName, checkConcurrent, checkDepth, checkInitiation, checkQuota, DEFAULT_LIMITS, DEFAULT_PREFERENCES,
+  allows, applyOverridePatch, madeAlready, branchName, checkConcurrent, checkDepth, checkInitiation, checkQuota, DEFAULT_LIMITS, DEFAULT_PREFERENCES,
   defaultTitle, depthOf, effectiveLimits, effectivePreferences, gateQuota, isTerminal, llmSendBacks, looserLimit, lowQuotaDecision, pickIsolation,
-  pickProfile, proposalExpired, routeDelivery, shouldNotify, type CheckRefusal, type DelegationAction,
+  pickProfile, proposalExpired, routeDelivery, notifyLevelOf, shouldNotify, type CheckRefusal, type DelegationAction,
 } from './policy.js';
 import type { DelegationPorts } from './ports.js';
 import { addReport, attentionText, dropUnsentReview, setState, toChild, toParent, type StepContext } from './record.js';
 import { advanceStartup, newStartup, toWorking } from './startup.js';
 import { watchDelegation } from './watch.js';
+import { makeWayForRelaunch, startupAgain } from '../spawn/relaunch.js';
+import { createSpawnRunner, type SpawnRunner } from '../spawn/runner.js';
 
 export type { DelegationPorts } from './ports.js';
 
@@ -65,24 +67,34 @@ export function decodeDelegationState(raw: unknown): DelegationState {
     // Written before the delegating conversation's length was kept.
     delegation.parentTurnsAtStart ??= null;
     delegation.outbox = Array.isArray(delegation.outbox) ? delegation.outbox.filter((item) => item && typeof item.event === 'string') : [];
+    // Written before 2026-12-23, the system's delegations under an older name.
+    if (delegation.initiator !== 'user' && delegation.initiator !== 'llm') delegation.initiator = 'system';
     state.delegations[id] = delegation;
   }
   return state;
 }
 
+/** A delegation the same start made within DELEGATION_REPEAT_WITHIN_MS and still on (not ended): asked again by the LLM, it is the answer. */
+function sameStartOn(state: DelegationState, request: StartDelegationRequest, folder: string | null, initiator: DelegationInitiator, profileId: string, now: Date): Delegation | null {
+  const task = request.task.trim();
+  const title = request.title?.trim() || defaultTitle(request.task);
+  return Object.values(state.delegations).find((d) => d.parentSessionId === request.parentSessionId && d.initiator === initiator
+    && d.profileId === profileId && d.task.trim() === task && d.title === title && (d.folder ?? null) === folder
+    && !isTerminal(d.state) && now.getTime() - Date.parse(d.createdAt) < DELEGATION_REPEAT_WITHIN_MS) ?? null;
+}
+
 export type DelegationRefusal = { ok: false; status: 400 | 403 | 404 | 409; code: ErrorCode; message: string; params?: Record<string, string> };
-export type DelegationResult = { ok: true; delegation: Delegation } | DelegationRefusal;
+/** `already` (ADR 0123): the action was made already — nothing changed, the delegation as it is. */
+export type DelegationResult = { ok: true; delegation: Delegation; already?: true } | DelegationRefusal;
 export type SessionSettingsResult = { ok: true; view: SessionDelegationResponse } | DelegationRefusal;
 
 /** Who stops (or reviews) it: the user (their login), or the delegating LLM from its own session. */
 export type StopBy = { by: 'user' } | { by: 'parent'; sessionId: string };
 export type ReviewBy = StopBy;
 
-export type DelegationEngine = {
-  start(): void;
-  stop(): void;
-  // Moves every delegation that isn't over one step on.
-  advance(): Promise<void>;
+// Moving every delegation that isn't over one step on is the runner's:
+// start, stop, advance, relocate.
+export type DelegationEngine = Pick<SpawnRunner, 'start' | 'stop' | 'advance' | 'relocate'> & {
   list(filter: { sessionId?: string; active?: boolean }): Promise<Delegation[]>;
   get(id: string): Promise<Delegation | null>;
   // Where its delivery has been merged (DelegationDetailResponse); null when unknown.
@@ -132,19 +144,10 @@ function sendBack(ctx: StepContext, delegation: Delegation, by: 'parent' | 'user
   setState(ctx, delegation, 'working');
   toChild(ctx, delegation);
   const line = feedback.split('\n').find((candidate) => candidate.trim())?.trim() ?? '';
-  if (by === 'parent') ctx.notify(delegation, t('delegation.push.sentBack', { round: delegation.round, line: line.length > 120 ? `${line.slice(0, 120)}…` : line }), 'all');
+  if (by === 'parent') ctx.notify(delegation, t('delegation.push.sentBack', { round: delegation.round, line: line.length > 120 ? `${line.slice(0, 120)}…` : line }), 'delegation.progress');
 }
 
 export function createDelegationEngine(ports: DelegationPorts, store: JsonFileStore<DelegationState>): DelegationEngine {
-  let timer: ReturnType<typeof setInterval> | null = null;
-  // Steps and API actions all read-modify-write one file; one at a time.
-  let queue: Promise<unknown> = Promise.resolve();
-  const serial = <T>(work: () => Promise<T>): Promise<T> => {
-    const next = queue.then(work, work);
-    queue = next.catch(() => undefined);
-    return next;
-  };
-
   // What applies to a delegating session: the global settings, then its own.
   function settingsFor(state: DelegationState, sessionId: string | null): { preferences: DelegationPreferences; limits: DelegationLimits } {
     const own = sessionId ? state.sessions[sessionId] : undefined;
@@ -158,9 +161,9 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
       preferences,
       limits,
       now: ports.now(),
-      notify: (target, body, level = 'key') => {
-        if (!shouldNotify(level, preferences.notify)) return;
-        void ports.notify(structuredClone(target), body).catch((err: unknown) => console.warn('[delegation] notify failed', err));
+      notify: (target, body, event = 'delegation.needs_you') => {
+        if (!shouldNotify(notifyLevelOf(event), preferences.notify)) return;
+        void ports.notify(structuredClone(target), body, event).catch((err: unknown) => console.warn('[delegation] notify failed', err));
       },
     };
   }
@@ -214,42 +217,29 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
     if (delegation.outbox.length) await advanceOutbox(ctx, delegation, busyParents);
   }
 
-  async function advanceOnce(): Promise<void> {
-    const state = await store.load();
-    let changed = false;
-    const busyParents = new Set<string>();
-    for (const delegation of Object.values(state.delegations)) {
-      if (isTerminal(delegation.state) && !delegation.outbox.length) continue;
-      const before = JSON.stringify(delegation);
-      try {
-        await step(state, delegation, busyParents);
-      } catch (err) {
-        // Tried again on the next tick.
-        console.error(`[delegation] step for ${delegation.id} failed`, err);
-      }
-      if (JSON.stringify(delegation) !== before) {
-        delegation.updatedAt = ports.now().toISOString();
-        changed = true;
-      }
-    }
-    if (changed) await store.save(state);
-  }
+  const runner = createSpawnRunner<DelegationState, Delegation>({
+    name: 'delegation',
+    everyMs: DELEGATION_TICK_MS,
+    store,
+    recordsOf: (state) => state.delegations,
+    over: (delegation) => isTerminal(delegation.state) && !delegation.outbox.length,
+    pass(state) {
+      const busyParents = new Set<string>();
+      return (delegation) => step(state, delegation, busyParents);
+    },
+    changed: (delegation) => { delegation.updatedAt = ports.now().toISOString(); },
+  });
+  const { serial, kick } = runner;
 
-  const advance = () => serial(advanceOnce);
-
-  // Right after a change, rather than on the next tick, while running.
-  function kick(): void {
-    if (timer) setImmediate(() => void advance().catch((err: unknown) => console.error('[delegation] step failed', err)));
-  }
-
-  /** One delegation, changed by an API action and saved. */
-  function act(id: string, change: (state: DelegationState, delegation: Delegation, ctx: StepContext) => Promise<DelegationRefusal | null>): Promise<DelegationResult> {
+  /** One delegation, changed by an API action and saved; `ALREADY`: made already, nothing changed or saved (ADR 0123). */
+  function act(id: string, change: (state: DelegationState, delegation: Delegation, ctx: StepContext) => Promise<DelegationRefusal | typeof ALREADY | null>): Promise<DelegationResult> {
     return serial(async (): Promise<DelegationResult> => {
       const state = await store.load();
       const delegation = state.delegations[id];
       if (!delegation) return refuse(404, 'not_found', 'not found');
       const ctx = context(state, delegation);
       const refused = await change(state, delegation, ctx);
+      if (refused === ALREADY) return { ok: true, delegation: structuredClone(delegation), already: true };
       if (refused) return refused;
       delegation.updatedAt = ctx.now.toISOString();
       await store.save(state);
@@ -268,6 +258,9 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
     };
   }
 
+  // 重複的動作是 no-op (ADR 0123): the action asked again where it left the delegation.
+  const ALREADY = 'already' as const;
+
   function guard(delegation: Delegation, action: DelegationAction): DelegationRefusal | null {
     return allows(delegation.state, action)
       ? null
@@ -275,19 +268,10 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
   }
 
   return {
-    start() {
-      if (timer) return;
-      timer = setInterval(() => {
-        void advance().catch((err: unknown) => console.error('[delegation] step failed', err));
-      }, DELEGATION_TICK_MS);
-      timer.unref?.();
-      kick();
-    },
-    stop() {
-      if (timer) clearInterval(timer);
-      timer = null;
-    },
-    advance,
+    start: runner.start,
+    stop: runner.stop,
+    advance: runner.advance,
+    relocate: runner.relocate,
     async list(filter) {
       const state = await store.load();
       return Object.values(state.delegations)
@@ -327,8 +311,20 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
           ...(request.permissionMode ? { requested: request.permissionMode } : {}),
         });
         if (!permission.ok) return refuse(400, permission.code, permission.message);
-        const isolation = pickIsolation(initiator, request.isolation, preferences.isolation);
+        // A folder asked for (a ticket's workspace) is worked in as it is, shared.
+        let folder: string | null = null;
+        if (request.cwd !== undefined) {
+          if (request.isolation === 'worktree') return refuse(400, 'invalid_request', 'a folder to work in is shared; leave out isolation worktree');
+          folder = await ports.folderInProject(parent.projectId, request.cwd);
+          if (!folder) return refuse(400, 'path_outside_project', 'the folder is not one of the delegating session\'s project');
+        }
+        const isolation = folder ? { ok: true as const, isolation: 'shared' as const } : pickIsolation(initiator, request.isolation, preferences.isolation);
         if (!isolation.ok) return isolation;
+        // Asked again by the delegating LLM (ADR 0123: `agent new` run again after a time out): the same start from the
+        // same session, the first still on — that one, not a second. The user's own presses carry an Idempotency-Key
+        // each (contract/idempotency.ts); two the same on purpose are theirs to start.
+        const again = initiator === 'llm' ? sameStartOn(state, request, folder, initiator, profile.id, ports.now()) : null;
+        if (again) return { ok: true, delegation: structuredClone(again), already: true };
         const depth = depthOf(delegationOf(state, request.parentSessionId)?.depth ?? null);
         const limits = await checkLimits(state, {
           parentSessionId: request.parentSessionId, depth, profileId: profile.id, excluding: null, initiator, confirmLowQuota: request.confirmLowQuota === true,
@@ -340,7 +336,7 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
         while (state.delegations[id]) id = ports.newId();
         const title = request.title?.trim() || defaultTitle(request.task);
         // Planned now (read only); a proposal is planned again when approved.
-        const workspace = await ports.planWorkspace({ id, branch: branchName(id, title), parentCwd: parent.cwd, isolation: isolation.isolation });
+        const workspace = await ports.planWorkspace({ id, branch: branchName(id, title), parentCwd: folder ?? parent.cwd, isolation: isolation.isolation });
         const propose = initiation.propose;
         const delegation: Delegation = {
           id,
@@ -350,13 +346,18 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
           parentSessionId: request.parentSessionId,
           parentConversationId: parent.conversationId,
           parentTurnsAtStart: null,
-          childSessionId: null,
+          // Chosen now when it starts at once (a proposal's when approved,
+          // startup.ts prepare): the caller can name its session before it
+          // is made (ModuleHost.delegations, ADR 0107), as a fork's is.
+          childSessionId: propose ? null : ports.newSessionId(),
           depth,
           profileId: profile.id,
           profileLabel: profile.label,
           permissionMode: permission.mode,
           profileHistory: [{ profileId: profile.id, at: now }],
           workspace,
+          ...(folder ? { folder } : {}),
+          ...(folder && initiator === 'system' && request.ticketWorktree === true ? { trustFolder: folder } : {}),
           task: request.task,
           briefFile: briefFileOf(workspace.path, id),
           state: propose ? 'proposed' : 'starting',
@@ -379,7 +380,7 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
         if (limits.overridden) addReport(ctx, delegation, { kind: 'decision', by: 'user', text: lowQuotaDecision(limits.overridden) });
         await store.save(state);
         if (propose) ctx.notify(delegation, t('delegation.push.proposed', { from: parent.profileLabel ?? 'LLM', to: profile.label }));
-        else if (initiator === 'llm') ctx.notify(delegation, t('delegation.push.llmStarted', { to: profile.label }), 'all');
+        else if (initiator === 'llm') ctx.notify(delegation, t('delegation.push.llmStarted', { to: profile.label }), 'delegation.progress');
         kick();
         return { ok: true, delegation: structuredClone(delegation) };
       });
@@ -391,18 +392,11 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
         }
         const child = await ports.readChild(delegation.childSessionId);
         if (!child) return refuse(409, 'delegation_state', 'its session is gone', { state: delegation.state });
-        if (child.running || child.switching || child.launching) {
-          // Stuck on a screen before its brief went in (an update menu, one
-          // the app doesn't know): it has done no work yet, so its tmux is
-          // closed first and made again by the start.
-          if (!stuckBeforeBrief(delegation) || child.switching) return refuse(409, 'cli_already_running', 'its CLI is still running');
-          const closed = await ports.closeChild(delegation.childSessionId, true);
-          if (!closed.ok) return refuse(409, 'cli_already_running', `its CLI could not be ended: ${closed.reason}`);
-        }
-        // From the top: each step finds what is already there and moves on.
-        // The automatic relaunches already done still count against their cap.
-        const relaunches = delegation.startup?.guard?.relaunches ?? 0;
-        delegation.startup = { ...newStartup(ctx.now.toISOString()), guard: { ...newLaunchGuard(), relaunches } };
+        const refused = await makeWayForRelaunch(ports, {
+          sessionId: delegation.childSessionId, child, startup: delegation.startup, needsUser: delegation.state === 'needs_attention',
+        });
+        if (refused) return refuse(409, 'cli_already_running', refused);
+        delegation.startup = startupAgain(delegation.startup, ctx.now.toISOString());
         addReport(ctx, delegation, { kind: 'decision', by: 'user', text: prompt('delegation.record.userRelaunched') });
         setState(ctx, delegation, 'starting');
         return null;
@@ -410,6 +404,7 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
     },
     approve(id) {
       return act(id, async (state, delegation, ctx) => {
+        if (madeAlready(delegation, 'approve')) return ALREADY;
         const refused = guard(delegation, 'approve');
         if (refused) return refused;
         const parent = delegation.parentSessionId ? await ports.readParent(delegation.parentSessionId) : null;
@@ -426,7 +421,7 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
         if (!limits.ok) return limits;
         // From the delegating session's HEAD now, not when it was proposed.
         delegation.workspace = await ports.planWorkspace({
-          id: delegation.id, branch: branchName(delegation.id, delegation.title), parentCwd: parent.cwd, isolation: delegation.workspace.isolation,
+          id: delegation.id, branch: branchName(delegation.id, delegation.title), parentCwd: delegation.folder ?? parent.cwd, isolation: delegation.workspace.isolation,
         });
         delegation.briefFile = briefFileOf(delegation.workspace.path, delegation.id);
         delegation.parentConversationId = parent.conversationId;
@@ -440,6 +435,7 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
     },
     decline(id) {
       return act(id, async (_state, delegation, ctx) => {
+        if (madeAlready(delegation, 'decline')) return ALREADY;
         const refused = guard(delegation, 'decline');
         if (refused) return refused;
         addReport(ctx, delegation, { kind: 'decision', by: 'user', text: prompt('delegation.record.userDeclined') });
@@ -453,15 +449,28 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
         // Within its first turn, while the launch guard still watches it
         // (ADR 0030): the brief is in, so it was at work already.
         const early = delegation.state === 'starting' && !!delegation.startup?.deliveredAt && !!delegation.startup.sentAt;
-        const refused = early ? null : guard(delegation, 'deliver');
+        // `agent done` again, the same report, once it was delivered: made already (ADR 0123) — the delegate's own session only.
+        const again = madeAlready(delegation, 'deliver', request.report);
+        const refused = early || again ? null : guard(delegation, 'deliver');
         if (refused) return refused;
         if (!(await ports.readChild(request.fromSessionId))) return refuse(400, 'not_in_managed_tmux', 'not called from a session the app manages');
         if (request.fromSessionId !== delegation.childSessionId) return refuse(400, 'invalid_request', 'only the delegate\'s own session can deliver it');
+        if (again) return ALREADY;
         if (early) toWorking(ctx, delegation, delegation.startup!.sentAt);
         if (request.blocked) {
           // Every question is passed on, even a second one in a row.
           const question = request.report.trim().split('\n')[0]?.slice(0, 200) || null;
           addReport(ctx, delegation, { kind: 'blocked', by: 'child', text: request.report });
+          // A technical question is the delegating conversation's to answer
+          // (ADR 0124; the user: 「我不要再看到這種技術讓我決策」): the user
+          // is told only of what only they can answer, or with no one else
+          // there to answer it.
+          const parentAlive = !!delegation.parentSessionId && !!(await ports.readChild(delegation.parentSessionId));
+          if (!request.needsUser && parentAlive) {
+            setState(ctx, delegation, 'working', 'asked_parent', question);
+            toParent(ctx, delegation, 'blocked');
+            return null;
+          }
           setState(ctx, delegation, 'needs_attention', 'blocked', question);
           ctx.notify(delegation, question ? t('format.text.labelValue', { label: attentionText(ctx, 'blocked'), value: question }) : attentionText(ctx, 'blocked'));
           toParent(ctx, delegation, 'blocked');
@@ -484,12 +493,12 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
         });
         if (route.state === 'reviewing') {
           setState(ctx, delegation, 'reviewing');
-          ctx.notify(delegation, t('delegation.push.deliveredForReview', { round: delegation.round }), 'all');
+          ctx.notify(delegation, t('delegation.push.deliveredForReview', { round: delegation.round }), 'delegation.progress');
           toParent(ctx, delegation, 'review');
           return null;
         }
         setState(ctx, delegation, 'delivered', route.reason);
-        ctx.notify(delegation, t(route.reason === 'review_rounds' ? 'delegation.push.deliveredRoundsUsed' : 'delegation.push.delivered'));
+        ctx.notify(delegation, t(route.reason === 'review_rounds' ? 'delegation.push.deliveredRoundsUsed' : 'delegation.push.delivered'), 'delegation.delivered');
         toParent(ctx, delegation, 'delivered');
         return null;
       });
@@ -514,7 +523,7 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
           addReport(ctx, delegation, { kind: 'review', by: 'parent', verdict: 'pass', text: feedback || prompt('delegation.record.parentPassed') });
           dropUnsentReview(delegation);
           setState(ctx, delegation, 'delivered', 'passed');
-          ctx.notify(delegation, t('delegation.push.parentPassed'));
+          ctx.notify(delegation, t('delegation.push.parentPassed'), 'delegation.delivered');
           return null;
         }
         if (!feedback) return refuse(400, 'invalid_request', 'say what to change (--feedback or --feedback-file)');
@@ -524,7 +533,7 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
           addReport(ctx, delegation, { kind: 'decision', by: 'system', text: prompt('delegation.record.roundsUsed', { max: ctx.limits.maxReviewRounds }) });
           dropUnsentReview(delegation);
           setState(ctx, delegation, 'delivered', 'review_rounds');
-          ctx.notify(delegation, t('delegation.push.sendBackRoundsUsed'));
+          ctx.notify(delegation, t('delegation.push.sendBackRoundsUsed'), 'delegation.delivered');
           return null;
         }
         sendBack(ctx, delegation, 'parent', feedback);
@@ -540,7 +549,8 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
           return refuse(400, 'invalid_request', 'it worked in the delegating session\'s own folder; there is no worktree to remove');
         }
         const deleteBranch = request.deleteBranch === true && !!ws.branch && !ws.branchDeletedAt;
-        if (ws.removedAt && !deleteBranch) return refuse(400, 'invalid_request', 'its worktree is removed already');
+        // Removed already (and its branch, when asked): made already (ADR 0123).
+        if (ws.removedAt && !deleteBranch) return ALREADY;
         // Refused for uncommitted work or an unmerged branch before the tmux is closed.
         const removable = await ports.workspaceRemovable(ws, { deleteBranch });
         if (removable) return refuse(409, removable.code, removable.message);
@@ -571,6 +581,7 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
     },
     accept(id) {
       return act(id, async (_state, delegation, ctx) => {
+        if (madeAlready(delegation, 'accept')) return ALREADY;
         const refused = guard(delegation, 'accept');
         if (refused) return refused;
         // Nothing is merged: the branch is the user's (or the delegating
@@ -584,6 +595,7 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
     },
     reject(id) {
       return act(id, async (_state, delegation, ctx) => {
+        if (madeAlready(delegation, 'reject')) return ALREADY;
         const refused = guard(delegation, 'reject');
         if (refused) return refused;
         addReport(ctx, delegation, { kind: 'decision', by: 'user', text: prompt('delegation.record.userRejected'), verdict: 'reject' });
@@ -595,12 +607,15 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
     },
     stopDelegation(id, by = { by: 'user' }) {
       return act(id, async (_state, delegation, ctx) => {
-        const refused = guard(delegation, 'stop');
+        // Over already (stopped, or ended otherwise): made already (ADR 0123), after who may ask is checked.
+        const again = madeAlready(delegation, 'stop');
+        const refused = again ? null : guard(delegation, 'stop');
         if (refused) return refused;
         if (by.by === 'parent') {
           if (!(await ports.readChild(by.sessionId))) return refuse(400, 'not_in_managed_tmux', 'not called from a session the app manages');
           if (by.sessionId !== delegation.parentSessionId) return refuse(400, 'invalid_request', 'only the delegating session can stop it');
         }
+        if (again) return ALREADY;
         // The reply in progress is stopped; the tmux and the worktree stay.
         if (delegation.childSessionId) {
           const child = await ports.readChild(delegation.childSessionId);
@@ -657,9 +672,4 @@ export function createDelegationEngine(ports: DelegationPorts, store: JsonFileSt
       });
     },
   };
-}
-
-/** Waiting on the user before its brief went in, so its CLI has done nothing yet (ADR 0030). */
-export function stuckBeforeBrief(delegation: Pick<Delegation, 'state' | 'startup'>): boolean {
-  return delegation.state === 'needs_attention' && delegation.startup?.stage === 'briefing' && !delegation.startup.deliveredAt;
 }

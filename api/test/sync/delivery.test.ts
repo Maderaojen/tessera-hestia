@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DELIVERY_ECHO_TIMEOUT_MS } from '../../src/config.js';
-import { dismissSend, reconcileSends, recordSend, sendTransitions } from '../../src/sync/delivery.js';
+import { dismissSend, isBangCommand, markCancelled, reconcileSends, recordSend, sendTransitions } from '../../src/sync/delivery.js';
 
 const T0 = Date.parse('2026-09-25T10:00:00.000Z');
 const at = (offsetMs: number) => new Date(T0 + offsetMs).toISOString();
@@ -21,6 +21,23 @@ describe('recordSend', () => {
     for (let index = 0; index < 20; index += 1) sends = recordSend(sends, `m${index}`, at(10 + index));
     expect(sends).toHaveLength(10);
     expect(sends.at(-1)?.text).toBe('m19');
+  });
+
+  it('skips `!` shell commands only when skipBang is enabled (Agy vs Claude)', () => {
+    expect(isBangCommand('!ls')).toBe(true);
+    expect(isBangCommand('! gh api user')).toBe(true);
+    expect(isBangCommand('!')).toBe(false);
+    expect(isBangCommand('!   ')).toBe(false);
+    expect(isBangCommand(' !ls')).toBe(false);
+
+    // Default (Claude Code): `!` commands stay tracked.
+    expect(recordSend(undefined, '!ls', at(0))).toEqual([{ text: '!ls', at: at(0), flagged: false }]);
+    // Agy (skipBang: true): `!` commands are skipped, while normal prompts and leading-space text stay tracked.
+    let sends = recordSend(undefined, '!ls', at(0), false, { skipBang: true });
+    sends = recordSend(sends, '! gh api user', at(1), false, { skipBang: true });
+    sends = recordSend(sends, '!', at(2), false, { skipBang: true });
+    sends = recordSend(sends, ' !ls', at(3), false, { skipBang: true });
+    expect(sends.map((send) => send.text)).toEqual(['!', ' !ls']);
   });
 });
 
@@ -68,6 +85,18 @@ describe('reconcileSends', () => {
     const sends = recordSend(undefined, 'hello', at(0));
     expect(reconcileSends(sends, [{ role: 'assistant', text: 'hello', ts: at(100) }], T0 + 200)).toBeNull();
   });
+
+  it('drops pre-existing non-cancelled bang sends when skipBang is enabled without emitting confirmed', () => {
+    const flaggedBang = { text: '!ls', at: at(0), flagged: true };
+    const cancelledBang = { text: '!pwd', at: at(100), flagged: true, cancelled: true };
+    const normal = { text: 'hello', at: at(200), flagged: true };
+    const before = [flaggedBang, cancelledBang, normal];
+    const after = reconcileSends(before, [], T0 + 300, undefined, [], { skipBang: true });
+    expect(after).toEqual([cancelledBang, normal]);
+    expect(sendTransitions(before, after!, { skipBang: true })).toEqual([]);
+    // Without skipBang (Claude), the flagged `!ls` stays tracked.
+    expect(reconcileSends(before, [], T0 + 300)).toBeNull();
+  });
 });
 
 describe('mid-reply sends', () => {
@@ -88,6 +117,17 @@ describe('mid-reply sends', () => {
     expect(reconcileSends(sends, [], later, later - 1_000)).toBeNull();
     // Reply over for the whole timeout: now it is.
     expect(reconcileSends(sends, [], later, later - DELIVERY_ECHO_TIMEOUT_MS)?.[0]?.flagged).toBe(true);
+  });
+
+  // A reply read as over for a while (a missed look at the screen, a long
+  // tool approval) flags the queued send; once the reply is seen going
+  // again it is plainly still waiting, so the flag comes off.
+  it('clears a flag already raised once the reply it waits on is seen again', () => {
+    const flagged = [{ ...recordSend(undefined, 'queued', at(0), true)[0]!, flagged: true }];
+    const later = T0 + 3 * DELIVERY_ECHO_TIMEOUT_MS;
+    expect(reconcileSends(flagged, [], later, later - 1_000)).toEqual([{ text: 'queued', at: at(0), flagged: false, midReply: true }]);
+    // Still over: it stays flagged, and nothing changes.
+    expect(reconcileSends(flagged, [], later, later - DELIVERY_ECHO_TIMEOUT_MS)).toBeNull();
   });
 
   it('keeps the plain clock for a send made from idle, even while its own reply runs', () => {
@@ -159,5 +199,31 @@ describe('dismissSend', () => {
     sends = recordSend(sends, 'b', at(1));
     expect(dismissSend(sends, at(0))).toEqual([{ text: 'b', at: at(1), flagged: false }]);
     expect(dismissSend(sends, at(99))).toBeNull();
+  });
+});
+
+// Esc before any reply: the CLI took the send back, though its user record
+// stays in the transcript (Claude Code 2.1.314, fixtures/cancelled-send).
+describe('cancelled sends', () => {
+  it('marks a tracked send cancelled, or tracks it again once it was confirmed', () => {
+    const tracked = recordSend(undefined, 'hello there', at(0));
+    expect(markCancelled(tracked, 'hello there', at(0))).toEqual([{ text: 'hello there', at: at(0), flagged: true, cancelled: true }]);
+    expect(markCancelled([], 'hello there', at(0))).toEqual([{ text: 'hello there', at: at(0), flagged: true, cancelled: true }]);
+  });
+
+  it('is never confirmed by its own user record left in the transcript', () => {
+    const sends = markCancelled([], 'hello there', at(0));
+    expect(reconcileSends(sends, [user('hello there', 500)], T0 + 1_000)).toBeNull();
+  });
+
+  it('leaves that record to a later send of the same words', () => {
+    const sends = recordSend(markCancelled([], 'hello there', at(0)), 'hello there', at(5_000));
+    expect(reconcileSends(sends, [user('hello there', 500), user('hello there', 5_200)], T0 + 6_000))
+      .toEqual([{ text: 'hello there', at: at(0), flagged: true, cancelled: true }]);
+  });
+
+  it('makes no transition of its own', () => {
+    const sends = recordSend(undefined, 'hello there', at(0));
+    expect(sendTransitions(sends, markCancelled(sends, 'hello there', at(0)))).toEqual([]);
   });
 });

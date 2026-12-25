@@ -1,0 +1,9 @@
+{
+  "appPreviews.seen.start": "使用者在 Hestia 看過工單「{title}」的 App 預覽（分支 `{branch}`，{built} 建的那一版），按了「通過」。請現在跑這張工單改到的那些畫面的點擊測試（`{confirmRun}`，{confirmPick}），都過了就{landStep}。沒過就修好再跑；畫面又改了的話，先重建預覽（`{previewBuild}`）請使用者再看一次。",
+  "appPreviews.seen.landFirst": "使用者在 Hestia 看過工單「{title}」的 App 預覽（分支 `{branch}`，{built} 建的那一版），按了「通過」。請現在就{landStep}，不用先跑點擊測試：合併、上 dev 之後，主機會在 main 上跑這次改到的那些畫面的點擊測試（`{confirmRun}` 那一套，{confirmPick}），沒過的話這張工單會回到進行中，並告訴你是哪一項。送出前只跑這一輪的快檢查。畫面又改了的話，先重建預覽（`{previewBuild}`）請使用者再看一次。",
+  "appPreviews.seen.land": "使用者在 Hestia 看過工單「{title}」的 App 預覽（分支 `{branch}`，{built} 建的那一版），按了「通過」。請現在{landStep}。畫面又改了的話，先重建預覽（`{previewBuild}`）請使用者再看一次。",
+  "appPreviews.seen.landRun": "在這個工作區跑 `{land}`",
+  "appPreviews.seen.landOwnRules": "照這個 repo 的 README 或 CLAUDE.md 合併",
+  "appPreviews.seen.pickAny": "只跑相關的",
+  "appPreviews.seen.refsJoin": " ＋ "
+}

@@ -1,14 +1,15 @@
 import type { Request } from 'express';
-import { accountForRequest } from '../auth.js';
-import { recordSessionEvent } from '../session-events.js';
+import { isLocalToolRequest, sessionAccountForRequest } from '../auth/index.js';
+import { recordSessionEvent } from '../records/session-events.js';
 import type { TransitionResult } from '../services/transitions.js';
 
 // Who an HTTP request came from, for the session event log: the hestia
-// command on this machine (its local token), or the app as the signed-in user.
+// command on this machine (its local token, auth.ts isLocalToolRequest —
+// never a login that happens to be named `cli`), or the app as the
+// signed-in user.
 function requester(req: Request): { source: 'app' | 'cli'; actor?: string } {
-  const account = accountForRequest(req);
-  if (!account) return { source: 'app' };
-  if (account.username === 'cli' && account.localOnly) return { source: 'cli' };
+  const account = sessionAccountForRequest(req);
+  if (!account) return isLocalToolRequest(req) ? { source: 'cli' } : { source: 'app' };
   return account.username ? { source: 'app', actor: account.username } : { source: 'app' };
 }
 

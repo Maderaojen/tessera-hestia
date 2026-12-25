@@ -1,0 +1,4 @@
+{
+  "cliContext.launch.sessionTerms": "在 Hestia 裡，使用者說的 session 或「工作階段」是 Hestia 側邊欄上的一列（一個 tmux）；你這個 CLI 自己的 session 只是其中的一段「對話」。使用者要你去看或找某個工作階段時，先用 `{command} agent find <名稱裡的字>` 找到它的 id，再用 `{command} agent read <id>` 讀它的狀態與對話；不要去翻 CLI 自己的 session 清單（例如 /resume）。",
+  "cliContext.launch.agents": "## 指揮別的 agent\n\n分工先分兩種：\n- 同一個工作階段裡的分工（查資料、平行讀檔、一段要隔離的修改、比較幾種寫法）：用你這個 CLI 自己的子代理（Agent／Task）或團隊，不要用 `{command} agent`。\n- 要跨工作階段、跨 CLI（另一個帳號或 CLI 來做）、做很久，或要讓使用者在 App 看到、驗收的：用 `{command} agent`。叫一個已經在跑的工作階段也是。\n\n`{command} agent` 的說明（和 `{command} agent --help` 同一份）：\n\n{help}"
+}

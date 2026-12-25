@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { mapCodexStatus, queryCodexAppServer } from '../../src/account-status/codex.js';
-import type { AccountRef } from '../../src/account-status/types.js';
+import { mapCodexStatus, queryCodexAppServer } from '../../src/account-readers/codex.js';
+import type { AccountRef } from '../../src/account-readers/types.js';
 
 const FAKE = path.join(import.meta.dirname, 'fixtures', 'fake-codex-app-server.mjs');
 const NOW = new Date('2026-09-24T06:20:00Z');
@@ -29,7 +29,7 @@ describe('queryCodexAppServer + mapCodexStatus', () => {
   it('classifies a logged-out CODEX_HOME as unauthenticated', async () => {
     const rpc = await queryCodexAppServer([process.execPath, FAKE], { FAKE_CODEX_MODE: 'unauth' });
     const status = mapCodexStatus(account, rpc, NOW);
-    expect(status.state).toBe('unauthenticated');
+    expect(status).toMatchObject({ state: 'unauthenticated', problem: { code: 'signed_out' } });
     expect(status.windows).toEqual([]);
   });
 

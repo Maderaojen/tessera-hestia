@@ -4,9 +4,11 @@ import path from 'node:path';
 import { WORKTREES_DIR, WORKTREES_FALLBACK_DIR } from '../config.js';
 import type { SpawnIsolation, SpawnWorkspace } from '../contract/workspace.js';
 import type { ErrorCode } from '../contract/errors.js';
-import { isDeniedPath } from '../files/denied-paths.js';
+import { isDeniedPath } from '../denied-paths/index.js';
 import { repoInfo } from '../git/repo-reader.js';
-import { addWorktree, branchExists, currentBranch, deleteMergedBranch, headCommit, headContains, isClean, isMerged, pruneWorktrees, removeWorktree } from '../git/worktree.js';
+import { landedIn } from '../git/landing.js';
+import { addWorktree, branchExists, currentBranch, deleteMergedBranch, headCommit, isClean, isMerged, madeCommits, pruneWorktrees, removeWorktree } from '../git/worktree.js';
+import { sweepRemovedWorktree } from '../host-load/worktree-leftovers.js';
 import { worktreeFolderName, worktreesHomeName, type SpawnKind } from './naming.js';
 
 // A delegation's or a branch line's own worktree, against real git: planned
@@ -94,16 +96,34 @@ export async function workspaceState(workspace: SpawnWorkspace): Promise<{ clean
 }
 
 /**
- * The branch the repo it was cut from has checked out ('HEAD' when
- * detached), when that has `head` — the commit its work was delivered at —
- * and `head` is more than where it started; null otherwise (nothing
- * delivered, nothing new, not merged, or not a repo).
+ * Whether its work has landed, the one rule for every worktree Hestia
+ * opens (a ticket's, a delegation's, a branch line's): `merged` names the
+ * branch `head` — the commit its work was delivered at — has landed in
+ * (git/landing.ts: the main checkout's branch, or the default branch here
+ * or on origin), only when `head` is more than where it started and the
+ * branch has a commit of its own (git/worktree.ts madeCommits). A branch
+ * moved onto a newer main without one (`git rebase origin/main` just after
+ * opening) points at a commit main has, as a merged one does, yet nothing
+ * of it was merged: that is `fresh`, never `merged` (Q-T954 for a ticket's,
+ * Q-T966 for a delegation's and a branch line's). No reflog to tell
+ * (`own` null) is taken as fresh: kept rather than removed. A shared
+ * workspace has no branch of its own: its delivered commit is its work.
  */
+export type WorkLanding = { merged: string | null; fresh: boolean; own: boolean | null };
+
+export async function workLanding(workspace: SpawnWorkspace, head: string | null): Promise<WorkLanding> {
+  const { repoRoot, baseCommit, branch } = workspace;
+  if (!repoRoot || !head || head === baseCommit) return { merged: null, fresh: false, own: null };
+  const [into, own] = await Promise.all([
+    landedIn(repoRoot, head),
+    workspace.isolation === 'worktree' && branch ? madeCommits(repoRoot, branch) : Promise.resolve(true),
+  ]);
+  return { merged: into && own === true ? into : null, fresh: !!into && own !== true, own };
+}
+
+/** The branch its work has landed in (workLanding `merged`); null otherwise (nothing delivered, nothing new or of its own, not merged, or not a repo). */
 export async function mergedInto(workspace: SpawnWorkspace, head: string | null): Promise<string | null> {
-  const { repoRoot, baseCommit } = workspace;
-  if (!repoRoot || !head || head === baseCommit) return null;
-  if (!(await headContains(repoRoot, head))) return null;
-  return await currentBranch(repoRoot).catch(() => null) ?? 'HEAD';
+  return (await workLanding(workspace, head)).merged;
 }
 
 /** What removing this worktree (and branch) would be refused for; null when nothing. */
@@ -122,7 +142,7 @@ export async function removalRefusal(workspace: SpawnWorkspace, { deleteBranch }
 /**
  * Removes the worktree (only with nothing uncommitted; skipped when
  * `removedAt` says it is gone already), and with `deleteBranch` its branch
- * (only a merged one, `git branch -d`). Nothing is done when either is
+ * (only one merged into HEAD: deleteMergedBranch). Nothing is done when either is
  * refused. Throws when git fails.
  */
 export async function removeWorkspace(workspace: SpawnWorkspace, { deleteBranch }: { deleteBranch: boolean }): Promise<
@@ -136,7 +156,9 @@ export async function removeWorkspace(workspace: SpawnWorkspace, { deleteBranch 
   let removed = false;
   if (!workspace.removedAt) {
     if (await exists(worktree)) {
-      await removeWorktree(repoRoot, worktree);
+      // Its folder moved aside and not deleted: tessera-fleet's sweep removes it (ADR 0120), not a retry here.
+      const left = await removeWorktree(repoRoot, worktree);
+      if (left) void sweepRemovedWorktree(left);
     } else {
       // Removed by hand already: git only has to forget it.
       await pruneWorktrees(repoRoot);

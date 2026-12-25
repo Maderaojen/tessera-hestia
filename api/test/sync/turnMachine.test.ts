@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { STUCK_HINT_MS } from '../../src/config.js';
 import { nextTurn, turnStateOf, type TurnEffect, type TurnEvent, type TurnState } from '../../src/sync/turnMachine.js';
 import type { TurnChanges } from '../../src/sync/turns.js';
-import { statusForPhase, turnPhaseOf, type PendingInteraction, type LegacySessionStatus, type Turn, type TurnPhase } from '../../src/types.js';
+import { statusForPhase, turnPhaseOf, type PendingInteraction, type LegacySessionStatus, type Turn, type TurnEndReason, type TurnPhase } from '../../src/records/types.js';
 
 const turn = (n: number, reply = `reply ${n}`): Turn => ({
   index: n,
@@ -20,13 +20,16 @@ function state(phase: TurnPhase | null, overrides: Partial<TurnState> = {}): Tur
   return { phase, pendingToolUseId: null, lastError: null, stuck: false, paneActivity: 'unknown', ...overrides };
 }
 
-const FINISH: TurnEffect[] = [
+// endedBy: what said the turn was over (notifications/index.ts only announces
+// one the transcript ended).
+const finish = (endedBy: TurnEndReason): TurnEffect[] => [
   { kind: 'restart_turn_watch' },
-  { kind: 'enter_phase', phase: 'idle' },
+  { kind: 'enter_phase', phase: 'idle', endedBy },
   { kind: 'clear_last_error' },
   { kind: 'set_pane_activity', value: 'unknown' },
 ];
-const UNLOCK: TurnEffect[] = [{ kind: 'enter_phase', phase: 'idle' }, { kind: 'clear_pending' }, { kind: 'clear_last_error' }];
+const FINISH = finish('transcript');
+const unlock = (endedBy: TurnEndReason): TurnEffect[] => [{ kind: 'enter_phase', phase: 'idle', endedBy }, { kind: 'clear_pending' }, { kind: 'clear_last_error' }];
 
 type Row = { name: string; current: TurnState; event: TurnEvent; phase: TurnPhase | null; effects: TurnEffect[] };
 
@@ -114,14 +117,21 @@ const TABLE: Row[] = [
     current: state('replying'),
     event: { type: 'transcript_settled', turnComplete: null, awaitedLanded: true, paneIdleLongEnough: false, changes: NEW },
     phase: 'idle',
-    effects: [...FINISH, { kind: 'import_turns', changes: NEW }],
+    effects: [...finish('quiescence'), { kind: 'import_turns', changes: NEW }],
+  },
+  {
+    name: 'replying + quiet + completion unknown + new turn while pane is busy → replying, imports what is there',
+    current: state('replying', { paneActivity: 'busy' }),
+    event: { type: 'transcript_settled', turnComplete: null, awaitedLanded: true, paneIdleLongEnough: false, changes: NEW },
+    phase: 'replying',
+    effects: [{ kind: 'import_turns', changes: NEW }],
   },
   {
     name: 'replying + quiet + incomplete + pane idle long enough → idle, imports what exists',
     current: state('replying', { paneActivity: 'idle' }),
     event: { type: 'transcript_settled', turnComplete: false, awaitedLanded: false, paneIdleLongEnough: true, changes: NONE },
     phase: 'idle',
-    effects: [...FINISH, { kind: 'import_turns', changes: NONE }],
+    effects: [...finish('pane'), { kind: 'import_turns', changes: NONE }],
   },
   {
     name: 'replying + unfinished turn with text so far → replying, imports it',
@@ -165,10 +175,31 @@ const TABLE: Row[] = [
     phase: 'replying',
     effects: [{ kind: 'clear_stuck_hint' }],
   },
-  { name: 'replying + stop → idle', current: state('replying', { stuck: true }), event: { type: 'stop' }, phase: 'idle', effects: UNLOCK },
-  { name: 'awaiting_approval + stop → idle', current: state('awaiting_approval', { pendingToolUseId: 't1' }), event: { type: 'stop' }, phase: 'idle', effects: UNLOCK },
-  { name: 'replying + manual resume → idle', current: state('replying'), event: { type: 'manual_resume' }, phase: 'idle', effects: UNLOCK },
-  { name: 'awaiting_approval + manual resume → idle', current: state('awaiting_approval', { pendingToolUseId: 't1' }), event: { type: 'manual_resume' }, phase: 'idle', effects: UNLOCK },
+  { name: 'replying + stop → idle', current: state('replying', { stuck: true }), event: { type: 'stop' }, phase: 'idle', effects: unlock('stop') },
+  { name: 'awaiting_approval + stop → idle', current: state('awaiting_approval', { pendingToolUseId: 't1' }), event: { type: 'stop' }, phase: 'idle', effects: unlock('stop') },
+  ...(['replying', 'awaiting_approval'] as const).map((phase): Row => ({
+    name: `${phase} + send cancelled by the CLI → idle, the send recorded as cancelled`,
+    current: state(phase, { pendingToolUseId: 't1', stuck: true, paneActivity: 'idle' }),
+    event: { type: 'send_cancelled', text: 'hi', at: 'T', offer: true },
+    phase: 'idle',
+    effects: [
+      { kind: 'restart_turn_watch' },
+      { kind: 'enter_phase', phase: 'idle', endedBy: 'cancelled' },
+      { kind: 'clear_pending' },
+      { kind: 'clear_last_error' },
+      { kind: 'set_pane_activity', value: 'unknown' },
+      { kind: 'record_cancelled', text: 'hi', at: 'T', offer: true },
+    ],
+  })),
+  {
+    name: 'idle (after a stop) + send cancelled by the CLI → idle, the send recorded as cancelled',
+    current: state('idle'),
+    event: { type: 'send_cancelled', text: 'hi', at: 'T', offer: false },
+    phase: 'idle',
+    effects: [{ kind: 'record_cancelled', text: 'hi', at: 'T', offer: false }],
+  },
+  { name: 'replying + manual resume → idle', current: state('replying'), event: { type: 'manual_resume' }, phase: 'idle', effects: unlock('manual_resume') },
+  { name: 'awaiting_approval + manual resume → idle', current: state('awaiting_approval', { pendingToolUseId: 't1' }), event: { type: 'manual_resume' }, phase: 'idle', effects: unlock('manual_resume') },
   ...(['idle', 'replying', 'awaiting_approval', null] as const).map((phase): Row => ({
     name: `${phase ?? 'no turn'} + runtime left ready → idle, clears what the turn left behind`,
     current: state(phase, { pendingToolUseId: 't1', stuck: true, lastError: 'launch failed', paneActivity: 'busy' }),
@@ -177,6 +208,42 @@ const TABLE: Row[] = [
     // A lifecycle error in lastError is kept; only the turn's hint goes.
     effects: [{ kind: 'clear_pending' }, { kind: 'clear_stuck_hint' }, { kind: 'set_pane_activity', value: 'unknown' }],
   })),
+  // The CLI's Stop hook (cli-events/).
+  {
+    name: "replying + the hook's end → idle, ended by the hook, imports what is there",
+    current: state('replying'),
+    event: { type: 'cli_turn_ended', at: 'T', changes: NEW },
+    phase: 'idle',
+    effects: [...finish('hook'), { kind: 'note_cli_turn_end', at: 'T' }, { kind: 'import_turns', changes: NEW }],
+  },
+  {
+    name: "replying + the hook's end before the transcript has the reply → idle all the same",
+    current: state('replying'),
+    event: { type: 'cli_turn_ended', at: 'T', changes: NONE },
+    phase: 'idle',
+    effects: [...finish('hook'), { kind: 'note_cli_turn_end', at: 'T' }],
+  },
+  {
+    name: "awaiting_approval + the hook's end → idle, the prompt cleared (the import waits for the idle poll)",
+    current: state('awaiting_approval', { pendingToolUseId: 't1' }),
+    event: { type: 'cli_turn_ended', at: 'T', changes: NEW },
+    phase: 'idle',
+    effects: [...finish('hook'), { kind: 'clear_pending' }, { kind: 'note_cli_turn_end', at: 'T' }],
+  },
+  {
+    name: "idle + the hook's end (after a guess, a continuation, the CLI's own turn) → noted, imports",
+    current: state('idle'),
+    event: { type: 'cli_turn_ended', at: 'T', changes: GROWN },
+    phase: 'idle',
+    effects: [{ kind: 'note_cli_turn_end', at: 'T' }, { kind: 'import_turns', changes: GROWN }],
+  },
+  {
+    name: "no CLI running + the hook's end → nothing",
+    current: state(null),
+    event: { type: 'cli_turn_ended', at: 'T', changes: NEW },
+    phase: null,
+    effects: [],
+  },
 ];
 
 describe('nextTurn: the ADR transition table', () => {
@@ -215,6 +282,13 @@ describe('nextTurn: phase-1 behavior outside the table', () => {
     expect(nextTurn(state(phase), { type: 'pane_unsampled' })).toEqual({ phase, effects: [] });
   });
 
+  it('a transcript change while replying shows what is written, and never ends the turn', () => {
+    expect(nextTurn(state('replying'), { type: 'transcript_written', changes: NEW }))
+      .toEqual({ phase: 'replying', effects: [{ kind: 'import_turns', changes: NEW }] });
+    expect(nextTurn(state('replying'), { type: 'transcript_written', changes: GROWN }))
+      .toEqual({ phase: 'replying', effects: [{ kind: 'import_turns', changes: GROWN }] });
+  });
+
   it('the interrupted reply found after a stop is imported while idle', () => {
     expect(nextTurn(state('idle'), { type: 'interrupted_reply', changes: NEW }))
       .toEqual({ phase: 'idle', effects: [{ kind: 'import_turns', changes: NEW }] });
@@ -236,6 +310,7 @@ const NO_TRANSITION: { name: string; current: TurnState; event: TurnEvent }[] = 
   { name: 'stop while idle', current: state('idle'), event: { type: 'stop' } },
   { name: 'stop with no turn', current: state(null), event: { type: 'stop' } },
   { name: 'manual resume while idle', current: state('idle'), event: { type: 'manual_resume' } },
+  { name: 'send cancelled with no turn', current: state(null), event: { type: 'send_cancelled', text: 'x', at: 'T', offer: true } },
   { name: 'manual resume with no turn', current: state(null), event: { type: 'manual_resume' } },
   { name: 'terminal message while replying', current: state('replying'), event: { type: 'terminal_message', text: 'x', at: 'T' } },
   { name: 'terminal message while awaiting approval', current: state('awaiting_approval'), event: { type: 'terminal_message', text: 'x', at: 'T' } },
@@ -265,6 +340,9 @@ const NO_TRANSITION: { name: string; current: TurnState; event: TurnEvent }[] = 
   { name: 'replying: interrupted reply', current: state('replying'), event: { type: 'interrupted_reply', changes: NEW } },
   { name: 'awaiting approval: interrupted reply', current: state('awaiting_approval'), event: { type: 'interrupted_reply', changes: NEW } },
   { name: 'idle: interrupted reply with nothing to import', current: state('idle'), event: { type: 'interrupted_reply', changes: NONE } },
+  { name: 'replying: transcript written with nothing new', current: state('replying'), event: { type: 'transcript_written', changes: NONE } },
+  { name: 'idle: transcript written', current: state('idle'), event: { type: 'transcript_written', changes: NEW } },
+  { name: 'awaiting approval: transcript written', current: state('awaiting_approval'), event: { type: 'transcript_written', changes: NEW } },
 ];
 
 describe('nextTurn: combinations not in the table', () => {

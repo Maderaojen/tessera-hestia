@@ -168,4 +168,46 @@ describe('usage analytics service', () => {
     service.close(); await rm(dir, { recursive: true, force: true });
   });
 
+
+  // fseventsd on quasar (2026-12-09): every scan touched usage.sqlite's
+  // journal ~1,400 times, one per file it looked at. An idle minute should
+  // cost the ledger a handful of statements and one commit, whatever the
+  // number of files.
+  it('writes once and reads a fixed number of times on a scan where nothing changed', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'usage-io-'));
+    const root = path.join(dir, 'source'); await mkdir(root);
+    for (let i = 0; i < 40; i++) await writeFile(path.join(root, `s${i}.jsonl`), JSON.stringify(row(`r${i}`)) + '\n');
+    const service = createUsageAnalytics({ dbPath: path.join(dir, 'state', 'usage.sqlite'), discoverSources: async () => ({ sources: [{ id: 'a', root, accountId: 'a', label: 'A', provider: 'claude' as const }], warnings: [] }),
+      readBindings: async () => [{ provider: 'claude', sessionId: 's', startedAt: '2026-10-01T00:00:00Z', endedAt: null, projectId: 'p', projectLabel: 'P', tmuxId: 't', tmuxLabel: 'T', accountId: 'a' }] });
+    try {
+      await service.refresh();
+      expect((await service.summary(query)).totals.requestCount).toBe(40);
+      const before = service.io();
+      await service.refresh();
+      const idle = { writeTransactions: service.io().writeTransactions - before.writeTransactions, statements: service.io().statements - before.statements };
+      expect(idle.writeTransactions).toBe(1);
+      expect(idle.statements).toBeLessThanOrEqual(10);
+      // One file grows: its new event and cursor go in one commit, the
+      // scan's status in another; nothing for the other 39.
+      await appendFile(path.join(root, 's7.jsonl'), JSON.stringify(row('late')) + '\n');
+      const beforeAppend = service.io();
+      await service.refresh();
+      expect(service.io().writeTransactions - beforeAppend.writeTransactions).toBe(2);
+      expect((await service.summary(query)).totals.requestCount).toBe(41);
+    } finally { service.close(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it('commits a long log in a few batches, not one per piece read', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'usage-batch-'));
+    const root = path.join(dir, 'source'); await mkdir(root);
+    // ~2,000 events, about 600 KB: ten 64 KB reads.
+    await writeFile(path.join(root, 's.jsonl'), Array.from({ length: 2000 }, (_, i) => JSON.stringify({ ...row(`b${i}`), pad: 'x'.repeat(100) })).join('\n') + '\n');
+    const service = createUsageAnalytics({ dbPath: path.join(dir, 'state', 'usage.sqlite'), discoverSources: async () => ({ sources: [{ id: 'a', root, accountId: 'a', label: 'A', provider: 'claude' as const }], warnings: [] }) });
+    try {
+      await service.refresh();
+      expect((await service.summary(query)).totals.requestCount).toBe(2000);
+      // Events in batches of hundreds (the last with the cursor), the source, the scan's status.
+      expect(service.io().writeTransactions).toBeLessThanOrEqual(6);
+    } finally { service.close(); await rm(dir, { recursive: true, force: true }); }
+  });
 });

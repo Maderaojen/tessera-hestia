@@ -1,10 +1,11 @@
 import path from 'node:path';
-import { UUID_SHAPE } from '../ids.js';
+import { UUID_SHAPE } from '../records/ids.js';
 import { codexMessages, lastTurnBoundary, rolloutSearchRoots } from './codex.js';
-import { readFirstRecord, readJsonlLines, readTailRecords } from './jsonl.js';
+import { readFirstRecord, readJsonlDerived, readJsonlLines, readTailRecords } from './jsonl.js';
 import { walkFiles } from './locate.js';
 import type { Msg } from './msg.js';
-import type { OpenSubagent, SubagentStatus, SubagentSummary } from './types.js';
+import type { SubagentStatus, SubagentSummary } from '../contract/subagents.js';
+import type { OpenSubagent } from './types.js';
 
 // Codex's native subagents (multi-agent threads), verified against 0.162.1
 // (test/fixtures/subagents/codex.*.0.162.1.jsonl):
@@ -290,12 +291,11 @@ export async function readCodexSubagentRecords(sessionFilePath: string, agentId:
 // or set running again by a later interaction, with no completed or
 // interrupted since. Read every poll (sync/backgroundAgents.ts), so nothing
 // past the parent's cached records is touched.
-export async function openCodexSubagents(sessionFilePath: string): Promise<OpenSubagent[]> {
-  const records = await readJsonlLines(sessionFilePath);
-  if (!rolloutId(records)) return [];
-  return parentDrafts(records)
+// Asked every tick: worked out again only when the transcript changes.
+export function openCodexSubagents(sessionFilePath: string): Promise<OpenSubagent[]> {
+  return readJsonlDerived(sessionFilePath, 'open-subagents', (records) => (rolloutId(records) ? parentDrafts(records)
     .filter((draft) => draft.lastKind !== 'completed' && draft.lastKind !== 'interrupted')
-    .map((draft) => ({ agentId: draft.agentId, startedAt: draft.startedAt, since: draft.lastTs }));
+    .map((draft) => ({ agentId: draft.agentId, startedAt: draft.startedAt, since: draft.lastTs })) : []));
 }
 
 // Whether a child is still on a turn of its own, by the last turn boundary
@@ -303,7 +303,7 @@ export async function openCodexSubagents(sessionFilePath: string): Promise<OpenS
 // waits on a background child once the parent's turn is over). null when
 // its rollout can't be found or the tail has no boundary of its own.
 export async function codexSubagentStillRunning(sessionFilePath: string, agentId: string): Promise<boolean | null> {
-  const parentId = rolloutId(await readJsonlLines(sessionFilePath));
+  const parentId = await readJsonlDerived(sessionFilePath, 'rollout-id', rolloutId);
   if (!parentId) return null;
   const found = await locateChildRollout(sessionFilePath, parentId, agentId);
   const tail = found ? await readTailRecords(found.file) : null;

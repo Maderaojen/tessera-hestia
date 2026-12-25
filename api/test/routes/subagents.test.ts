@@ -1,17 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../../src/server.js';
-import { issueSessionToken } from '../../src/auth.js';
-import type { ManagedSession } from '../../src/types.js';
+import { issueSessionToken } from '../../src/auth/index.js';
+import type { ManagedSession } from '../../src/records/types.js';
 
-vi.mock('../../src/registry.js', () => ({
+vi.mock('../../src/registry/index.js', () => ({
   getSession: vi.fn(),
   listSessions: vi.fn(async () => []),
   reconcile: vi.fn(async () => {}),
 }));
 vi.mock('../../src/sync/binding.js', () => ({ resolvedBinding: vi.fn() }));
 
-const registry = await import('../../src/registry.js');
+const registry = await import('../../src/registry/index.js');
 const { resolvedBinding } = await import('../../src/sync/binding.js');
 
 const session = { id: 'sess-1', status: 'ready', providerLaunchedAt: '2026-10-10T01:00:00Z' } as ManagedSession;

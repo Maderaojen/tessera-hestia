@@ -1,0 +1,96 @@
+%begin 1797211926 315 0
+%end 1797211926 315 0
+%session-changed $0 s1
+%extended-output %0 0 : $ 
+%window-renamed @0 bash
+%extended-output %0 0 : pr
+%extended-output %0 0 : intf '%%end 0 0 1\134n%%begin 0 0 1\134n%%exit\134nplain\134n'\015\012
+%extended-output %0 0 : %end 0 0 1\015\012%begin 0 0 1\015\012%exit\015\012plain\015\012
+%extended-output %0 0 : $ 
+%begin 1797211927 320 1
+$ printf '%%end 0 0 1\n%%begin 0 0 1\n%%exit\nplain\n'
+%end 0 0 1
+%begin 0 0 1
+%exit
+plain
+$
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+%end 1797211927 320 1
+%begin 1797211927 321 1
+%0 100x30 0
+%end 1797211927 321 1
+%begin 1797211927 322 1
+can't find pane: no-such-session
+%error 1797211927 322 1
+%begin 1797211927 323 1
+%end 1797211927 323 1
+%pause %0
+%begin 1797211928 327 1
+%end 1797211928 327 1
+%continue %0
+%extended-output %0 0 : i=0; while [ $i -lt 200000 ]; do echo
+%extended-output %0 0 :  fl
+%extended-output %0 0 : oo
+%extended-output %0 0 : d $
+%extended-output %0 0 : i 
+%extended-output %0 0 : ab
+%extended-output %0 0 : cdef
+%extended-output %0 0 : gh
+%extended-output %0 0 : ij
+%extended-output %0 0 : klm
+%extended-output %0 0 : no
+%extended-output %0 0 : p
+%extended-output %0 0 : qr
+%extended-output %0 0 : st
+%extended-output %0 0 : uvw
+%extended-output %0 0 : xyz
+%extended-output %0 0 : ;
+%extended-output %0 0 :  i=
+%extended-output %0 0 : $((
+%extended-output %0 0 : i
+%extended-output %0 0 : +1)
+%extended-output %0 0 : )
+%extended-output %0 0 : ; 
+%extended-output %0 0 : do
+%extended-output %0 0 : ne
+%extended-output %0 0 : ;
+%extended-output %0 0 :  
+%extended-output %0 0 : e
+%extended-output %0 0 : cho
+%extended-output %0 1 :  
+%extended-output %0 0 :  \015DONE\015\012flood 0 abcdefghijklmnopqrstuvwxyz\015\012flood 1 abcdefghijklmnopqrstuvwxyz\015\012flood 2 abcdefghijklmnopqrstuvwxyz\015\012flood 3 abcdefghijklmnopqrstuvwxyz\015\012flood 4 abcdefghijklmnopqrstuvwxyz\015\012flood 5 abcdefghijklmnopqrstuvwxyz\015\012flood 6 abcdefghijklmnopqrstuvwxyz\015\012flood 7 abcdefghijklmnopqrstuvwxyz\015\012flood 8 abcdefghijklmnopqrstuvwxyz\015\012flood 9 abcdefghijklmnopqrstuvwxyz\015\012flood 10 abcdefghijklmnopqrstuvwxyz\015\012flood 11 abcdefghijklmnopqrstuvwxyz\015\012flood 12 abcdefghijklmnopqrstuvwxyz\015\012
+%extended-output %0 1 : flood 13 abcdefghijklmnopqrstuvwxyz\015\012flood 14 abcdefghijklmnopqrstuvwxyz\015\012flood 15 abcdefghijklmnopqrstuvwxyz\015\012flood 16 abcdefghijklmnopqrstuvwxyz\015\012flood 17 abcdefghijklmnopqrstuvwxyz\015\012flood 18 abcdefghijklmnopqrstuvwxyz\015\012flood 19 abcdefghijklmnopqrstuvwxyz\015\012flood 20 abcdefghijklmnopqrstuvwxyz\015\012flood 21 abcdefghijklmnopqrstuvwxyz\015\012flood 22 abcdefghijklmnopqrstuvwxyz\015\012flood 23 abcdefghijklmnopqrstuvwxyz\015\012flood 24 abcdefghijklmnopqrstuvwxyz\015\012flood 25 abcdefghijklmnopqrstuvwxyz\015\012flood 26 abcdefghijklmnopqrstuvwxyz\015\012flood 27 abcdefghijklmnopqrstuvwxyz\015\012flood 28 abcdefghijklmnopqrstuvwxyz\015\012flood 29 abcdefghijklmnopqrstuvwxyz\015\012flood 30 abcdefghijklmnopqrstuvwxyz\015\012flood 31 abcdefghijklmnopqrstuvwxyz\015\012flood 32 abcdefghijklmnopqrstuvwxyz\015\012flood 33 abcdefghijklmnopqrstuvwxyz\015\012flood 34 abcdefghijklmnopqrstuvwxyz\015\012flood 35 abcdefghijklmnopqrstuvwxyz\015\012flood 36 abcdefghijklmnopqrstuvwxyz\015\012flood 37 abcdefghijklmnopqrstuvwxyz\015\012flood 38 abcdefghijklmnopqrstuvwxyz\015\012flood 39 abcdefghijklmnopqrstuvwxyz\015\012flood 40 abcdefghijklmnopqrstuvwxyz\015\012flood 41 abcdefghijklmnopqrstuvwxyz\015\012
+%extended-output %0 0 : flood 42 abcdefghijklmnopqrstuvwxyz\015\012flood 43 abcdefghijklmnopqrstuvwxyz\015\012flood 44 abcdefghijklmnopqrstuvwxyz\015\012
+%extended-output %0 0 : flood 45 abcdefghijklmnopqrstuvwxyz\015\012
+%extended-output %0 0 : flood 46 abcdefghijklmnopqrstuvwxyz\015\012
+%pause %0
+%begin 1797211932 331 1
+%end 1797211932 331 1
+%continue %0
+%layout-change @0 b25d,80x24,0,0,0 b25d,80x24,0,0,0 *
+%layout-change @0 c195,80x24,0,0[80x12,0,0,0,80x11,0,13,1] c195,80x24,0,0[80x12,0,0,0,80x11,0,13,1] *
+%window-pane-changed @0 %1
+%exit

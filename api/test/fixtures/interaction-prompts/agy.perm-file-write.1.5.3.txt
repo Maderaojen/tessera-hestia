@@ -1,0 +1,40 @@
+> Run this exact shell command: curl -sI https://example.com
+
+● Ran (curl -sI https://example.com) (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────
+> Run curl -sI https://example.com again.
+
+● Ran (curl -sI https://example.com) (ctrl+o to expand)
+
+
+    HTTP/2 200
+    date: Fri, 13 Nov 2026 10:42:11 GMT
+    content-type: text/html; charset=utf-8
+    server: cloudflare
+    last-modified: Fri, 13 Nov 2026 08:41:42 GMT
+    allow: GET, HEAD
+    accept-ranges: bytes
+    age: 2958
+    cf-cache-status: HIT
+    cf-ray: a59d2b15fef78f07-TPE
+    alt-svc: h3=":443"; ma=86400
+
+────────────────────────────────────────────────────────────
+> Using your file-writing tool (not the shell), create note.txt containing the word hi.
+
+○ Thought for 4.0s (File creation requested. Determining the correct tool for this task, given the constraint again...)
+● Edited 1 file (note.txt) (ctrl+o to expand)
+
+Create file
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+~/work/project
+  1  +  hi
+
+Allow creation of this file?
+> 1. Yes, allow creation
+  2. No, deny creation
+
+  ↑/↓ Navigate · f full diff
+esc to cancel                                                                                     Gemini 3.8 Flash · low

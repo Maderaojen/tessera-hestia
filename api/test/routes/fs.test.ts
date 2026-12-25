@@ -2,22 +2,36 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createServer } from 'node:http';
 import { createApp } from '../../src/server.js';
-import { issueSessionToken } from '../../src/auth.js';
-import { FsBrowserError } from '../../src/fs-browser.js';
+import { issueSessionToken } from '../../src/auth/index.js';
+import { FsBrowserError } from '../../src/files/fs-browser.js';
 
-vi.mock('../../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+vi.mock('../../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
   CONTROL_KEYS: ['Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab'],
 }));
 
-vi.mock('../../src/fs-browser.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/fs-browser.js')>();
+vi.mock('../../src/files/fs-browser.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/files/fs-browser.js')>();
   return { ...actual, listDirectory: vi.fn(), searchDirectories: vi.fn() };
 });
 
-const fsBrowser = await import('../../src/fs-browser.js');
+vi.mock('../../src/files/folder-marks.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/files/folder-marks.js')>();
+  const marker = { marks: vi.fn(async () => new Map()), info: vi.fn() };
+  return { ...actual, folderMarker: () => marker };
+});
+
+vi.mock('../../src/files/folder-shortcuts.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/files/folder-shortcuts.js')>();
+  const service = { shortcuts: vi.fn(async () => ({ pins: [], frequent: [] })), pin: vi.fn(), unpin: vi.fn() };
+  return { ...actual, folderShortcuts: () => service };
+});
+
+const fsBrowser = await import('../../src/files/fs-browser.js');
+const { folderShortcuts, PinsFull, NotAFolder } = await import('../../src/files/folder-shortcuts.js');
+const { folderMarker } = await import('../../src/files/folder-marks.js');
 
 let auth: string;
 
@@ -75,6 +89,14 @@ describe('GET /api/fs', () => {
     expect(res.status).toBe(400);
   });
 
+  it('maps PERMISSION_PENDING to 503 with the folder the host is asking about', async () => {
+    vi.mocked(fsBrowser.listDirectory).mockRejectedValueOnce(new FsBrowserError('waiting', 'PERMISSION_PENDING', '/Users/me/Documents'));
+    const app = createApp();
+    const res = await request(app).get('/api/fs?path=~/Documents').set('Authorization', auth);
+    expect(res.status).toBe(503);
+    expect(res.body).toMatchObject({ code: 'path_permission_pending', params: { folder: '/Users/me/Documents' } });
+  });
+
   it('an unexpected (non-FsBrowserError) error propagates to the generic 500 handler', async () => {
     vi.mocked(fsBrowser.listDirectory).mockRejectedValueOnce(new Error('disk on fire'));
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -86,7 +108,100 @@ describe('GET /api/fs', () => {
   });
 });
 
- describe('GET /api/fs/search', () => {
+ describe('GET /api/fs marks (filesystem_marks)', () => {
+  it('puts each folder\'s marks on its entry, and none on a folder with none', async () => {
+    vi.mocked(fsBrowser.listDirectory).mockResolvedValueOnce({ path: '/w', parent: '/', entries: [{ name: 'app', path: '/w/app' }, { name: 'docs', path: '/w/docs' }] });
+    vi.mocked(folderMarker().marks).mockResolvedValueOnce(new Map([['/w/app', { repo: {}, project: { id: 'p1' }, sessions: { count: 2, lastAt: '2026-11-16T00:00:00.000Z' } }]]));
+    const res = await request(createApp()).get('/api/fs?path=/w').set('Authorization', auth);
+    expect(res.status).toBe(200);
+    expect(folderMarker().marks).toHaveBeenCalledWith('/w', ['/w/app', '/w/docs']);
+    expect(res.body.entries).toEqual([
+      { name: 'app', path: '/w/app', marks: { repo: {}, project: { id: 'p1' }, sessions: { count: 2, lastAt: '2026-11-16T00:00:00.000Z' } } },
+      { name: 'docs', path: '/w/docs' },
+    ]);
+  });
+
+  it('lists the folders without marks when they can\'t be told', async () => {
+    vi.mocked(fsBrowser.listDirectory).mockResolvedValueOnce({ path: '/w', parent: '/', entries: [{ name: 'app', path: '/w/app' }] });
+    vi.mocked(folderMarker().marks).mockRejectedValueOnce(new Error('registry'));
+    const res = await request(createApp()).get('/api/fs?path=/w').set('Authorization', auth);
+    expect(res.status).toBe(200);
+    expect(res.body.entries).toEqual([{ name: 'app', path: '/w/app' }]);
+  });
+});
+
+describe('GET /api/fs/info', () => {
+  it('requires a login', async () => {
+    expect((await request(createApp()).get('/api/fs/info?path=/w')).status).toBe(401);
+  });
+
+  it('takes only an absolute path', async () => {
+    const res = await request(createApp()).get('/api/fs/info?path=w').set('Authorization', auth);
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('invalid_request');
+  });
+
+  it('answers the folder\'s info', async () => {
+    const info = { path: '/w/app', repo: { top: '/w/app', branch: 'main', changes: 0, worktreeOf: null, worktrees: [] }, project: { id: 'p1' }, sessions: null };
+    vi.mocked(folderMarker().info).mockResolvedValueOnce(info);
+    const res = await request(createApp()).get('/api/fs/info?path=/w/app').set('Authorization', auth);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(info);
+    expect(vi.mocked(folderMarker().info).mock.calls[0]?.[0]).toBe('/w/app');
+  });
+});
+
+describe('the shortcuts and pins (folder_shortcuts)', () => {
+  const answer = { pins: [{ path: '/w/app', name: 'app' }], frequent: [{ path: '/w/api', name: 'api', marks: { repo: {} } }] };
+
+  it('requires auth', async () => {
+    expect((await request(createApp()).get('/api/fs/shortcuts')).status).toBe(401);
+    expect((await request(createApp()).post('/api/fs/pins').send({ path: '/w' })).status).toBe(401);
+  });
+
+  it('answers the shortcuts', async () => {
+    vi.mocked(folderShortcuts().shortcuts).mockResolvedValueOnce(answer);
+    const res = await request(createApp()).get('/api/fs/shortcuts').set('Authorization', auth);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(answer);
+  });
+
+  it('pins a folder before another, the paths cleaned; unpins one', async () => {
+    vi.mocked(folderShortcuts().pin).mockResolvedValueOnce(answer);
+    const res = await request(createApp()).post('/api/fs/pins').set('Authorization', auth).send({ path: '/w/app/', before: '/w/api' });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(answer);
+    expect(folderShortcuts().pin).toHaveBeenCalledWith('/w/app', '/w/api');
+    vi.mocked(folderShortcuts().unpin).mockResolvedValueOnce({ pins: [], frequent: [] });
+    const gone = await request(createApp()).delete('/api/fs/pins?path=/w/app').set('Authorization', auth);
+    expect(gone.status).toBe(200);
+    expect(folderShortcuts().unpin).toHaveBeenCalledWith('/w/app');
+  });
+
+  it('refuses a path that isn\'t absolute: 400', async () => {
+    for (const body of [{ path: 'w/app' }, { path: '/w/app', before: 'w' }, {}]) {
+      const res = await request(createApp()).post('/api/fs/pins').set('Authorization', auth).send(body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(res.body.code).toBe('invalid_request');
+    }
+    expect((await request(createApp()).delete('/api/fs/pins').set('Authorization', auth)).status).toBe(400);
+    expect(folderShortcuts().pin).not.toHaveBeenCalled();
+  });
+
+  it('says 409 folder_pins_full past the limit, 404 path_not_found for what isn\'t a folder', async () => {
+    vi.mocked(folderShortcuts().pin).mockRejectedValueOnce(new PinsFull());
+    const full = await request(createApp()).post('/api/fs/pins').set('Authorization', auth).send({ path: '/w/app' });
+    expect(full.status).toBe(409);
+    expect(full.body.code).toBe('folder_pins_full');
+    expect(full.body.params).toEqual({ limit: '30' });
+    vi.mocked(folderShortcuts().pin).mockRejectedValueOnce(new NotAFolder('/w/file'));
+    const notFolder = await request(createApp()).post('/api/fs/pins').set('Authorization', auth).send({ path: '/w/file' });
+    expect(notFolder.status).toBe(404);
+    expect(notFolder.body.code).toBe('path_not_found');
+  });
+});
+
+describe('GET /api/fs/search', () => {
   it('requires auth', async () => {
     expect((await request(createApp()).get('/api/fs/search?path=/work&query=leaf')).status).toBe(401);
     expect(fsBrowser.searchDirectories).not.toHaveBeenCalled();
@@ -102,6 +217,11 @@ describe('GET /api/fs', () => {
       expect((await request(createApp()).get('/api/fs/search').set('Authorization', auth).query(query)).status).toBe(400);
     }
     expect(vi.mocked(fsBrowser.searchDirectories)).not.toHaveBeenCalled();
+  });
+  it('passes a path query through as typed, leading slash and spaces included', async () => {
+    vi.mocked(fsBrowser.searchDirectories).mockResolvedValueOnce({ path: '/work', entries: [], complete: true, incompleteReasons: [] });
+    await request(createApp()).get('/api/fs/search').set('Authorization', auth).query({ path: '/work', query: '/doc /src/comp' });
+    expect(vi.mocked(fsBrowser.searchDirectories).mock.calls[0]!.slice(0, 2)).toEqual(['/work', '/doc /src/comp']);
   });
   it('returns provider completeness and gives provider cancellation signal', async () => {
     const result = { path: '/work', entries: [], complete: false, incompleteReasons: ['limit' as const] };

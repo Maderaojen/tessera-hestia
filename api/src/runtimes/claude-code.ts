@@ -1,13 +1,20 @@
 import { randomUUID } from 'node:crypto';
-import { probeClaude } from '../account-status/claude.js';
-import { claudeLoginProtocol } from '../account-status/claude-login.js';
-import { readClaudeLoginExpiry } from '../account-status/login-expiry.js';
+import { probeClaude } from '../account-readers/claude.js';
+import { claudeLoginProtocol } from '../account-readers/claude-login.js';
+import { readClaudeLoginExpiry } from '../account-readers/login-expiry.js';
 import { NATIVE_PROVIDER_HOMES, PROVIDER_ROOTS } from '../config.js';
 import { CLAUDE_SESSION_ID, claudeAdapter } from '../providers/claude.js';
+import { cancelledTextInBox, claudeClearInputKeys, readClaudeInputText } from '../providers/claude-input-box.js';
 import { RUNTIME_LABELS } from '../contract/runtimes.js';
-import { readTrustMenu, type TrustMenuSpec } from './startup-prompt-menu.js';
+import { screenEnd, type LaunchScreenSpec } from './launch-screen.js';
+import type { MenuSpec } from './startup-prompt-menu.js';
 import { claudeModels } from './claude-models.js';
-import type { LaunchPlan, RuntimeDriver, StartupPromptReading } from './types.js';
+import { createClaudeMoveIn } from './claude-outside.js';
+import { copyClaudeMemory, relocateClaudeConversations } from './claude-relocate.js';
+import { readClaudeExitConfirm } from './claude-exit-menu.js';
+import { claudeReplyDraft } from './claude-draft.js';
+import { claudePaneScroll } from './claude-scroll.js';
+import type { LaunchPlan, RuntimeDriver, StartupChoice } from './types.js';
 import { t } from '../i18n/index.js';
 
 export function buildClaudeResume(providerSessionId: string): LaunchPlan {
@@ -42,19 +49,23 @@ export function buildClaudeFork(fromProviderSessionId: string): LaunchPlan {
  * confirms — with the cursor starting on No, exit, so a message typed into
  * it quits Claude. Older versions asked "Do you trust the files in this
  * folder?" over numbered "1. Yes, proceed" / "2. No, exit"; both are read.
- * Captures: test/fixtures/startup-prompts/claude-*.
+ * A folder inside a git repository (a linked worktree) adds that trusting
+ * it trusts the whole repository, and its yes reads "Yes, I trust this
+ * folder and its repository" (2.1.346, seen 2026-12-13 on a delegate's
+ * worktree, which stopped there unanswered). 2.1.358 asks only "Trust this
+ * folder?" or, inside a repository, "Trust this repository?", each a line of
+ * its own (a reply that says the words in a sentence is no prompt).
+ * Captures: test/fixtures/launch-screens/claude/workspace_trust+*.
  */
-export const claudeTrustPrompt: TrustMenuSpec = {
-  question: /Is this a project you created or one you trust\?|Do you trust the files in this folder\?/,
-  trust: ['Yes, I trust this folder', 'Yes, proceed'],
-  decline: ['No, exit'],
+export const claudeTrustPrompt: MenuSpec<StartupChoice> = {
+  question: /Is this a project you created or one you trust\?|Do you trust the files in this folder\?|^ *Trust this (?:folder|repository)\? *$/m,
+  options: [
+    { choice: 'trust', labels: ['Yes, I trust this folder', 'Yes, I trust this folder and its repository', 'Yes, I trust this repository', 'Yes, proceed'] },
+    { choice: 'decline', labels: ['No, exit'] },
+  ],
   cursor: ['❯', '>'],
   hints: /confirm|cancel/i,
 };
-
-export function readClaudeStartupPrompt(paneText: string): StartupPromptReading | null {
-  return readTrustMenu(paneText, claudeTrustPrompt);
-}
 
 /**
  * Claude Code 2.1.296's launch permission modes (verified in an isolated
@@ -75,22 +86,84 @@ export function claudePermissionArgs(mode: 'auto' | 'yolo'): string[] {
     : ['--permission-mode', 'bypassPermissions', '--settings', CLAUDE_YOLO_SETTINGS];
 }
 
+/**
+ * Claude Code 2.1.301's first-run theme picker (isolated HOME and
+ * CLAUDE_CONFIG_DIR, 2026-10-16): "Let's get started." / "Choose the text
+ * style that looks best with your terminal" over the themes, a sample diff
+ * and "Syntax theme: … (ctrl+t to disable)" last. The user's to choose.
+ * Capture: test/fixtures/launch-screens/claude/first_run_setup.*.
+ */
+export function readClaudeFirstRunSetup(paneText: string): boolean {
+  const end = screenEnd(paneText, 24);
+  return /^Syntax theme:/.test(end.at(-1) ?? '') && end.some((line) => /^Choose the text style that looks best with your terminal$/.test(line));
+}
+
+/**
+ * Claude Code's sign-in menu, for an account with no credentials (the
+ * usage probe's capture, 2.1.281, 2026-09-24): "Select login method:" over
+ * "1. Claude account with subscription · …" / "2. Anthropic Console
+ * account · …" / "3. 3rd-party platform · …", nothing below. The user's to
+ * answer. Capture: test/fixtures/launch-screens/claude/sign_in.*.
+ */
+export function readClaudeSignIn(paneText: string): boolean {
+  const end = screenEnd(paneText, 5);
+  return /^(?:[❯>]\s*)?\d\.\s/.test(end.at(-1) ?? '')
+    && end.some((line) => /^Select login method:$/.test(line))
+    && end.some((line) => /^(?:[❯>]\s*)?1\.\s+Claude account with subscription\b/.test(line));
+}
+
+/**
+ * Claude Code 2.1.314's question before loading a CLAUDE.md (or
+ * .claude/rules) that imports files outside the working folder (seen
+ * 2026-10-30, a project whose CLAUDE.md imports a shared one): "Allow
+ * external CLAUDE.md file imports?" over "No, disable external imports" /
+ * "Yes, allow external imports", cursor on No. Whether the CLI may read
+ * those files is the user's to say, never answered for them.
+ * Capture: test/fixtures/launch-screens/claude/external_imports+*.
+ */
+export const claudeExternalImportsPrompt: MenuSpec<'allow' | 'disallow'> = {
+  question: /Allow external CLAUDE\.md file imports\?/,
+  options: [
+    { choice: 'disallow', labels: ['No, disable external imports'] },
+    { choice: 'allow', labels: ['Yes, allow external imports'] },
+  ],
+  cursor: ['❯', '>'],
+  hints: /confirm|cancel/i,
+};
+
+/** Claude Code's launch screens, in the order they are told apart (ADR 0046). */
+export const claudeLaunchScreens: readonly LaunchScreenSpec[] = [
+  {
+    id: 'claude.workspace_trust', kind: 'workspace_trust', menu: claudeTrustPrompt,
+    answers: { trust: 'menu', decline: 'menu' }, verified: '2.1.358',
+  },
+  {
+    id: 'claude.external_imports', kind: 'external_imports', menu: claudeExternalImportsPrompt,
+    answers: { disallow: 'menu', allow: 'menu' }, verified: '2.1.314',
+  },
+  { id: 'claude.sign_in', kind: 'sign_in', detect: readClaudeSignIn, verified: '2.1.332' },
+  { id: 'claude.first_run_setup', kind: 'first_run_setup', detect: readClaudeFirstRunSetup, verified: '2.1.332' },
+  // The yolo launch's warning, kept away by CLAUDE_YOLO_SETTINGS (2.1.296; still so on 2.1.332, where it would read as an unlisted menu); no capture.
+  { id: 'claude.permission_warning', kind: 'permission_warning', verified: '2.1.332', avoidedBy: '--settings {"skipDangerousModePermissionPrompt":true}' },
+];
+
 export const claudeCodeRuntime: RuntimeDriver = {
   ...claudeAdapter,
   runtimeId: 'claude-code',
   provider: 'claude',
   label: RUNTIME_LABELS['claude-code'],
   nativeProfile: { configKey: 'claude', label: () => t('launch.native.claude'), defaultExecutable: 'claude' },
-  janus: { conversationSubdir: 'projects' },
+  accountHome: { conversationSubdir: 'projects' },
   // A native account means "whatever the CLI uses with no override".
   accountStatus: {
-    probe: (account) => probeClaude(account, { readStartupPrompt: readClaudeStartupPrompt }),
+    probe: (account) => probeClaude(account),
     nativeUnsetEnv: ['CLAUDE_CONFIG_DIR'],
     readLoginExpiry: readClaudeLoginExpiry,
     login: claudeLoginProtocol,
   },
   processIdentity: { commands: ['claude'], wrappers: [] },
-  readStartupPrompt: readClaudeStartupPrompt,
+  launchName: true,
+  launchScreens: claudeLaunchScreens,
   buildLaunch(_cwd, opts) {
     // Verified via `claude --help`: --session-id <uuid> pins the transcript
     // id at launch, so we never have to guess which file is "ours" even
@@ -125,12 +198,27 @@ export const claudeCodeRuntime: RuntimeDriver = {
   // warning have no rule right above their "❯" line.
   readInputReady: (paneText) => claudeAdapter.paneShowsIdle!(paneText),
   buildExitPlan: () => ({ status: 'supported', kind: 'text', text: '/exit' }),
+  // 2.1.309–2.1.310: /exit with background work running asks first (claude-exit-menu.ts).
+  exitConfirm: { read: readClaudeExitConfirm, cancelKey: 'Escape' },
   // The app's stop button relies on the same key.
   interruptReply: 'Escape',
   identity: { kind: 'pinned_at_launch' },
   models: claudeModels,
+  moveIn: createClaudeMoveIn(),
+  // 2.1.312: its full-screen view scrolls with PageUp/PageDown (claude-scroll.ts).
+  paneScroll: claudePaneScroll,
+  // 2.1.312: the text block being written, above the input box (claude-draft.ts).
+  replyDraft: claudeReplyDraft,
+  // 2.1.314: what its input box holds, a send it took back, emptying it (claude-input-box.ts).
+  inputBox: { read: readClaudeInputText, holdsCancelled: cancelledTextInBox, clearKeys: claudeClearInputKeys },
   nativeLocations: () => ({ home: NATIVE_PROVIDER_HOMES.claude, conversationRoot: PROVIDER_ROOTS.claude }),
+  // Its projects/<folder name>/ renamed after a folder moved (claude-relocate.ts).
+  relocateConversations: relocateClaudeConversations,
+  copyMemory: copyClaudeMemory,
   permissionArgs: claudePermissionArgs,
+  // Claude Code 2.1.318 (2026-11-07, cli-version-alignment.md): `--settings
+  // <json>` adds its hooks to the account's own for this launch only.
+  settingsFlag: '--settings',
   permissionConflicts: {
     always: ['--permission-mode', '--dangerously-skip-permissions', '--allow-dangerously-skip-permissions'],
     // yolo passes its own --settings.

@@ -1,5 +1,6 @@
 import type { SessionActivity } from '../contract/sessions.js';
 import type { SpawnClosable, SpawnWorkspace } from '../contract/workspace.js';
+import { hostScheduler, type ScheduleHandle, type Scheduler } from '../schedule/index.js';
 
 // Whether a branch line's or a delegation's session looks finished, so the
 // session list can quietly offer closing it: its own
@@ -71,7 +72,8 @@ export type ClosableWatchDeps = {
 export type ClosableWatch = {
   // One round: every child's cheap part, git for those due.
   refresh(): Promise<void>;
-  start(): void;
+  /** Runs on the host's schedule (ADR 0113); `schedule` is the tests'. */
+  start(schedule?: Pick<Scheduler, 'every'>): void;
   stop(): void;
 };
 
@@ -83,7 +85,7 @@ function same(a: SpawnClosable | null, b: SpawnClosable | null): boolean {
 export function createClosableWatch(deps: ClosableWatchDeps): ClosableWatch {
   const refreshMs = deps.refreshMs ?? CLOSABLE_REFRESH_MS;
   const lastChecked = new Map<string, number>();
-  let timer: ReturnType<typeof setInterval> | null = null;
+  let timer: ScheduleHandle | null = null;
   let running = false;
 
   async function refresh(): Promise<void> {
@@ -122,15 +124,12 @@ export function createClosableWatch(deps: ClosableWatchDeps): ClosableWatch {
 
   return {
     refresh,
-    start() {
+    start(schedule = hostScheduler) {
       if (timer) return;
-      timer = setInterval(() => {
-        void refresh().catch((err: unknown) => console.error('[spawn] closable round failed', err));
-      }, CLOSABLE_TICK_MS);
-      timer.unref?.();
+      timer = schedule.every({ id: 'spawn.closable', everyMs: CLOSABLE_TICK_MS, run: refresh });
     },
     stop() {
-      if (timer) clearInterval(timer);
+      timer?.stop();
       timer = null;
     },
   };

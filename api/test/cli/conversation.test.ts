@@ -173,10 +173,11 @@ describe('hestia conversation show --upstream in a delegate', () => {
 
 describe('hestia conversation show (usage)', () => {
 
-  it('is in hestia\'s usage', () => {
+  it('is in hestia\'s usage as agent read, its old name pointing there', () => {
     const main = path.resolve(import.meta.dirname, '..', '..', 'src', 'cli', 'main.ts');
     const result = spawnSync(process.execPath, ['--import', 'tsx', main], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HESTIA_STATE_DIR: process.env.HESTIA_STATE_DIR ?? '' } });
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain('hestia conversation show [--upstream');
+    expect(result.stderr).toContain('hestia agent read [<id> [--conversation <cid>] | --upstream]');
+    expect(result.stderr).toMatch(/hestia conversation show → hestia agent read/);
   });
 });

@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -119,6 +119,16 @@ describe('claudeAdapter.readLimitHit', () => {
 
   it('is null for a missing file', async () => {
     expect(await claudeAdapter.readLimitHit!('/nonexistent/x.jsonl')).toBeNull();
+  });
+
+  it('sees the hit written after an earlier look found none', async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'limit-'));
+    const file = path.join(dir, 't.jsonl');
+    await writeFile(file, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } })}\n`);
+    expect(await claudeAdapter.readLimitHit!(file)).toBeNull();
+    expect(await claudeAdapter.readLimitHit!(file)).toBeNull();
+    await appendFile(file, await readFile(path.join(FIXTURES, 'claude.session-limit.2.1.282.jsonl'), 'utf-8'));
+    expect((await claudeAdapter.readLimitHit!(file))?.scope).toBe('session');
   });
 
 });

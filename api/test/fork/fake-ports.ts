@@ -3,7 +3,8 @@ import type { ScreenReading } from '../../src/launch-guard/decide.js';
 import type { PermissionMode } from '../../src/contract/permissions.js';
 import type { RepoFileChange } from '../../src/contract/repo.js';
 import type { SpawnWorkspace } from '../../src/contract/workspace.js';
-import type { ForkParentView, ForkPorts, ProfileInfo, UpstreamView } from '../../src/fork/ports.js';
+import type { ForkParentView, ForkPorts, UpstreamView } from '../../src/fork/ports.js';
+import type { ProfileInfo } from '../../src/spawn/ports.js';
 import type { CloseOutcome } from '../../src/spawn/session.js';
 import type { SendOutcome, SessionView } from '../../src/spawn/ports.js';
 import type { RemovalRefusal } from '../../src/spawn/workspace.js';
@@ -31,6 +32,8 @@ export type World = {
   repo: boolean;
   workspaceError: string | null;
   workspaces: SpawnWorkspace[];
+  // Folders of the main line's project a branch line may be asked to work in.
+  projectFolders: string[];
   dirty: RepoFileChange[] | null;
   briefs: Map<string, string>;
   created: { sessionId: string; cwd: string; projectId: string; forkId: string; alias: string }[];
@@ -71,6 +74,7 @@ export function newWorld(): World {
     repo: true,
     workspaceError: null,
     workspaces: [],
+    projectFolders: ['/work/hestia-ticket-ab12'],
     dirty: [{ path: 'web/src/App.vue', origPath: null, staged: null, unstaged: 'modified' } as RepoFileChange],
     briefs: new Map(),
     created: [],
@@ -101,9 +105,10 @@ export function fakePorts(world: World): ForkPorts {
     readUpstream: async () => world.upstream,
     listProfiles: async () => world.profiles,
     readQuota: async (profileId) => world.quota.get(profileId) ?? { remainingPercent: null, limitedUntil: null },
-    planWorkspace: async ({ id, branch, parentCwd }) => (world.repo
+    planWorkspace: async ({ id, branch, parentCwd, shared }) => (world.repo && !shared
       ? { isolation: 'worktree', repoRoot: '/work/hestia', path: `/work/hestia-fork-${id}/api`, worktree: `/work/hestia-fork-${id}`, branch, baseCommit: 'base0001' }
       : { isolation: 'shared', repoRoot: null, path: parentCwd, worktree: null, branch: null, baseCommit: null }),
+    folderInProject: async (_projectId, folder) => (world.projectFolders.includes(folder) ? folder : null),
     ensureWorkspace: async (workspace) => {
       if (world.workspaceError) throw new Error(world.workspaceError);
       world.workspaces.push(workspace);
@@ -121,7 +126,7 @@ export function fakePorts(world: World): ForkPorts {
       if (world.launchOutcome.ok) world.sessions.set(sessionId, { ...world.launchedSession });
       return world.launchOutcome;
     },
-    closeChild: async (sessionId, force) => {
+    closeChild: async (sessionId, force = false) => {
       // No tmux left to close.
       if (!world.sessions.has(sessionId)) return { ok: true, closed: false };
       world.closed.push({ sessionId, force });
@@ -148,7 +153,7 @@ export function fakePorts(world: World): ForkPorts {
     },
     checkDelivered: async () => world.delivery,
     readScreen: async () => world.screen,
-    skipUpdate: async () => 'answered',
+    answerScreen: async () => 'answered',
     notify: async (fork, body) => { world.notices.push({ id: fork.id, body }); },
   };
 }

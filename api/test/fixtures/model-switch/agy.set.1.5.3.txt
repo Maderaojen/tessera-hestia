@@ -1,0 +1,40 @@
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.3
+  me@example.com (Google AI Pro)
+  Gemini 3.8 Flash (Medium)
+  ~/work/project
+
+────────────────────────────────────────────────────────────
+> Using your file-writing tool (not the shell), create note2.txt containing the word hi. Then run the shell command:
+  touch t2.txt
+
+● Edited 1 file (note2.txt)
+● Ran (touch t2.txt) (ctrl+o to expand)
+
+  I have created note2.txt containing the word "hi" using the file-writing tool, and then executed touch t2.txt to
+  create t2.txt.
+
+> /model
+  ⎿  Model set to Gemini 3.8 Flash (Medium)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                 accept-edits · Gemini 3.8 Flash · medium
+
+
+
+
+
+
+
+
+
+
+

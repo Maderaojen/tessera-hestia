@@ -1,6 +1,7 @@
-import { callCodexAppServer, CODEX_APP_SERVER_ARGS } from '../account-status/codex.js';
+import { callCodexAppServer, CODEX_APP_SERVER_ARGS } from '../account-readers/codex.js';
 import type { ModelOption } from '../contract/models.js';
-import type { LaunchProfileSnapshot } from '../types.js';
+import type { AccountCommand } from './types.js';
+import type { LaunchProfileSnapshot } from '../records/types.js';
 import { awaitNewAnswer, awaitScreen, profileCommand, sleepFor } from './model-switch.js';
 import type { ModelSupport, ModelSwitchResult, ModelTerminal } from './types.js';
 import { t } from '../i18n/index.js';
@@ -28,10 +29,10 @@ export function mapCodexModels(result: unknown): ModelOption[] {
   });
 }
 
-export async function listCodexModels(profile: LaunchProfileSnapshot): Promise<ModelOption[]> {
-  const command = profileCommand(profile, CODEX_APP_SERVER_ARGS, profile.home ? { CODEX_HOME: profile.home } : {});
+export async function listCodexModels(profile: LaunchProfileSnapshot, account: AccountCommand | null = null): Promise<ModelOption[]> {
+  const command = profileCommand(profile, CODEX_APP_SERVER_ARGS, profile.home ? { CODEX_HOME: profile.home } : {}, {}, account);
   if (!command) throw new Error('launch profile cannot run codex');
-  const [reply] = await callCodexAppServer(command.argv, command.env, [{ method: 'model/list', params: { limit: 100 } }], LIST_TIMEOUT_MS);
+  const [reply] = await callCodexAppServer(command.argv, command.env, [{ method: 'model/list', params: { limit: 100 } }], LIST_TIMEOUT_MS, command.unsetEnv);
   if (reply?.error) throw new Error(reply.error.message ?? 'model/list failed');
   const options = mapCodexModels(reply?.result);
   if (options.length === 0) throw new Error('model/list listed nothing');

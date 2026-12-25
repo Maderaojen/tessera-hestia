@@ -1,8 +1,8 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { attachmentById, attachmentForPath, attachmentsInText, extensionFor, mimeFor, safeUploadName, withPromptText } from '../src/attachments.js';
+import { attachmentById, attachmentForPath, attachmentsInText, extensionFor, mimeFor, safeUploadName, withPromptText } from '../src/uploads/attachments.js';
 import { UPLOADS_DIR } from '../src/config.js';
-import { publicTurns } from '../src/session-dto.js';
+import { publicTurns } from '../src/session-dto/index.js';
 
 describe('attachments', () => {
   it('names an upload by its folder and file, never anything that could leave UPLOADS_DIR', () => {
@@ -20,6 +20,20 @@ describe('attachments', () => {
     expect(attachmentForPath('/s/uploads/sess-1/0b7e5a52-8d3f-4c1e-9a6b-2f4d5e6a7b8c/x.png')).toMatchObject({ kind: 'file', name: 'x.png' });
   });
 
+  it('reads an image in a session folder as an image: a session id is a uuid too (2026-11-03)', () => {
+    const session = 'b171936c-d652-4efd-a0e6-d389b81d0f5c';
+    const image = `${session}/b6e3a8f6-f069-4783-815e-4915c1a76991.png`;
+    const file = `${session}/0b7e5a52-8d3f-4c1e-9a6b-2f4d5e6a7b8c/x.png`;
+    expect(attachmentForPath(path.join(UPLOADS_DIR, image))).toEqual(attachmentById(image));
+    expect(attachmentForPath(path.join(UPLOADS_DIR, image))).toMatchObject({ kind: 'image', url: `/sessions/${session}/uploads/b6e3a8f6-f069-4783-815e-4915c1a76991.png` });
+    expect(attachmentForPath(path.join(UPLOADS_DIR, file))).toMatchObject({ kind: 'file', name: 'x.png' });
+    // Where UPLOADS_DIR was before, by the uploads folder it sat in.
+    expect(attachmentForPath(`/old/state/uploads/${image}`)).toMatchObject({ kind: 'image', id: image });
+    expect(attachmentForPath(`/old/state/uploads/${file}`)).toMatchObject({ kind: 'file', id: file });
+    const text = `再次測試\n\n${path.join(UPLOADS_DIR, image)}`;
+    expect(attachmentsInText(text).map(({ kind }) => kind)).toEqual(['image']);
+  });
+
   it('names any other file by its own folder and name, never under notes', () => {
     const id = 'sess-1/0b7e5a52-8d3f-4c1e-9a6b-2f4d5e6a7b8c/季報.pdf';
     expect(attachmentById(id)).toEqual({
@@ -28,6 +42,14 @@ describe('attachments', () => {
     for (const bad of ['notes/0b7e5a52-8d3f-4c1e-9a6b-2f4d5e6a7b8c/a.pdf', 'sess-1/abc/a.pdf', 'sess-1/0b7e5a52-8d3f-4c1e-9a6b-2f4d5e6a7b8c/.env', 'sess-1/0b7e5a52-8d3f-4c1e-9a6b-2f4d5e6a7b8c/a b.pdf']) {
       expect(attachmentById(bad), bad).toBeNull();
     }
+  });
+
+  it('names a kept upload (one that outlives any session) under kept/, an image or any other file', () => {
+    expect(attachmentById('kept/abc.png')).toEqual({ id: 'kept/abc.png', kind: 'image', url: '/uploads/kept/abc.png' });
+    const id = 'kept/0b7e5a52-8d3f-4c1e-9a6b-2f4d5e6a7b8c/報告.pdf';
+    expect(attachmentById(id)).toEqual({ id, kind: 'file', name: '報告.pdf', url: `/uploads/kept/0b7e5a52-8d3f-4c1e-9a6b-2f4d5e6a7b8c/${encodeURIComponent('報告.pdf')}` });
+    const text = `第二條沒做到\n\n${path.join(UPLOADS_DIR, 'kept/abc.png')}`;
+    expect(attachmentsInText(text)).toEqual([{ ...attachmentById('kept/abc.png'), start: text.indexOf('/'), end: text.length }]);
   });
 
   it('keeps a file\'s name safe for a path: no spaces, quotes or leading dots', () => {

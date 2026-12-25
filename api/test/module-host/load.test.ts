@@ -4,19 +4,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadModules, startModules } from '../../src/module-host/load.js';
-import { MODULE_HOST_VERSION, type HestiaModule, type ModuleHost } from '../../src/module-host/types.js';
+import type { HestiaModule } from '../../src/module-host/types.js';
+import { stubModuleHost } from '../support/module-host.js';
 
 const FIXTURES = fileURLToPath(new URL('../fixtures/modules/', import.meta.url));
 
-const host: ModuleHost = {
-  version: MODULE_HOST_VERSION,
-  stateDir: '/state',
-  locale: () => 'zh-TW',
-  projects: { exists: async () => true },
-  notes: { list: async () => [], onChanged: () => () => {} },
-  processors: { cli: async () => ({ unavailable: 'no_profile' }) },
-  http: { sendError: () => {} },
-};
+const host = stubModuleHost({ stateDir: '/state', projects: { exists: async () => true } });
 
 let scratch: string;
 beforeEach(async () => {

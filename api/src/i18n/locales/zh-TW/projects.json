@@ -1,0 +1,11 @@
+{
+  "projects.error.rootTaken": "此資料夾已是專案「{name}」的根目錄，不能再作為另一個專案的根目錄。",
+  "projects.error.rootSame": "這是目前的根目錄。",
+  "projects.error.linkIsRoot": "這是本專案的根目錄。",
+  "projects.error.linkExists": "已是本專案的關聯資料夾。",
+  "projects.error.folderNotFound": "找不到這個資料夾：{path}",
+  "projects.error.folderExists": "這裡已經有同名的資料夾或檔案：{path}",
+  "projects.error.folderForbidden": "不能在這個位置建立資料夾：{path}",
+  "projects.error.folderName": "資料夾名稱不能是空的、. 或 ..，不能有 / 或控制字元，也不能太長。",
+  "projects.error.noRoot": "這個專案還沒有根目錄。"
+}

@@ -1,6 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs';
-import { chmod, cp, mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -312,6 +313,33 @@ function commandName(envLines: string | null, option = ''): string {
   });
 }
 
+// The service's name: --service-name, else .env, else hestia-api.
+function serviceUnitName(envLines: string | null, option = ''): string {
+  const envFile = path.join(home, 'service.env');
+  if (envLines !== null) execFileSync('bash', ['-c', `cat > '${envFile}'`], { input: envLines });
+  const pick = ['/^DEFAULT_UNIT_NAME=/p', '/^env_get() {/,/^}/p', '/^service_unit_name() {/,/^}/p'].join(';');
+  const script = `set -euo pipefail\neval "$(sed -n '${pick}' "$SCRIPT")"\nservice_unit_name`;
+  return execFileSync('bash', ['-c', script], {
+    env: { PATH: process.env.PATH ?? '', HOME: home, SCRIPT, ENV_FILE: envFile, OPT_SERVICE_NAME: option },
+    encoding: 'utf8',
+  });
+}
+
+describe('install.sh --service-name', () => {
+  it('is hestia-api unless named, and a re-run keeps the name .env holds', () => {
+    expect(serviceUnitName(null)).toBe('hestia-api');
+    expect(serviceUnitName('PORT=4792\n')).toBe('hestia-api');
+    expect(serviceUnitName('HESTIA_SERVICE_NAME=hestia-dev-api\n')).toBe('hestia-dev-api');
+    expect(serviceUnitName('HESTIA_SERVICE_NAME=hestia-dev-api\n', 'other')).toBe('other');
+  });
+
+  it('takes a dev install from before the name was written (command hestia-dev) as hestia-dev-api', () => {
+    expect(serviceUnitName('HESTIA_COMMAND_NAME=hestia-dev\n')).toBe('hestia-dev-api');
+    expect(serviceUnitName('HESTIA_COMMAND_NAME=hestia-dev\nHESTIA_SERVICE_NAME=x\n')).toBe('x');
+    expect(serviceUnitName('HESTIA_COMMAND_NAME=hestia\n')).toBe('hestia-api');
+  });
+});
+
 describe('install.sh --command-name', () => {
   it('is hestia unless named, and a re-run keeps the name .env holds', () => {
     expect(commandName(null)).toBe('hestia');
@@ -464,6 +492,47 @@ describe('install.sh in a release bundle', () => {
   });
 });
 
+// --with-web (docs/plans/local-mode.md stage 2): a source checkout builds
+// its web/ too; a bundle has one already; a folder with no web/ beside it
+// (the public repo's clone) can't.
+describe('install.sh --with-web', () => {
+  async function app(release: boolean): Promise<string> {
+    const dir = path.join(home, 'checkout', 'api');
+    for (const sub of ['scripts', 'dist/src', 'dist/scripts', 'node_modules/express']) await mkdir(path.join(dir, sub), { recursive: true });
+    await writeFile(path.join(dir, 'scripts', 'install.sh'), readFileSync(SCRIPT));
+    await cp(path.join(API_DIR, 'scripts', 'install'), path.join(dir, 'scripts', 'install'), { recursive: true });
+    await cp(I18N_DIR, path.join(dir, 'scripts', 'i18n'), { recursive: true });
+    await writeFile(path.join(dir, 'package.json'), JSON.stringify({ engines: { node: '>=18.0.0' } }));
+    if (release) await writeFile(path.join(dir, '.hestia-release'), 'v1.2.3\n');
+    await writeFile(path.join(dir, 'dist', 'src', 'main.js'), '');
+    await writeFile(path.join(dir, 'dist', 'scripts', 'write-env.js'), '');
+    return dir;
+  }
+  const install = (dir: string, args: string[]) => {
+    try {
+      return { status: 0, out: execFileSync('bash', [path.join(dir, 'scripts', 'install.sh'), ...args], { env: { PATH: process.env.PATH ?? '', HOME: home, TMPDIR: home }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }) };
+    } catch (error) {
+      const failed = error as { status: number; stdout: string; stderr: string };
+      return { status: failed.status, out: failed.stdout + failed.stderr };
+    }
+  };
+
+  it('stops before building anything where there is no web/ beside api/', async () => {
+    const dir = await app(false);
+    const { status, out } = install(dir, ['--with-web', '--deps-only']);
+    expect(status).not.toBe(0);
+    expect(out).toContain(`這裡沒有網頁的原始碼（${path.join(home, 'checkout', 'web')}）`);
+    expect(out).not.toContain('npm ci');
+  });
+
+  it('in a release bundle says the web is already there', async () => {
+    const dir = await app(true);
+    const { status, out } = install(dir, ['--with-web', '--deps-only', '--skip-build']);
+    expect(status).toBe(0);
+    expect(out).toContain('版本包已經帶有網頁');
+  });
+});
+
 // The per-platform modules (scripts/install/platform-*.sh): which one is
 // picked, and each one's pieces, sourced on their own with the helpers they
 // lean on stubbed. Nothing here talks to the real systemd, launchd or
@@ -482,9 +551,12 @@ async function stubPath(stubs: Record<string, string>): Promise<string> {
   return `${dir}:${process.env.PATH ?? ''}`;
 }
 
+// What install.sh sets before it sources a platform module.
+const HEAP_CEILING_MB = /^SERVICE_HEAP_CEILING_MB=(\d+)$/m.exec(readFileSync(SCRIPT, 'utf8'))?.[1] ?? '';
+
 function platformShell(platform: 'linux' | 'darwin', call: string, env: Record<string, string> = {}): string {
   const script = `set -euo pipefail\n${MESSAGES}${STUBS}LOG_FILE="$HOME/install.log"\n. '${PLATFORM_DIR}/platform-${platform}.sh'\n${call}`;
-  return execFileSync('bash', ['-c', script], { env: { PATH: process.env.PATH ?? '', HOME: home, USER: 'me', ...env }, encoding: 'utf8' });
+  return execFileSync('bash', ['-c', script], { env: { PATH: process.env.PATH ?? '', HOME: home, USER: 'me', SERVICE_HEAP_CEILING_MB: HEAP_CEILING_MB, ...env }, encoding: 'utf8' });
 }
 
 describe('install.sh picks one platform module', () => {
@@ -524,16 +596,33 @@ describe('install.sh on Linux (platform-linux.sh)', () => {
     expect(platformShell('linux', 'platform_service_configure hestia-api; printf "%s|%s" "$SERVICE_NAME" "$SERVICE_FILE"'))
       .toBe(`hestia-api.service|${path.join(home, '.config', 'systemd', 'user', 'hestia-api.service')}`);
     expect(platformShell('linux', 'platform_service_configure second.service; printf %s "$SERVICE_NAME"')).toBe('second.service');
+    // What .env records (HESTIA_SERVICE_NAME): the name without .service.
+    expect(platformShell('linux', 'platform_service_configure hestia-dev-api.service; printf %s "$SERVICE_BASE_NAME"')).toBe('hestia-dev-api');
+    expect(platformShell('linux', 'platform_service_configure hestia-dev-api; printf %s "$SERVICE_BASE_NAME"')).toBe('hestia-dev-api');
     expect(() => platformShell('linux', 'platform_service_configure "a b"')).toThrow();
+  });
+
+  it("gives the service file install.sh's one heap ceiling, 768 MB", () => {
+    expect(readFileSync(SCRIPT, 'utf8')).toMatch(/^SERVICE_HEAP_CEILING_MB=768$/m);
   });
 
   it('writes the unit as before: our marker, the absolute node, and KillMode=process', () => {
     const unit = platformShell('linux', `platform_service_configure hestia-api; API_DIR=/opt/hestia/api NODE_BIN='/n/node' PATH='/usr/bin:/bin'; write_unit; cat "$SERVICE_FILE"; printf 'WD=%s' "$(platform_service_working_dir)"`);
     expect(unit).toMatch(/^# Written by Hestia scripts\/install\.sh \(\/opt\/hestia\/api\/scripts\/install\.sh\)/);
-    expect(unit).toContain('ExecStart="/n/node" --env-file=.env dist/src/main.js\n');
+    expect(unit).toContain('ExecStart="/n/node" --max-old-space-size=768 --env-file=.env dist/src/main.js\n');
     expect(unit).toContain('Environment="PATH=/usr/bin:/bin"\n');
     expect(unit).toContain('KillMode=process\n');
     expect(unit).toContain('WD=/opt/hestia/api');
+  });
+
+  it('opens the browser for hestia web on WSL or a graphical session, never over SSH', () => {
+    const desktop = (env: Record<string, string>) => platformShell('linux', 'platform_has_desktop && echo yes || echo no', env).trim();
+    expect(desktop({ DISPLAY: ':0' })).toBe('yes');
+    expect(desktop({ WAYLAND_DISPLAY: 'wayland-0' })).toBe('yes');
+    expect(desktop({ WSL_DISTRO_NAME: 'Ubuntu' })).toBe('yes');
+    expect(desktop({ DISPLAY: ':0', SSH_CONNECTION: '10.0.0.2 50000 10.0.0.1 22' })).toBe('no');
+    // A server with no screen (this test's own kernel isn't WSL's on the hosts that run it).
+    if (!/microsoft/i.test(existsSync('/proc/sys/kernel/osrelease') ? readFileSync('/proc/sys/kernel/osrelease', 'utf8') : '')) expect(desktop({})).toBe('no');
   });
 
   it('reads its log with journalctl and downloads the Linux Node.js', () => {
@@ -541,11 +630,167 @@ describe('install.sh on Linux (platform-linux.sh)', () => {
   });
 });
 
+// Updating the Tailscale install.sh put in ~/.local/bin (--update-tailscale,
+// and every --tailscale re-run): pkgs.tailscale.com stood in for by a fake
+// curl serving a tarball made here, systemctl by one that logs and opens
+// the socket the restarted tailscaled would.
+// Each run starts bash, node, tar and a few stand-ins: more than the default
+// 5 s on a host busy with other checks.
+describe('install.sh updates its own Tailscale (platform-linux.sh)', { timeout: 20_000 }, () => {
+  const ARCH: Record<string, string> = { x64: 'amd64', arm64: 'arm64', arm: 'arm', ia32: '386' };
+  const runtimes: string[] = [];
+  afterEach(async () => {
+    for (const dir of runtimes.splice(0)) await rm(dir, { recursive: true, force: true });
+  });
+  const tsJson = 'eval "$(sed -n \'/^ts_json() {/,/^}/p\' "$SCRIPT")"';
+
+  async function setUp(installed: string, latest: string): Promise<Record<string, string>> {
+    const fixture = path.join(home, 'fixture');
+    const folder = `tailscale_${latest}_${ARCH[process.arch]}`;
+    await mkdir(path.join(fixture, folder), { recursive: true });
+    for (const name of ['tailscale', 'tailscaled']) {
+      await writeFile(path.join(fixture, folder, name), `#!/bin/sh\necho ${latest}\n`);
+      await chmod(path.join(fixture, folder, name), 0o755);
+    }
+    execFileSync('tar', ['-czf', path.join(fixture, `${folder}.tgz`), '-C', fixture, folder]);
+    await writeFile(path.join(fixture, `${folder}.tgz.sha256`), createHash('sha256').update(readFileSync(path.join(fixture, `${folder}.tgz`))).digest('hex') + '\n');
+    const bin = path.join(home, '.local', 'bin');
+    await mkdir(bin, { recursive: true });
+    for (const name of ['tailscale', 'tailscaled']) {
+      await writeFile(path.join(bin, name), `#!/bin/sh\necho ${installed}\n`);
+      await chmod(path.join(bin, name), 0o755);
+    }
+    // Short: a socket's path has a length limit the temp HOME would pass on macOS.
+    const runtime = await mkdtemp('/tmp/hts-');
+    runtimes.push(runtime);
+    await mkdir(path.join(runtime, 'tailscale'), { recursive: true });
+    const stubs: Record<string, string> = {
+      curl: `url=""; out=""; while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; https://*) url="$1" ;; esac; shift; done
+case "$url" in
+  *mode=json*) printf '{"Tarballs":{"${ARCH[process.arch]}":"${folder}.tgz"}}' ;;
+  *) cp "${fixture}/$(basename "$url")" "$out" ;;
+esac`,
+      systemctl: `echo "systemctl $*" >>"$HOME/calls"; node -e 'require("net").createServer().listen(process.argv[1], () => process.exit(0))' "${runtime}/tailscale/tailscaled.sock"`,
+    };
+    // macOS has shasum but no sha256sum: the same check under the name Linux uses.
+    if (!existsSync('/usr/bin/sha256sum') && !existsSync('/bin/sha256sum')) stubs.sha256sum = 'exec shasum -a 256 "$@"';
+    return { PATH: await stubPath(stubs), XDG_RUNTIME_DIR: runtime, SCRIPT, LANG: 'en_US.UTF-8' };
+  }
+  const ours = 'mkdir -p "$UNIT_DIR"; printf "%s\\nExecStart=%s --tun=userspace-networking\\n" "$UNIT_MARKER" "$BIN_DIR/tailscaled" >"$TS_UNIT_FILE"; ';
+  // pulsar's: set up by hand before install.sh wrote a marker, running the same ~/.local/bin/tailscaled.
+  const byHand = 'mkdir -p "$UNIT_DIR"; printf "[Service]\\nExecStart=%s --tun=userspace-networking\\n" "$BIN_DIR/tailscaled" >"$TS_UNIT_FILE"; ';
+  const run = (call: string, env: Record<string, string>) => platformShell('linux', `${tsJson}\nBIN_DIR="$HOME/.local/bin"\n${call}`, env);
+
+  it('downloads the newer release, checks it, puts it in place and restarts the service', async () => {
+    const env = await setUp('1.102.4', '1.104.4');
+    const out = run(`${ours}platform_tailscale_update 1; "$BIN_DIR/tailscaled"`, env);
+    expect(out).toContain('NOTE Updating Tailscale from 1.102.4 to 1.104.4');
+    expect(out.trim().split('\n').at(-1)).toBe('1.104.4');
+    expect(readFileSync(path.join(home, 'calls'), 'utf8')).toBe('systemctl --user restart tailscaled.service\n');
+  });
+
+  it('updates one set up by hand the same way, without touching its unit', async () => {
+    const env = await setUp('1.102.4', '1.104.4');
+    const out = run(`${byHand}platform_tailscale_update 1; "$BIN_DIR/tailscaled"; grep -c . "$TS_UNIT_FILE"`, env);
+    expect(out).toContain('NOTE Updating Tailscale from 1.102.4 to 1.104.4');
+    expect(out.trim().split('\n').slice(-2)).toEqual(['1.104.4', '2']);
+  });
+
+  it('leaves the newest release alone', async () => {
+    const env = await setUp('1.104.4', '1.104.4');
+    expect(run(`${ours}platform_tailscale_update 1`, env)).toBe('OK Tailscale 1.104.4 is the newest release\n');
+    expect(existsSync(path.join(home, 'calls'))).toBe(false);
+  });
+
+  it('touches no Tailscale but this user’s own: says how when asked, quietly otherwise', async () => {
+    const env = await setUp('1.102.4', '1.104.4');
+    expect(run('platform_tailscale_update 1 || echo failed', env)).toMatch(/^WARN This host’s Tailscale isn’t one in ~\/\.local\/bin.*\nfailed\n$/);
+    expect(run('platform_tailscale_update && echo fine', env)).toBe('fine\n');
+    expect(existsSync(path.join(home, 'calls'))).toBe(false);
+  });
+
+  it('refuses a download whose SHA-256 doesn’t match', async () => {
+    const env = await setUp('1.102.4', '1.104.4');
+    await writeFile(path.join(home, 'fixture', `tailscale_1.104.4_${ARCH[process.arch]}.tgz.sha256`), '0'.repeat(64));
+    let said = '';
+    try {
+      run(`${ours}platform_tailscale_update 1`, env);
+    } catch (error) {
+      said = String((error as { stdout?: string }).stdout);
+    }
+    expect(said).toContain("DIE The Tailscale download's SHA-256 doesn't match");
+    expect(execFileSync(path.join(home, '.local', 'bin', 'tailscaled'), { encoding: 'utf8' })).toBe('1.102.4\n');
+  });
+});
+
 describe('install.sh on macOS (platform-darwin.sh)', () => {
+  it('opens the browser for hestia web at the Mac itself, not over SSH', () => {
+    const desktop = (env: Record<string, string>) => platformShell('darwin', 'platform_has_desktop && echo yes || echo no', env).trim();
+    expect(desktop({})).toBe('yes');
+    expect(desktop({ SSH_CONNECTION: '10.0.0.2 50000 10.0.0.1 22' })).toBe('no');
+    expect(desktop({ SSH_TTY: '/dev/ttys001' })).toBe('no');
+  });
+
+  // Full Disk Access for the service's node: only the person at the Mac
+  // grants it; asked once per node, the setting's page opened on yes.
+  describe('platform_folder_access_offer', () => {
+    const offer = async (answer: 'yes' | 'no' | 'not asking') => {
+      const stub = await stubPath({ open: 'printf "%s\\n" "$*" >> "$HOME/open.log"', pbcopy: 'cat > "$HOME/clipboard"' });
+      await writeFile(path.join(home, 'node'), '');
+      const confirm = answer === 'yes' ? 'confirm() { return 0; }' : 'confirm() { return 1; }';
+      const out = platformShell('darwin', `step() { printf 'STEP %s\\n' "$*"; }; ${confirm}; COMMAND_NAME=hestia; INTERACTIVE=${answer === 'not asking' ? 0 : 1}; platform_folder_access_offer "$HOME/node" "$HOME/state"; platform_folder_access_offer "$HOME/node" "$HOME/state"`, { PATH: stub, LANG: 'en_US.UTF-8' });
+      const opened = await readFile(path.join(home, 'open.log'), 'utf8').catch(() => '');
+      return { out, opened };
+    };
+
+    it('on yes opens Full Disk Access and Finder with the node picked, and asks once per node', async () => {
+      const { out, opened } = await offer('yes');
+      expect(out.match(/^STEP /gm)).toHaveLength(1);
+      expect(opened.split('\n').filter(Boolean)).toEqual(['x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles', `-R ${path.join(await realpath(home), 'node')}`]);
+      expect(out).toContain('LINK ');
+      expect(await readFile(path.join(home, 'clipboard'), 'utf8')).toBe(path.join(await realpath(home), 'node'));
+      expect(out).toContain('hestia folder-access');
+      expect((await readFile(path.join(home, 'state', 'folder-access-asked'), 'utf8')).trim()).toBe(path.join(await realpath(home), 'node'));
+    });
+
+    it('still asks on a re-run that keeps its settings (asking nothing else), not under --yes', async () => {
+      const stub = await stubPath({ open: 'printf "%s\\n" "$*" >> "$HOME/open.log"', pbcopy: 'cat > "$HOME/clipboard"' });
+      await writeFile(path.join(home, 'node'), '');
+      const run = (canAsk: number) => platformShell('darwin', `step() { :; }; confirm() { [ "$INTERACTIVE" = 1 ]; }; COMMAND_NAME=hestia; INTERACTIVE=0; CAN_ASK=${canAsk}; platform_folder_access_offer "$HOME/node" "$HOME/state-${canAsk}"`, { PATH: stub, LANG: 'en_US.UTF-8' });
+      run(0);
+      expect(await readFile(path.join(home, 'open.log'), 'utf8').catch(() => '')).toBe('');
+      run(1);
+      expect(await readFile(path.join(home, 'open.log'), 'utf8')).toContain('Privacy_AllFiles');
+    });
+
+    it('offers the launcher’s app in place of node when the service runs under one, and asks again for another signer', async () => {
+      const stub = await stubPath({ open: 'printf "%s\\n" "$*" >> "$HOME/open.log"', pbcopy: 'cat > "$HOME/clipboard"', codesign: 'echo "designated => identifier x and $(cat "$HOME/signer")"' });
+      const app = path.join(home, 'Hestia.app');
+      const run = () => platformShell('darwin', `step() { printf 'STEP %s\\n' "$*"; }; confirm() { return 0; }; COMMAND_NAME=hestia; INTERACTIVE=1; SERVICE_LAUNCHER_APP='${app}'; platform_folder_access_offer "$HOME/node" "$HOME/state"`, { PATH: stub, LANG: 'en_US.UTF-8' });
+      await writeFile(path.join(home, 'signer'), 'team A');
+      expect(run()).toContain(`LINK ${app}`);
+      expect(await readFile(path.join(home, 'clipboard'), 'utf8')).toBe(app);
+      expect(await readFile(path.join(home, 'open.log'), 'utf8')).toContain(`-R ${app}`);
+      expect(run()).not.toContain('STEP ');
+      await writeFile(path.join(home, 'signer'), 'team B');
+      expect(run()).toContain('STEP ');
+    });
+
+    it('on no, or not asking, opens nothing and says where to allow it later', async () => {
+      for (const answer of ['no', 'not asking'] as const) {
+        await rm(path.join(home, 'state'), { recursive: true, force: true });
+        const { out, opened } = await offer(answer);
+        expect(opened).toBe('');
+        expect(out).toContain('Settings › Folder access');
+      }
+    });
+  });
+
   it('names the LaunchAgent me.maderaojen.<name>, with its log under ~/Library/Logs', () => {
     expect(platformShell('darwin', 'platform_service_configure hestia-api; printf "%s|%s|%s" "$SERVICE_NAME" "$SERVICE_FILE" "$SERVICE_LOG"'))
       .toBe(`me.maderaojen.hestia-api|${path.join(home, 'Library', 'LaunchAgents', 'me.maderaojen.hestia-api.plist')}|${path.join(home, 'Library', 'Logs', 'Hestia', 'hestia-api.log')}`);
     expect(platformShell('darwin', 'platform_service_configure me.maderaojen.second.service; printf %s "$SERVICE_NAME"')).toBe('me.maderaojen.second');
+    expect(platformShell('darwin', 'platform_service_configure me.maderaojen.hestia-dev-api; printf %s "$SERVICE_BASE_NAME"')).toBe('hestia-dev-api');
     expect(() => platformShell('darwin', 'platform_service_configure "a b"')).toThrow();
   });
 
@@ -556,10 +801,11 @@ describe('install.sh on macOS (platform-darwin.sh)', () => {
     const plist = platformShell('darwin', `${plutilStandIn}platform_service_configure hestia-api; API_DIR='/opt/a&b--c' NODE_BIN='/n/node' PATH='/usr/bin:/bin'; write_plist; cat "$SERVICE_FILE"`);
     expect(plist).toMatch(/^<\?xml version="1\.0" encoding="UTF-8"\?>\n<!-- # Written by Hestia scripts\/install\.sh \(\/opt\/a&amp;b- -c\/scripts\/install\.sh\)/);
     expect(plist).toContain('<key>AbandonProcessGroup</key>\n  <true/>');
+    expect(plist).toContain('<key>ProcessType</key>\n  <string>Interactive</string>');
     expect(plist).toContain('<key>RunAtLoad</key>\n  <true/>');
     expect(plist).toContain('<key>SuccessfulExit</key>\n    <false/>');
     expect(plist).toContain('<string>/opt/a&amp;b--c</string>');
-    expect(plist).toContain('<string>/n/node</string>\n    <string>--env-file=.env</string>\n    <string>dist/src/main.js</string>');
+    expect(plist).toContain('<string>/n/node</string>\n    <string>--max-old-space-size=768</string>\n    <string>--env-file=.env</string>\n    <string>dist/src/main.js</string>');
     expect(plist).toContain('<key>PATH</key>\n    <string>/usr/bin:/bin</string>');
     // launchd gives an agent no locale (tmux would print a tab as "_"): the installer's UTF-8 one, else en_US.UTF-8.
     expect(plist).toMatch(/<key>LANG<\/key>\n {4}<string>[^<]*\.UTF-8<\/string>/i);
@@ -572,6 +818,65 @@ describe('install.sh on macOS (platform-darwin.sh)', () => {
   });
 
   // `launchctl print gui/<uid>/<label>` as macOS 26.7 prints it (trimmed).
+  // macos.tcc.new-node-asks-again: node runs under a signed launcher app,
+  // the program macOS keeps the folder permissions against.
+  describe('the launcher the service runs node under', () => {
+    const plutilStandIn = process.platform === 'darwin' ? '' : 'plutil() { return 0; }; ';
+
+    it('puts the launcher before node and names its app as the job’s, when there is one', () => {
+      const plist = platformShell('darwin', `${plutilStandIn}platform_service_configure hestia-dev-api; API_DIR=/opt/api NODE_BIN=/n/node; SERVICE_LAUNCHER_EXE="$LAUNCHER_EXE" SERVICE_LAUNCHER_APP="$LAUNCHER_APP"; write_plist; cat "$SERVICE_FILE"`);
+      const exe = path.join(home, 'Library', 'Application Support', 'Hestia', 'hestia-dev-api', 'Hestia.app', 'Contents', 'MacOS', 'hestia-host');
+      expect(plist).toMatch(new RegExp(`<key>ProgramArguments</key>\\n  <array>\\n(?: +<!--[^]*?-->\\n)? +<string>${exe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</string>\\n +<string>/n/node</string>\\n +<string>--max-old-space-size=`));
+      expect(plist).toContain('<key>AssociatedBundleIdentifiers</key>\n  <array>\n    <string>me.maderaojen.hestia-dev-api</string>\n  </array>');
+      if (process.platform === 'darwin') {
+        expect(platformShell('darwin', 'platform_service_configure hestia-dev-api; plutil -extract ProgramArguments.1 raw -o - "$SERVICE_FILE"').trim()).toBe('/n/node');
+      }
+    });
+
+    it('runs node itself, as before, when there is none', () => {
+      const plist = platformShell('darwin', `${plutilStandIn}platform_service_configure hestia-api; API_DIR=/opt/api NODE_BIN=/n/node; write_plist; cat "$SERVICE_FILE"`);
+      expect(plist).toMatch(/<key>ProgramArguments<\/key>\n {2}<array>\n {4}<string>\/n\/node<\/string>/);
+      expect(plist).not.toContain('AssociatedBundleIdentifiers');
+    });
+
+    it('an app per service, named for its command, its bundle id the job’s label', () => {
+      const info = platformShell('darwin', 'platform_service_configure hestia-dev-api; COMMAND_NAME=hestia-dev; launcher_info_plist');
+      expect(info).toContain('<key>CFBundleIdentifier</key>\n  <string>me.maderaojen.hestia-dev-api</string>');
+      expect(info).toContain('<key>CFBundleName</key>\n  <string>Hestia (hestia-dev)</string>');
+      expect(info).toContain('<key>CFBundleExecutable</key>\n  <string>hestia-host</string>');
+      expect(platformShell('darwin', 'platform_service_configure hestia-api; COMMAND_NAME=hestia; launcher_display_name')).toBe('Hestia');
+    });
+
+    it('without a compiler, says what that costs and leaves node to run itself', async () => {
+      const stub = await stubPath({ 'xcode-select': 'exit 2' });
+      const out = platformShell('darwin', 'platform_service_configure hestia-api; platform_service_launcher; printf "EXE=[%s]\\n" "$SERVICE_LAUNCHER_EXE"', { PATH: stub, LANG: 'en_US.UTF-8' });
+      expect(out).toContain('NOTE ');
+      expect(out).toContain('xcode-select --install');
+      expect(out).toContain('EXE=[]');
+    });
+
+    it.runIf(process.platform === 'darwin')('builds and signs it once, keeps it through a new node, rebuilds only when it changes', async () => {
+      const env = { HESTIA_LAUNCHER_IDENTITY: '-', LANG: 'en_US.UTF-8' };
+      const run = 'platform_service_configure hestia-api; COMMAND_NAME=hestia; platform_service_launcher; printf "EXE=%s\\n" "$SERVICE_LAUNCHER_EXE"';
+      const first = platformShell('darwin', run, env);
+      expect(first).toContain('OK Built ');
+      const exe = /^EXE=(.+)$/m.exec(first)?.[1] ?? '';
+      expect(exe).toBe(path.join(home, 'Library', 'Application Support', 'Hestia', 'hestia-api', 'Hestia.app', 'Contents', 'MacOS', 'hestia-host'));
+      const signed = execFileSync('codesign', ['-d', '-r-', path.dirname(path.dirname(path.dirname(exe)))], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      expect(signed).toMatch(/designated => /);
+      // Runs what it is given as its child, in its app's name, and ends as the child did.
+      const child = spawnSync(exe, ['/bin/sh', '-c', 'printf %s "$HESTIA_HOST_APP"; exit 7'], { encoding: 'utf8' });
+      expect(child.stdout).toBe(path.join(await realpath(home), 'Library', 'Application Support', 'Hestia', 'hestia-api', 'Hestia.app'));
+      expect(child.status).toBe(7);
+      expect(spawnSync(exe, ['/bin/sh', '-c', 'kill -TERM $$']).signal).toBe('SIGTERM');
+      // Another run (a new node, a new Hestia): the same launcher, untouched.
+      const again = platformShell('darwin', run, env);
+      expect(again).toContain('OK Hestia runs under ');
+      // Another command name changes its Info.plist: built again.
+      expect(platformShell('darwin', run.replace('COMMAND_NAME=hestia', 'COMMAND_NAME=other'), env)).toContain('OK Built ');
+    });
+  });
+
   const printed = (state: string, last: string) => `gui/501/me.maderaojen.hestia-api = {\n\tactive count = 1\n\tpath = /Users/me/Library/LaunchAgents/me.maderaojen.hestia-api.plist\n\ttype = LaunchAgent\n\tstate = ${state}\n\n\tprogram = /n/node\n\tlast exit code = ${last}\n\n\tspawn type = daemon (3)\n\tjobs = {\n\t\tstate = active\n\t}\n}`;
 
   it('reads the agent’s state from launchctl: missing, unloaded, running, stopped or failed', async () => {
@@ -603,20 +908,22 @@ describe('install.sh on macOS (platform-darwin.sh)', () => {
     ]);
   });
 
-  it('has no linger to turn on: it says how the Mac stays reachable instead', async () => {
+  it('has no linger to turn on, and says nothing here: what keeps other devices away is said with 遠端控制 (remote-away.test.ts)', async () => {
     const PATH = await stubPath({ defaults: 'exit 1', fdesetup: 'echo true', pmset: "printf ' sleep                10\\n'" });
-    const out = platformShell('darwin', 'LINGER=0 platform_keep_running', { PATH, LANG: 'en_US.UTF-8' });
-    expect(out).toContain('FileVault is on');
-    expect(out).toContain('sleeps after 10 minutes');
-    const auto = await stubPath({ defaults: 'echo me', fdesetup: 'echo false', pmset: "printf ' sleep                0\\n'" });
-    expect(platformShell('darwin', 'LINGER=1 platform_keep_running', { PATH: auto, LANG: 'en_US.UTF-8' })).toBe('OK Automatic login is on for me: after a restart the backend starts again by itself\n');
+    expect(platformShell('darwin', 'LINGER=0 platform_keep_running', { PATH, LANG: 'en_US.UTF-8' })).toBe('');
+    expect(platformShell('darwin', 'LINGER=1 platform_keep_running', { PATH, LANG: 'en_US.UTF-8' })).toBe('');
   });
 
   it('uses only the Tailscale app, and stops with what to install when there is none', async () => {
     const PATH = await stubPath({ tailscale: 'exit 0' });
     expect(platformShell('darwin', 'platform_tailscale_pick; printf %s "${TS_CMD[0]}"', { PATH })).toBe(path.join(home, 'stub-bin', 'tailscale'));
     // die (a stand-in here) exits the subshell: what it said is the output.
-    expect(platformShell('darwin', 'TS_MAC_APP_CLI=/nonexistent; PATH=/usr/bin:/bin; platform_tailscale_pick || (platform_tailscale_provide) || true', { LANG: 'en_US.UTF-8' }))
+    // A PATH with only awk (msg reads the locale files with it), not /usr/bin:
+    // a host with Tailscale there (a Linux runner) would have it picked.
+    const bare = path.join(home, 'bare-bin');
+    await mkdir(bare);
+    await symlink(execFileSync('sh', ['-c', 'command -v awk'], { encoding: 'utf8' }).trim(), path.join(bare, 'awk'));
+    expect(platformShell('darwin', `TS_MAC_APP_CLI=/nonexistent; PATH=${bare}; platform_tailscale_pick || (platform_tailscale_provide) || true`, { LANG: 'en_US.UTF-8' }))
       .toMatch(/^DIE Tailscale isn't installed\. On macOS, install the Tailscale app/);
   });
 
@@ -629,33 +936,34 @@ describe('install.sh on macOS (platform-darwin.sh)', () => {
 });
 
 // The bundled node is only updated when asked (--update-node); which release
-// that is comes from nodejs.org's index, stood in for by a fake curl.
-describe('install.sh latest_node_version', () => {
-  async function latest(index: string): Promise<{ status: number; out: string }> {
-    const bin = path.join(home, 'bin');
-    await mkdir(bin, { recursive: true });
-    await writeFile(path.join(bin, 'curl'), `#!/bin/sh\nprintf '%s' '${index}'\n`);
-    await chmod(path.join(bin, 'curl'), 0o755);
-    const functions = 'eval "$(sed -n \'/^have() {/p;/^die() {/p;/^latest_node_version() {/,/^}/p\' "$SCRIPT")"';
-    const script = `set -euo pipefail\n${MESSAGES}${functions}\nlatest_node_version`;
+// that is, and its SHA-256s, are pinned in install/node.pin, never read
+// from nodejs.org at install time.
+describe('install.sh pinned_node_version', () => {
+  function pinned(env: Record<string, string>): { status: number; out: string } {
+    const functions = 'eval "$(sed -n \'/^have() {/p;/^die() {/p;/^pinned_node_version() {/,/^}/p\' "$SCRIPT")"';
+    const script = `set -euo pipefail\n${MESSAGES}${functions}\npinned_node_version`;
     try {
-      const out = execFileSync('bash', ['-c', script], { env: { PATH: `${bin}:${process.env.PATH ?? ''}`, HOME: home, SCRIPT, API_DIR }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      const out = execFileSync('bash', ['-c', script], { env: { PATH: process.env.PATH ?? '', HOME: home, SCRIPT, API_DIR, ...env }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
       return { status: 0, out };
     } catch (e) {
       return { status: (e as { status: number }).status, out: '' };
     }
   }
+  const major = () => JSON.parse(readFileSync(path.join(API_DIR, 'package.json'), 'utf8')).engines.node.replace(/[^0-9.]/g, '').split('.')[0];
 
-  it('picks the newest release of the major version engines.node asks for', async () => {
-    const major = JSON.parse(readFileSync(path.join(API_DIR, 'package.json'), 'utf8')).engines.node.replace(/[^0-9.]/g, '').split('.')[0];
-    const index = JSON.stringify([
-      { version: 'v99.1.0' }, { version: `v${major}.40.2` }, { version: `v${major}.40.1` }, { version: `v${major}.9.0` },
-    ]).replaceAll("'", '');
-    expect(await latest(index)).toEqual({ status: 0, out: `v${major}.40.2\n` });
+  it('is the pin, which must be of the major version engines.node asks for', () => {
+    expect(pinned({ NODE_PIN_VERSION: `v${major()}.40.2` })).toEqual({ status: 0, out: `v${major()}.40.2\n` });
+    expect(pinned({ NODE_PIN_VERSION: 'v99.1.0' }).status).not.toBe(0);
+    expect(pinned({}).status).not.toBe(0);
   });
 
-  it('fails when the index has no release of that major version', async () => {
-    expect((await latest('[{"version":"v99.1.0"}]')).status).not.toBe(0);
+  it('the shipped node.pin: engines.node\'s major, a SHA-256 for every platform the installer downloads for', () => {
+    const pin = readFileSync(path.join(API_DIR, 'scripts', 'install', 'node.pin'), 'utf8');
+    expect(pin).toMatch(new RegExp(`^NODE_PIN_VERSION=v${major()}\\.\\d+\\.\\d+$`, 'm'));
+    for (const platform of ['darwin_arm64', 'darwin_x64', 'linux_arm64', 'linux_x64']) expect(pin).toMatch(new RegExp(`^NODE_PIN_SHA256_${platform}=[0-9a-f]{64}$`, 'm'));
+    // Nothing of the node it downloads comes from nodejs.org's index or SHASUMS any more.
+    const source = readFileSync(SCRIPT, 'utf8');
+    expect(source).not.toMatch(/index\.json|SHASUMS256/);
   });
 });
 
@@ -745,5 +1053,91 @@ describe('install.sh kept_node', () => {
     expect(kept(`HESTIA_NODE_BIN=${await fakeNode(path.join(home, 'bare', 'bin'), { npm: false })}`)).toBe('[]');
     const downloaded = await fakeNode(path.join(home, 'share', 'hestia', 'node', 'current', 'bin'));
     expect(kept(`HESTIA_NODE_BIN=${downloaded}`)).toBe('[]');
+  });
+});
+
+// The node choice as an upgrade runs it (the block after kept_node), against
+// stand-in nodes that say which version they are and a fake nodejs.org: an
+// installation on an older major than engines asks for (Node 22 before the
+// move to 24) is moved to the newest release of the new major — the
+// downloaded one without --update-node, since it's no longer recent enough —
+// and the version it replaces stays beside it (download_node's policy:
+// point current back at it to go back).
+describe('install.sh node choice on an upgrade to a new engines major', () => {
+  const platform = process.platform === 'darwin' ? 'darwin' : 'linux';
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const major = JSON.parse(readFileSync(path.join(API_DIR, 'package.json'), 'utf8')).engines.node.replace(/[^0-9.]/g, '').split('.')[0];
+  const newest = `v${major}.40.0`;
+
+  // A node that is `version`: --version says so, node_ok's check sees it.
+  async function standIn(dir: string, version: string): Promise<string> {
+    await mkdir(dir, { recursive: true });
+    const node = path.join(dir, 'node');
+    await writeFile(node, `#!/bin/sh\ncase "$1" in\n  --version) echo '${version}' ;;\n  -e) code="$(printf '%s' "$2" | sed "s/process\\.versions\\.node/'${version.slice(1)}'/g")"; shift 2; exec '${process.execPath}' -e "$code" "$@" ;;\n  *) exec '${process.execPath}' "$@" ;;\nesac\n`, { mode: 0o755 });
+    await writeFile(path.join(dir, 'npm'), '#!/bin/sh\necho 11.0.0\n', { mode: 0o755 });
+    return node;
+  }
+
+  // nodejs.org: the pinned release's tarball; its SHA-256 is the pin's.
+  let pinnedSum = '';
+  async function dist(): Promise<string> {
+    const dir = path.join(home, 'dist');
+    const name = `node-${newest}-${platform}-${arch}`;
+    await standIn(path.join(home, 'pkg', name, 'bin'), newest);
+    await mkdir(dir, { recursive: true });
+    execFileSync('tar', ['-czf', path.join(dir, `${name}.tar.gz`), '-C', path.join(home, 'pkg'), name]);
+    pinnedSum = createHash('sha256').update(readFileSync(path.join(dir, `${name}.tar.gz`))).digest('hex');
+    return dir;
+  }
+
+  async function upgrade(envLines: string, tampered = false): Promise<{ out: string; nodeBin: string; current: string }> {
+    const bin = path.join(home, 'stub-bin');
+    // The PATH's node is a too-old 22, so the machine's own isn't picked.
+    await standIn(bin, 'v22.23.4');
+    await writeFile(path.join(bin, 'curl'), '#!/bin/sh\nout=""; url=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; https://*) url="$1" ;; esac; shift; done\ncase "$url" in\n  */index.json) cat "$DIST/index.json" ;;\n  *) [ -f "$DIST/${url##*/}" ] || exit 22; cp "$DIST/${url##*/}" "$out" ;;\nesac\n', { mode: 0o755 });
+    const envFile = path.join(home, 'upgrade.env');
+    await writeFile(envFile, `${envLines}\n`);
+    const functions = 'eval "$(sed -n \'/^env_get() {/,/^}/p;/^node_ok() {/,/^}/p;/^pinned_node_version() {/,/^}/p;/^node_newer() {/,/^}/p;/^download_node() {/,/^}/p;/^kept_node() {/,/^}/p\' "$SCRIPT")"';
+    const choice = 'eval "$(sed -n \'/^KEPT_NODE="$(kept_node)"$/,/^have npm ||/p\' "$SCRIPT")"';
+    const out = platformShell(platform, `${functions}\nBUNDLED_NODE=0 UPDATE_NODE=0\n${choice}\nprintf 'NODE_BIN=%s\\n' "$NODE_BIN"`, {
+      PATH: `${bin}:/usr/bin:/bin`, SCRIPT, API_DIR, ENV_FILE: envFile, NODE_HOME: nodeHome(), DIST: await dist(),
+      NODE_PIN_VERSION: newest, [`NODE_PIN_SHA256_${platform}_${arch}`]: (tampered ? '0'.repeat(64) : pinnedSum),
+    });
+    return { out, nodeBin: /NODE_BIN=(.*)/.exec(out)?.[1] ?? '', current: readlinkSync(path.join(nodeHome(), 'current')) };
+  }
+  const nodeHome = () => path.join(home, 'share', 'hestia', 'node');
+
+  it(`moves the downloaded node 22 to the newest ${major}.x, and leaves 22 beside it`, async () => {
+    await standIn(path.join(nodeHome(), 'v22.23.4', 'bin'), 'v22.23.4');
+    await symlink('v22.23.4', path.join(nodeHome(), 'current'));
+    const { out, nodeBin, current } = await upgrade(`HESTIA_NODE_BIN=${path.join(nodeHome(), 'current', 'bin', 'node')}`);
+    expect(current).toBe(newest);
+    expect(nodeBin).toBe(path.join(nodeHome(), 'current', 'bin', 'node'));
+    expect(execFileSync(nodeBin, ['--version'], { encoding: 'utf8' }).trim()).toBe(newest);
+    expect(out).toContain(newest);
+    expect(existsSync(path.join(nodeHome(), 'v22.23.4', 'bin', 'node'))).toBe(true);
+  });
+
+  it(`does not keep a machine node 22 named in .env: downloads the newest ${major}.x`, async () => {
+    const brew = await standIn(path.join(home, 'brew', 'bin'), 'v22.23.4');
+    const { nodeBin, current } = await upgrade(`HESTIA_NODE_BIN=${brew}`);
+    expect(current).toBe(newest);
+    expect(nodeBin).toBe(path.join(nodeHome(), 'current', 'bin', 'node'));
+  });
+
+  it('installs nothing whose SHA-256 is not the pinned one', async () => {
+    await standIn(path.join(nodeHome(), 'v22.23.4', 'bin'), 'v22.23.4');
+    await symlink('v22.23.4', path.join(nodeHome(), 'current'));
+    await expect(upgrade(`HESTIA_NODE_BIN=${path.join(nodeHome(), 'current', 'bin', 'node')}`, true)).rejects.toThrow();
+    expect(readlinkSync(path.join(nodeHome(), 'current'))).toBe('v22.23.4');
+    expect(existsSync(path.join(nodeHome(), newest))).toBe(false);
+  });
+
+  it(`keeps an older ${major}.x that is still recent enough: a newer one is only mentioned`, async () => {
+    await standIn(path.join(nodeHome(), `v${major}.30.0`, 'bin'), `v${major}.30.0`);
+    await symlink(`v${major}.30.0`, path.join(nodeHome(), 'current'));
+    const { out, current } = await upgrade(`HESTIA_NODE_BIN=${path.join(nodeHome(), 'current', 'bin', 'node')}`);
+    expect(current).toBe(`v${major}.30.0`);
+    expect(out).toContain(newest);
   });
 });

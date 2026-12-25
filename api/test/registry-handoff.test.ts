@@ -4,13 +4,13 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let stateDir: string;
-let registry: typeof import('../src/registry.js');
+let registry: typeof import('../src/registry/index.js');
 
 beforeEach(async () => {
   vi.resetModules();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-handoff-test-'));
   process.env.HESTIA_STATE_DIR = stateDir;
-  registry = await import('../src/registry.js');
+  registry = await import('../src/registry/index.js');
 });
 
 afterEach(async () => {

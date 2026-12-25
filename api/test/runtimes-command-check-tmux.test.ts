@@ -4,10 +4,12 @@ import { access, mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
-import { childEnv } from '../src/child-env.js';
+import { expect, it, vi } from 'vitest';
+import { childEnv } from '../src/programs/child-env.js';
 import { checkCommandAvailable } from '../src/runtimes/command-check.js';
-import { getCommandShellContext, parseTmuxEnvironment, useSessionSockets } from '../src/tmux.js';
+import { useSessionSockets } from '../src/multiplexer/tmux/run.js';
+import { getCommandShellContext, parseTmuxEnvironment } from '../src/multiplexer/tmux/shell-context.js';
+import { endTmuxServer } from './support/tmux-server.js';
 const exec = promisify(execFile);
 
 it('does not reject a CLI available to the pane but absent from API environment', async () => {
@@ -26,20 +28,15 @@ it('does not reject a CLI available to the pane but absent from API environment'
     await tmux('new-session', '-d', '-s', 'review', '-c', dir, '-e', `HESTIA_TEST_CLI_BIN=${bin}`);
     useSessionSockets(async () => socket);
     await tmux('send-keys', '-t', 'review', command, 'Enter');
-    let screen = '';
-    for (let i = 0; i < 40; i++) {
-      screen = (await tmux('capture-pane', '-p', '-t', 'review')).stdout;
-      if (screen.includes('HESTIA_PANE_COMMAND_FOUND')) break;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    expect(screen).toContain('HESTIA_PANE_COMMAND_FOUND');
+    // Until the pane has run it.
+    await vi.waitFor(async () => expect((await tmux('capture-pane', '-p', '-t', 'review')).stdout).toContain('HESTIA_PANE_COMMAND_FOUND'), { timeout: 2_000, interval: 25 });
     expect(await checkCommandAvailable(command, { tmuxName: 'review', cwd: dir })).toBe('unknown');
     // Session metadata changes do not update an existing pane's environment.
     await tmux('set-environment', '-u', '-t', 'review', 'HESTIA_TEST_CLI_BIN');
     expect(await checkCommandAvailable(command, { tmuxName: 'review', cwd: dir })).toBe('unknown');
   } finally {
     useSessionSockets(async () => null);
-    await tmux('kill-server').catch(() => undefined);
+    endTmuxServer(socket);
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -89,7 +86,7 @@ it('uses the session shell and merged environment, including removals and multil
     expect(await checkCommandAvailable(command, { tmuxName: 'review', cwd: dir })).toBe('unknown');
   } finally {
     useSessionSockets(async () => null);
-    await tmux('kill-server').catch(() => undefined);
+    endTmuxServer(socket);
     await rm(dir, { recursive: true, force: true });
   }
 });

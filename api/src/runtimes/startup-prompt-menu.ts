@@ -1,10 +1,11 @@
-import type { MenuReading, StartupChoice, StartupPromptReading } from './types.js';
+import type { MenuReading } from './types.js';
 
 /**
  * What one CLI's menu looks like on screen: the workspace-trust menu every
- * CLI shows before its first input, and Codex's update menu. Everything a
- * CLI version changes about a menu belongs in its spec (next to its
- * driver); how any such menu is read and answered is shared, below.
+ * CLI shows before its first input, Codex's update menu, … (a launch
+ * screen's `menu`, launch-screen.ts). Everything a CLI version changes
+ * about a menu belongs in its spec (next to its driver); how any such menu
+ * is read and answered is shared, below.
  */
 export type MenuSpec<C extends string> = {
   // The question the menu sits under. Only the last one on screen is live:
@@ -16,15 +17,6 @@ export type MenuSpec<C extends string> = {
   // Marks drawn before the option under the cursor.
   cursor: readonly string[];
   // The key-hint line(s) drawn under the options.
-  hints: RegExp;
-};
-
-/** The two-way workspace-trust menu, as each driver writes it. */
-export type TrustMenuSpec = {
-  question: RegExp;
-  trust: readonly string[];
-  decline: readonly string[];
-  cursor: readonly string[];
   hints: RegExp;
 };
 
@@ -69,21 +61,6 @@ export function readMenu<C extends string>(paneText: string, spec: MenuSpec<C>):
   return { selected, options: order };
 }
 
-/**
- * Reads a two-way trust menu from a pane capture: null unless the menu is
- * what the screen currently ends with. `selected` is null when the cursor
- * can't be placed on exactly one of the two answers.
- */
-export function readTrustMenu(paneText: string, spec: TrustMenuSpec): StartupPromptReading | null {
-  const reading = readMenu<StartupChoice>(paneText, {
-    question: spec.question,
-    options: [{ choice: 'trust', labels: spec.trust }, { choice: 'decline', labels: spec.decline }],
-    cursor: spec.cursor,
-    hints: spec.hints,
-  });
-  return reading ? { kind: 'workspace_trust', selected: reading.selected, options: reading.options } : null;
-}
-
 export type MenuTerminal = {
   capture(): Promise<string>;
   sendKey(key: 'Up' | 'Down' | 'Enter'): Promise<void>;
@@ -123,13 +100,4 @@ export async function answerMenu<C extends string>(
     await terminal.sendKey(from !== -1 && to !== -1 && to < from ? 'Up' : 'Down');
     await sleep(MENU_REDRAW_MS);
   }
-}
-
-/** Selects `choice` in the start-up trust prompt and confirms it (answerMenu). */
-export function answerTrustMenu(
-  terminal: MenuTerminal,
-  read: (paneText: string) => StartupPromptReading | null,
-  choice: StartupChoice,
-): Promise<StartupAnswer> {
-  return answerMenu(terminal, read, choice);
 }

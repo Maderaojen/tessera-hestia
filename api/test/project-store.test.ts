@@ -4,13 +4,13 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let stateDir: string;
-let projectStore: typeof import('../src/project-store.js');
+let projectStore: typeof import('../src/project-store/index.js');
 
 beforeEach(async () => {
   vi.resetModules();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-project-store-test-'));
   process.env.HESTIA_STATE_DIR = stateDir;
-  projectStore = await import('../src/project-store.js');
+  projectStore = await import('../src/project-store/index.js');
 });
 
 afterEach(async () => {
@@ -23,8 +23,8 @@ describe('project-store', () => {
   it('keeps stored projects when the first calls after start arrive together', async () => {
     const { writeFile } = await import('node:fs/promises');
     const { PROJECTS_PATH } = await import('../src/config.js');
-    const stored = { id: 'old', name: 'old', createdAt: '2026-01-01T00:00:00Z', deletedAt: null, paths: [] };
-    await writeFile(PROJECTS_PATH, JSON.stringify([stored]));
+    const stored = { id: 'old', name: 'old', createdAt: '2026-01-01T00:00:00Z', deletedAt: null, root: null, links: [] };
+    await writeFile(PROJECTS_PATH, JSON.stringify({ version: 2, projects: [stored] }));
 
     // Neither caller may see an empty store and write it back.
     const [created, listed] = await Promise.all([projectStore.createProject('new'), projectStore.listProjects()]);
@@ -32,8 +32,9 @@ describe('project-store', () => {
     // Stored before session numbers: loaded with the counter at its start
     // (the registry's first load seeds it from the project's sessions).
     expect(listed).toContainEqual({ ...stored, nextSessionNumber: 1 });
-    const onDisk = JSON.parse(await (await import('node:fs/promises')).readFile(PROJECTS_PATH, 'utf-8')) as { id: string }[];
-    expect(onDisk.map((p) => p.id)).toEqual(['old', created.id]);
+    const onDisk = JSON.parse(await (await import('node:fs/promises')).readFile(PROJECTS_PATH, 'utf-8')) as { version: number; projects: { id: string }[] };
+    expect(onDisk.version).toBe(2);
+    expect(onDisk.projects.map((p) => p.id)).toEqual(['old', created.id]);
   });
 
   it('creates a project and lists it back', async () => {
@@ -106,35 +107,53 @@ describe('project-store', () => {
 
   it('the inbox always exists, answers to getProject, and is not listed with the others', async () => {
     const inbox = await projectStore.getProject(projectStore.INBOX_PROJECT_ID);
-    expect(inbox).toMatchObject({ id: 'inbox', deletedAt: null, paths: [] });
+    expect(inbox).toMatchObject({ id: 'inbox', deletedAt: null, root: null, links: [] });
     expect(await projectStore.listProjects()).toEqual([]);
   });
 
-  it('a new project has no paths; its first path becomes primary, and adding one twice changes nothing', async () => {
+  it('a new project has no root; its first folder becomes the root, the next ones related folders, and adding one twice changes nothing', async () => {
     const project = await projectStore.createProject('p');
-    expect(project.paths).toEqual([]);
+    expect([project.root, project.links]).toEqual([null, []]);
 
     await projectStore.addProjectPath(project.id, '/work/a');
     await projectStore.addProjectPath(project.id, '/work/b');
     const updated = await projectStore.addProjectPath(project.id, '/work/a');
-    expect(updated?.paths.map(({ path: p, primary }) => [p, primary])).toEqual([['/work/a', true], ['/work/b', false]]);
+    expect([updated?.root, updated?.links.map((link) => link.path)]).toEqual(['/work/a', ['/work/b']]);
   });
 
-  it('sets the primary path, and removing it hands the role to the earliest one left', async () => {
+  it('makes a related folder the root (the old root becomes a related one), and removing the root hands it to the earliest related folder left', async () => {
     const project = await projectStore.createProject('p');
     await projectStore.addProjectPath(project.id, '/work/a');
     await projectStore.addProjectPath(project.id, '/work/b');
     await projectStore.addProjectPath(project.id, '/work/c');
 
     const moved = await projectStore.setPrimaryProjectPath(project.id, '/work/c');
-    expect(moved?.paths.filter((entry) => entry.primary).map((entry) => entry.path)).toEqual(['/work/c']);
+    expect([moved?.root, moved?.links.map((link) => link.path)]).toEqual(['/work/c', ['/work/b', '/work/a']]);
     expect(await projectStore.setPrimaryProjectPath(project.id, '/elsewhere')).toBeUndefined();
 
     const removed = await projectStore.removeProjectPath(project.id, '/work/c');
-    expect(removed?.paths.map(({ path: p, primary }) => [p, primary])).toEqual([['/work/a', true], ['/work/b', false]]);
+    expect([removed?.root, removed?.links.map((link) => link.path)]).toEqual(['/work/b', ['/work/a']]);
+    const last = await projectStore.removeProjectPath(project.id, '/work/a');
+    expect([last?.root, last?.links]).toEqual(['/work/b', []]);
+    const none = await projectStore.removeProjectPath(project.id, '/work/b');
+    expect([none?.root, none?.links]).toEqual([null, []]);
   });
 
-  it('fills paths once, from the sessions, for projects stored before paths existed', async () => {
+  it('a folder moved: the root and related folders in it follow; one landing on the root is kept once', async () => {
+    const project = await projectStore.createProject('p');
+    await projectStore.addProjectPath(project.id, '/w/old');
+    await projectStore.addProjectPath(project.id, '/w/old/sub');
+    await projectStore.addProjectPath(project.id, '/w/new');
+    const map = (p: string) => (p === '/w/old' || p.startsWith('/w/old/') ? `/w/new${p.slice('/w/old'.length)}` : null);
+
+    expect(await projectStore.relocateProjectPaths(map, false)).toBe(2);
+    expect((await projectStore.getProject(project.id))?.root).toBe('/w/old');
+    expect(await projectStore.relocateProjectPaths(map, true)).toBe(2);
+    const moved = await projectStore.getProject(project.id);
+    expect([moved?.root, moved?.links.map((link) => link.path)]).toEqual(['/w/new', ['/w/new/sub']]);
+  });
+
+  it('fills folders once, from the sessions, for projects stored before paths existed', async () => {
     const { writeFile } = await import('node:fs/promises');
     const { PROJECTS_PATH } = await import('../src/config.js');
     await writeFile(PROJECTS_PATH, JSON.stringify([
@@ -149,15 +168,14 @@ describe('project-store', () => {
     ];
 
     await projectStore.backfillPathsFromSessions(sessions);
-    expect((await projectStore.getProject('old'))?.paths).toEqual([
-      { path: '/work/a', primary: true, addedAt: '2026-02-01T00:00:00Z' },
-      { path: '/work/b', primary: false, addedAt: '2026-02-02T00:00:00Z' },
-    ]);
+    const old = await projectStore.getProject('old');
+    expect([old?.root, old?.links]).toEqual(['/work/a', [{ path: '/work/b', addedAt: '2026-02-02T00:00:00Z' }]]);
     // Already had paths (even none): left alone.
-    expect((await projectStore.getProject('new'))?.paths).toEqual([]);
+    const fresh = await projectStore.getProject('new');
+    expect([fresh?.root, fresh?.links]).toEqual([null, []]);
 
     await projectStore.removeProjectPath('old', '/work/b');
     await projectStore.backfillPathsFromSessions(sessions);
-    expect((await projectStore.getProject('old'))?.paths.map((entry) => entry.path)).toEqual(['/work/a']);
+    expect((await projectStore.getProject('old'))?.links).toEqual([]);
   });
 });

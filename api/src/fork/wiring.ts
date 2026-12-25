@@ -1,52 +1,45 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
+import { mkdirPrivate, writePrivateFile } from '../files/privateFile.js';
 import path from 'node:path';
 import { FORK_PATH } from '../config.js';
-import { continuity, continuityPorts } from '../continuity/wiring.js';
+import { folderInProject } from '../files/project-roots.js';
 import type { Fork } from '../contract/fork.js';
+import { sessionLink } from '../contract/links.js';
 import { readWorkingState, repoInfo } from '../git/repo-reader.js';
 import { jsonFileStore } from '@maderaojen/json-file-store';
-import * as launchScreen from '../launch-guard/screen.js';
-import { getLaunchProfileCatalog } from '../launch-profiles.js';
 import { permissionModes } from '../permission-modes/service.js';
 import { t } from '../i18n/index.js';
-import * as push from '../push.js';
-import * as registry from '../registry.js';
+import * as push from '../push/index.js';
+import * as registry from '../registry/index.js';
 import { registerBriefAddendum } from '../services/brief-addendum.js';
 import { registerTmuxEnv } from '../services/tmux-env.js';
+import { profileLabel, spawnedWorkPorts } from '../spawn/child-ports.js';
 import * as spawnSession from '../spawn/session.js';
 import * as spawnWorkspace from '../spawn/workspace.js';
 import { activeConversation } from '../sync/binding.js';
 import { conversationForkBlocked } from '../runtimes/conversation-blocks.js';
-import { readUpstream } from '../upstream/view.js';
 import { formatForkAddendum } from './brief.js';
 import { createForkEngine, decodeForkState, emptyForkState, type ForkEngine } from './engine.js';
 import { openForkOf } from './policy.js';
 import type { ForkPorts } from './ports.js';
+import { appSend, checkDelivered } from '../services/app-send.js';
 
 // The one place fork/ meets the rest of the app.
 
 // The tmux variable a branch line finds its fork by (`hestia conversation show --upstream`).
 export const FORK_ENV = 'HESTIA_FORK_ID';
 
-async function profileLabel(profileId: string | null): Promise<string | null> {
-  if (!profileId) return null;
-  return (await getLaunchProfileCatalog()).profiles.find((profile) => profile.id === profileId)?.label ?? profileId;
-}
-
 // Only ever under the branch line's own .hestia/forks/<id>/.
 async function ensureForkDir(fork: Pick<Fork, 'id' | 'briefFile' | 'workspace'>): Promise<void> {
   const dir = path.join(fork.workspace.path, '.hestia', 'forks', fork.id);
   if (path.dirname(path.resolve(fork.briefFile)) !== dir) throw new Error(`not a branch line's brief: ${fork.briefFile}`);
-  await mkdir(dir, { recursive: true });
+  await mkdirPrivate(dir);
   // The folder ignores itself, so it never shows up in git (or as uncommitted work).
   await writeFile(path.join(fork.workspace.path, '.hestia', '.gitignore'), '*\n', { flag: 'wx' }).catch(() => undefined);
 }
 
 export const forkPorts: ForkPorts = {
-  now: () => new Date(),
-  newId: () => randomBytes(4).toString('hex'),
-  newSessionId: () => randomUUID(),
+  ...spawnedWorkPorts(),
 
   async readParent(sessionId) {
     const session = await registry.getSession(sessionId);
@@ -66,25 +59,9 @@ export const forkPorts: ForkPorts = {
     };
   },
 
-  readUpstream: (sessionId, conversationId, turnsAtFork) => readUpstream(sessionId, conversationId, turnsAtFork),
+  planWorkspace: ({ shared, ...input }) => spawnWorkspace.planWorkspace('fork', { ...input, isolation: shared ? 'shared' : 'worktree' }),
 
-  async listProfiles() {
-    return (await getLaunchProfileCatalog()).profiles.map((profile) => ({ id: profile.id, label: profile.label }));
-  },
-
-  // Read only, through continuity's own ports, as a delegation reads it.
-  async readQuota(profileId) {
-    const accountId = (await continuityPorts.listProfiles()).find((profile) => profile.id === profileId)?.accountId ?? null;
-    if (!accountId) return { remainingPercent: null, limitedUntil: null };
-    const [quota, limitedUntil] = await Promise.all([
-      continuityPorts.readQuota(accountId).catch(() => null),
-      continuity.accountLimitedUntil(accountId).catch(() => null),
-    ]);
-    return { remainingPercent: quota?.remainingPercent ?? null, limitedUntil };
-  },
-
-  planWorkspace: (input) => spawnWorkspace.planWorkspace('fork', { ...input, isolation: 'worktree' }),
-  ensureWorkspace: (workspace) => spawnWorkspace.ensureWorkspace(workspace),
+  folderInProject,
 
   async parentDirtyFiles(parentCwd) {
     const info = await repoInfo(parentCwd).catch(() => null);
@@ -95,7 +72,7 @@ export const forkPorts: ForkPorts = {
 
   async writeBrief(fork, content) {
     await ensureForkDir(fork);
-    await writeFile(fork.briefFile, content, 'utf-8');
+    await writePrivateFile(fork.briefFile, content);
   },
 
   ensureChildSession: (input) => spawnSession.ensureSession({
@@ -105,7 +82,8 @@ export const forkPorts: ForkPorts = {
       forkId: input.fork.id,
       fromSessionId: input.fork.origin.sessionId,
       fromConversationId: input.fork.origin.conversationId,
-      sharedFolder: input.fork.workspace.isolation === 'shared',
+      // A folder asked for (a ticket's workspace) isn't the main line's.
+      sharedFolder: input.fork.workspace.isolation === 'shared' && !input.fork.folder,
     },
   }),
 
@@ -117,17 +95,16 @@ export const forkPorts: ForkPorts = {
   workspaceRemovable: (workspace) => spawnWorkspace.removalRefusal(workspace, { deleteBranch: true }),
   removeWorkspace: (workspace) => spawnWorkspace.removeWorkspace(workspace, { deleteBranch: true }),
 
-  readChild: (sessionId) => spawnSession.readSession(sessionId),
-  answerTrust: (sessionId) => spawnSession.answerTrust(sessionId),
-  // The app's own send and read-back, as continuity uses them.
-  send: (sessionId, text) => continuityPorts.send(sessionId, text),
-  checkDelivered: (sessionId, text, since) => continuityPorts.checkDelivered(sessionId, text, since),
-  // The launch guard's looks at the pane (ADR 0030), shared with continuity.
-  readScreen: (sessionId) => launchScreen.readScreen(sessionId),
-  skipUpdate: (sessionId) => launchScreen.skipUpdatePrompt(sessionId),
+  // The app's own send and read-back (services/app-send.ts).
+  send: (sessionId, text) => appSend(sessionId, text),
+  checkDelivered: (sessionId, text, since) => checkDelivered(sessionId, text, since),
 
-  async notify(fork, body) {
-    await push.sendToAll({ title: t('fork.push.title', { title: fork.title }), body, url: `/session/${fork.origin.sessionId}?fork=${encodeURIComponent(fork.id)}`, tag: `fork:${fork.id}` });
+  async notify(fork, body, event) {
+    // A branch line that failed (fork.needs_you), or left a worktree behind (fork.progress).
+    await push.sendToAll(
+      { title: t('fork.push.title', { title: fork.title }), body, url: sessionLink(fork.origin.sessionId, { fork: fork.id }), tag: `fork:${fork.id}` },
+      { event, sessionId: fork.origin.sessionId },
+    );
   },
 };
 

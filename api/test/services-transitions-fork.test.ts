@@ -1,22 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ConversationSegment } from '../src/types.js';
+import type { ConversationSegment } from '../src/records/types.js';
 
 // transitions.launch with `fork`: a branch line's CLI forks the conversation
 // it came from (ADR 0023 決策 3), claimed as a launch that remembers it.
 
-const sendCommandLine = vi.fn(async (_target: string, _argv: string[]) => {});
-vi.mock('../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+const runCommandLine = vi.fn(async (_target: string, _argv: string[]) => {});
+vi.mock('../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
   sessionPresence: vi.fn(async () => 'present'),
-  sendCommandLine: (target: string, argv: string[]) => sendCommandLine(target, argv),
+  runCommandLine: (target: string, argv: string[]) => runCommandLine(target, argv),
 }));
 
 // The CLIs are there: whether one is installed is runtimes/command-check's own test.
 vi.mock('../src/runtimes/command-check.js', () => ({ checkCommandAvailable: async () => 'found' }));
 
-vi.mock('../src/launch-profiles.js', () => ({
+vi.mock('../src/launch-profiles/index.js', () => ({
   getLaunchProfileCatalog: async () => ({
     profiles: [
       { id: 'native:claude', provider: 'claude', runtimeId: 'claude-code', source: 'native', label: 'Claude', executable: 'claude', args: [] },
@@ -38,12 +38,12 @@ function mainConversation(patch: Partial<ConversationSegment> = {}): Conversatio
   };
 }
 
-let registry: typeof import('../src/registry.js');
+let registry: typeof import('../src/registry/index.js');
 let transitions: typeof import('../src/services/transitions.js');
 
 beforeEach(async () => {
   vi.resetModules();
-  registry = await import('../src/registry.js');
+  registry = await import('../src/registry/index.js');
   transitions = await import('../src/services/transitions.js');
 });
 
@@ -56,7 +56,7 @@ describe('a forked launch', () => {
     const session = await registry.createSession('/work/hestia-fork-ab12', 'proj-1');
     const result = await transitions.launch(session.id, { profileId: 'native:claude', fork: { sessionId: 'main', conversation: mainConversation() } });
     expect(result.ok).toBe(true);
-    const argv = sendCommandLine.mock.calls[0]![1];
+    const argv = runCommandLine.mock.calls[0]![1];
     expect(argv.slice(argv.indexOf('--resume'), argv.indexOf('--resume') + 4)).toEqual(['--resume', FROM, '--fork-session', '--session-id']);
     const pending = (await registry.getSession(session.id))?.launchPending;
     expect(pending?.fork).toEqual({ fromSessionId: 'main', fromConversationId: 'main-c1' });
@@ -69,6 +69,6 @@ describe('a forked launch', () => {
     expect(other).toMatchObject({ ok: false, code: 'launch_config_incomplete' });
     const unbound = await transitions.launch(session.id, { profileId: 'native:claude', fork: { sessionId: 'main', conversation: mainConversation({ providerSessionId: null }) } });
     expect(unbound).toMatchObject({ ok: false, code: 'launch_config_incomplete' });
-    expect(sendCommandLine).not.toHaveBeenCalled();
+    expect(runCommandLine).not.toHaveBeenCalled();
   });
 });

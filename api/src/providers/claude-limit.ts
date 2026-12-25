@@ -1,4 +1,4 @@
-import { parseResetText } from '../account-status/reset-time.js';
+import { parseResetText } from '../account-readers/reset-time.js';
 import type { LimitHit } from '../contract/continuity.js';
 import { textFromContent } from './msg.js';
 

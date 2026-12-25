@@ -1,0 +1,116 @@
+{
+  "TCP": {
+    "10000": {
+      "HTTPS": true
+    },
+    "28473": {
+      "HTTPS": true
+    },
+    "28491": {
+      "HTTPS": true
+    },
+    "28495": {
+      "HTTPS": true
+    },
+    "28497": {
+      "HTTPS": true
+    },
+    "28611": {
+      "HTTPS": true
+    },
+    "28613": {
+      "HTTPS": true
+    },
+    "443": {
+      "HTTPS": true
+    },
+    "8443": {
+      "HTTPS": true
+    },
+    "8746": {
+      "HTTPS": true
+    },
+    "8748": {
+      "HTTPS": true
+    }
+  },
+  "Web": {
+    "host-a.tail0000.ts.net:10000": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:4791"
+        }
+      }
+    },
+    "host-a.tail0000.ts.net:28473": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:28473"
+        }
+      }
+    },
+    "host-a.tail0000.ts.net:28491": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:28491"
+        }
+      }
+    },
+    "host-a.tail0000.ts.net:28495": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:28495"
+        }
+      }
+    },
+    "host-a.tail0000.ts.net:28497": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:28497"
+        }
+      }
+    },
+    "host-a.tail0000.ts.net:28611": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:28611"
+        }
+      }
+    },
+    "host-a.tail0000.ts.net:28613": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:28613"
+        }
+      }
+    },
+    "host-a.tail0000.ts.net:443": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:8743"
+        }
+      }
+    },
+    "host-a.tail0000.ts.net:8443": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:4792"
+        }
+      }
+    },
+    "host-a.tail0000.ts.net:8746": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:8746"
+        }
+      }
+    },
+    "host-a.tail0000.ts.net:8748": {
+      "Handlers": {
+        "/": {
+          "Proxy": "http://127.0.0.1:8748"
+        }
+      }
+    }
+  }
+}

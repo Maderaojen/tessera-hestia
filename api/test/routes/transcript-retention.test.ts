@@ -4,8 +4,8 @@ import path from 'node:path';
 import express from 'express';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import * as auth from '../../src/auth.js';
-import type { AccountRef } from '../../src/account-status/types.js';
+import * as auth from '../../src/auth/index.js';
+import type { AccountRef } from '../../src/account-readers/types.js';
 import { createTranscriptRetentionRouter } from '../../src/routes/transcript-retention.js';
 
 // Only throwaway homes: this writes Claude settings files.

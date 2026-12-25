@@ -73,6 +73,30 @@ describe('starting a branch line', () => {
     expect(other.memory).toBe('brief');
   });
 
+  it('works in a folder of the project asked for, as it is, and starts a new conversation when asked (the ledger\'s 分出去)', async () => {
+    const engine = makeEngine();
+    const fork = await started(engine, { folder: '/work/hestia-ticket-ab12', fresh: true, instruction: 'Take over the ticket' });
+    expect(fork).toMatchObject({
+      memory: 'brief', folder: '/work/hestia-ticket-ab12',
+      workspace: { isolation: 'shared', path: '/work/hestia-ticket-ab12', worktree: null },
+      briefFile: '/work/hestia-ticket-ab12/.hestia/forks/f1f1f1f1/brief.md',
+    });
+    await throughStart(engine);
+    expect(world.launches[0]).toMatchObject({ sessionId: 'branch-1', from: null });
+    expect(world.created[0]).toMatchObject({ cwd: '/work/hestia-ticket-ab12' });
+    // Closing it leaves the folder to whoever owns it (the ticket).
+    world.closeOutcome = { ok: true, closed: true };
+    const closed = await engine.close(fork.id, {});
+    expect(closed).toMatchObject({ ok: true, outcome: { workspace: 'shared' } });
+    expect(world.removals).toEqual([]);
+  });
+
+  it('refuses a folder that isn\'t one of the main line\'s project', async () => {
+    const engine = makeEngine();
+    const result = await engine.startFork({ parentSessionId: 'main', folder: '/elsewhere' });
+    expect(result).toMatchObject({ ok: false, status: 400, code: 'path_outside_project' });
+  });
+
   it('goes through the four steps, then sends the line once and is open', async () => {
     const engine = makeEngine();
     const fork = await started(engine);
@@ -140,7 +164,7 @@ describe('starting a branch line', () => {
     const failed = await engine.get(fork.id);
     expect(forkStatus(failed!)).toBe('failed');
     expect(failed?.issue).toMatchObject({ reason: 'launch_failed', detail: 'profile gone' });
-    expect(world.notices).toEqual([{ id: fork.id, body: '沒有啟動成功：profile gone' }]);
+    expect(world.notices).toEqual([{ id: fork.id, body: '啟動失敗：profile gone' }]);
     // A failed one stays as it is.
     await engine.advance();
     expect(world.launches).toHaveLength(1);
@@ -200,7 +224,7 @@ describe('starting a branch line', () => {
     expect(closed).toMatchObject({ closedReason: 'session_removed', cleanup: null });
     expect(forkStatus(closed!)).toBe('closed');
     expect(world.removals).toEqual([]);
-    expect(world.notices).toEqual([{ id: fork.id, body: expect.stringContaining(`worktree 還在 /work/hestia-fork-${fork.id}`) }]);
+    expect(world.notices).toEqual([{ id: fork.id, body: expect.stringContaining(`工作區仍在 /work/hestia-fork-${fork.id}`) }]);
     await engine.advance();
     expect(world.notices).toHaveLength(1);
   });

@@ -5,10 +5,9 @@
 
 const INDENT = ' '.repeat('usage: '.length);
 
-/** A usage text under the name this install's command goes by. */
-export function usageNamed(usage: string, commandName: string): string {
-  return usage.replace(/\bhestia (?=[a-z-])/g, `${commandName} `);
-}
+import { usageNamed } from '../agent-commands/command-text.js';
+
+export { usageNamed };
 
 /** A subcommand's usage as lines under another `usage:` line: every line indented alike. */
 export function usageContinued(usage: string): string[] {

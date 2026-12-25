@@ -57,21 +57,24 @@ printf '%s\\n' "\${HESTIA_HOME:-}" >>"$CALLS.home"
 exit 0
 `;
 
-/** Packs a bundle (optionally doctored) and writes SHA256SUMS for it. */
-async function publish(options: { extra?: (root: string) => Promise<void>; marker?: string; sums?: (hash: string) => string; alsoPack?: string[] } = {}): Promise<void> {
-  const src = path.join(tmp, 'src');
-  const root = path.join(src, NAME);
+/** Packs a bundle (optionally doctored) and writes SHA256SUMS for it; `version` defaults to VERSION. */
+async function publish(options: { extra?: (root: string) => Promise<void>; marker?: string; sums?: (hash: string) => string; alsoPack?: string[]; version?: string } = {}): Promise<void> {
+  const version = options.version ?? VERSION;
+  const name = `hestia-${version}`;
+  const src = path.join(tmp, 'src', version);
+  const root = path.join(src, name);
   await mkdir(path.join(root, 'scripts'), { recursive: true });
+  await mkdir(path.join(mirror, version), { recursive: true });
   await writeFile(path.join(root, 'scripts', 'install.sh'), STUB_INSTALLER);
   await chmod(path.join(root, 'scripts', 'install.sh'), 0o755);
-  await writeFile(path.join(root, '.hestia-release'), `${options.marker ?? VERSION}\n`);
+  await writeFile(path.join(root, '.hestia-release'), `${options.marker ?? version}\n`);
   await writeFile(path.join(root, 'package.json'), '{}\n');
   await options.extra?.(root);
-  const bundle = path.join(mirror, VERSION, `${NAME}.tar.gz`);
-  execFileSync('tar', ['-czf', bundle, '-C', src, NAME, ...(options.alsoPack ?? [])]);
+  const bundle = path.join(mirror, version, `${name}.tar.gz`);
+  execFileSync('tar', ['-czf', bundle, '-C', src, name, ...(options.alsoPack ?? [])]);
   const hash = createHash('sha256').update(readFileSync(bundle)).digest('hex');
-  await writeFile(path.join(mirror, VERSION, 'SHA256SUMS'), options.sums ? options.sums(hash) : `${hash}  ${NAME}.tar.gz\n`);
-  await writeFile(path.join(mirror, VERSION, 'SHA256SUMS.sig'), sign('sha256', readFileSync(path.join(mirror, VERSION, 'SHA256SUMS')), signingPair.privateKey));
+  await writeFile(path.join(mirror, version, 'SHA256SUMS'), options.sums ? options.sums(hash) : `${hash}  ${name}.tar.gz\n`);
+  await writeFile(path.join(mirror, version, 'SHA256SUMS.sig'), sign('sha256', readFileSync(path.join(mirror, version, 'SHA256SUMS')), signingPair.privateKey));
 }
 
 function get(args: string[] = [], env: Record<string, string> = {}) {
@@ -103,6 +106,33 @@ describe.skipIf(!existsSync(GET))('the one-line installer', () => {
     expect(readFileSync(path.join(app, '.hestia-release'), 'utf8').trim()).toBe(VERSION);
     expect(existsSync(path.join(home, 'app.new'))).toBe(false);
     expect(existsSync(path.join(home, 'app.old'))).toBe(false);
+  });
+
+  it('downloads over https only (or file://, for tests), never redirected to anything else', async () => {
+    await publish();
+    for (const env of [{ HESTIA_DOWNLOAD_BASE: 'http://example.com/releases/download' }, { HESTIA_DOWNLOAD_BASE: 'ftp://example.com/x' }]) {
+      const run = get([], env);
+      expect(run.status).not.toBe(0);
+      expect(run.err).toContain('只能是 https:// 或 file://');
+      expect(run.calls).toEqual([]);
+    }
+    const beta = get(['--channel', 'beta'], { HESTIA_VERSION: '', HESTIA_RELEASES_API: 'http://example.com/releases' });
+    expect(beta.status).not.toBe(0);
+    expect(beta.err).toContain('HESTIA_RELEASES_API 只能是 https:// 或 file://');
+    // Every https download is held to https, TLS 1.2+, no redirect elsewhere.
+    const source = readFileSync(GET, 'utf8');
+    expect(source).toContain(`curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2`);
+    expect(source.match(/^[^#\n]*\bcurl -f/gm)?.length).toBe(2);
+  });
+
+  it('an older release’s signed files, served under a newer version, are refused: SHA256SUMS names its version', async () => {
+    await publish({ version: 'v9.8.6' });
+    await mkdir(path.join(mirror, 'v9.9.0'), { recursive: true });
+    for (const file of ['hestia-v9.8.6.tar.gz', 'SHA256SUMS', 'SHA256SUMS.sig']) await writeFile(path.join(mirror, 'v9.9.0', file === 'hestia-v9.8.6.tar.gz' ? 'hestia-v9.9.0.tar.gz' : file), readFileSync(path.join(mirror, 'v9.8.6', file)));
+    const run = get([], { HESTIA_VERSION: 'v9.9.0' });
+    expect(run.status).not.toBe(0);
+    expect(run.err).toContain('SHA256SUMS 裡沒有 hestia-v9.9.0.tar.gz');
+    expect(run.calls).toEqual([]);
   });
 
   it('passes --update-node to the step that picks the node, as well as to the bundle’s installer', async () => {
@@ -208,6 +238,84 @@ describe.skipIf(!existsSync(GET))('the one-line installer', () => {
     });
   });
 
+  describe('the channel: stable (releases) or beta (pre-releases too)', () => {
+    const BETA = 'v9.9.0-beta.10';
+    // The API's list (newest first, pretty-printed as GitHub sends it), and
+    // a curl that answers releases/latest with LATEST and fetches the rest.
+    async function releases(tags: string[]): Promise<Record<string, string>> {
+      const list = path.join(tmp, 'releases.json');
+      await writeFile(list, JSON.stringify(tags.map((tag_name) => ({ tag_name, prerelease: tag_name.includes('-') })), null, 2));
+      const bin = path.join(tmp, 'bin');
+      await mkdir(bin, { recursive: true });
+      const realCurl = execFileSync('sh', ['-c', 'command -v curl'], { encoding: 'utf8' }).trim();
+      await writeFile(path.join(bin, 'curl'), `#!/bin/sh\ncase "$*" in *releases/latest*) printf 'https://github.com/x/releases/tag/%s' "$LATEST"; exit 0 ;; esac\nexec '${realCurl}' "$@"\n`);
+      await chmod(path.join(bin, 'curl'), 0o755);
+      return { PATH: `${bin}:${process.env.PATH ?? ''}`, HESTIA_RELEASES_API: `file://${list}`, HESTIA_VERSION: '' };
+    }
+    const installed = () => readFileSync(path.join(home, 'app', '.hestia-release'), 'utf8').trim();
+    const saved = () => readFileSync(path.join(home, 'channel'), 'utf8').trim();
+
+    it('--channel beta installs the newest of releases and betas, keeps the option from the bundle’s installer, and saves the channel', async () => {
+      await publish({ version: BETA });
+      const env = await releases(['v9.9.0-beta.2', VERSION, BETA, 'nightly']);
+      const run = get(['--channel', 'beta', '--tailscale'], env);
+      expect(run.err).toBe('');
+      expect(run.status).toBe(0);
+      expect(installed()).toBe(BETA);
+      expect(run.calls.at(-1)).toBe(`${path.join(home, 'app')}|--skip-build --tailscale`);
+      expect(saved()).toBe('beta');
+    });
+
+    it('later upgrades follow the saved channel, and move on to the release once it is out', async () => {
+      await publish({ version: BETA });
+      await publish({ version: 'v9.9.0' });
+      expect(get(['--channel=beta'], await releases([BETA])).status).toBe(0);
+      const run = get([], await releases(['v9.9.0', BETA]));
+      expect(run.status).toBe(0);
+      expect(installed()).toBe('v9.9.0');
+      expect(saved()).toBe('beta');
+    });
+
+    it('back to stable never installs an older version: it waits, saying so, until stable catches up', async () => {
+      await publish({ version: BETA });
+      await publish({ version: 'v9.9.0' });
+      const env = await releases([BETA, VERSION]);
+      expect(get([], { ...env, HESTIA_RELEASE_CHANNEL: 'beta' }).status).toBe(0);
+      const back = get(['--channel', 'stable'], { ...env, LATEST: VERSION });
+      expect(back.status).toBe(0);
+      expect(back.out).toContain('不降版');
+      expect(installed()).toBe(BETA);
+      expect(saved()).toBe('stable');
+      const caughtUp = get([], { ...env, LATEST: 'v9.9.0' });
+      expect(caughtUp.status).toBe(0);
+      expect(installed()).toBe('v9.9.0');
+    });
+
+    it('a beta asked for by name installs without changing the channel', async () => {
+      await publish({ version: BETA });
+      const run = get([], { HESTIA_VERSION: BETA });
+      expect(run.status).toBe(0);
+      expect(installed()).toBe(BETA);
+      expect(existsSync(path.join(home, 'channel'))).toBe(false);
+    });
+
+    it('HESTIA_CHANNEL, the old name, still picks the channel; HESTIA_RELEASE_CHANNEL wins over it', async () => {
+      await publish({ version: BETA });
+      const env = await releases([BETA, VERSION]);
+      expect(get([], { ...env, HESTIA_CHANNEL: 'beta' }).status).toBe(0);
+      expect(saved()).toBe('beta');
+      expect(get([], { ...env, LATEST: VERSION, HESTIA_CHANNEL: 'beta', HESTIA_RELEASE_CHANNEL: 'stable' }).status).toBe(0);
+      expect(saved()).toBe('stable');
+    });
+
+    it('refuses a channel other than stable or beta, and --channel without one', async () => {
+      expect(get([], { HESTIA_RELEASE_CHANNEL: 'nightly' }).err).toContain('stable 或 beta');
+      const run = get(['--channel']);
+      expect(run.status).not.toBe(0);
+      expect(run.err).toContain('stable 或 beta');
+    });
+  });
+
   describe('refuses, leaving the current install alone', () => {
     async function withCurrentInstall(): Promise<string> {
       const app = path.join(home, 'app');
@@ -281,8 +389,8 @@ describe.skipIf(!existsSync(GET))('the one-line installer', () => {
     it('a bundle with anything outside its top folder', async () => {
       await publish({
         extra: async () => {
-          await mkdir(path.join(tmp, 'src', 'elsewhere'), { recursive: true });
-          await writeFile(path.join(tmp, 'src', 'elsewhere', 'x'), 'x');
+          await mkdir(path.join(tmp, 'src', VERSION, 'elsewhere'), { recursive: true });
+          await writeFile(path.join(tmp, 'src', VERSION, 'elsewhere', 'x'), 'x');
         },
         alsoPack: ['elsewhere'],
       });
@@ -309,10 +417,12 @@ describe.skipIf(!existsSync(GET))('the one-line installer', () => {
       expect(readFileSync(path.join(app, '.hestia-release'), 'utf8')).toBe('v1.0.0\n');
     });
 
-    it('a version that is not vX.Y.Z', () => {
-      const run = get([], { HESTIA_VERSION: '../../etc' });
-      expect(run.status).not.toBe(0);
-      expect(run.err).toContain('vX.Y.Z');
+    it('a version that is not vX.Y.Z or vX.Y.Z-beta.N', () => {
+      for (const version of ['../../etc', 'v1.2.3-rc.1', 'v1.2.3-beta']) {
+        const run = get([], { HESTIA_VERSION: version });
+        expect(run.status).not.toBe(0);
+        expect(run.err).toContain('vX.Y.Z');
+      }
     });
   });
 });

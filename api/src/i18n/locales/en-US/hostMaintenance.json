@@ -1,0 +1,4 @@
+{
+  "hostMaintenance.push.title": "Host software",
+  "hostMaintenance.push.security": "{name} {version} on {host} has a security update ({fixedIn} fixes it). Tap to see how to update."
+}

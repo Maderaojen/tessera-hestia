@@ -3,16 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ManagedSession } from '../../src/types.js';
+import type { ManagedSession } from '../../src/records/types.js';
 
-vi.mock('../../src/registry.js', () => ({ updateSession: vi.fn(async () => undefined) }));
+vi.mock('../../src/registry/index.js', () => ({ updateSession: vi.fn(async () => undefined) }));
 vi.mock('../../src/sync/binding.js', () => ({ resolvedBinding: vi.fn() }));
 
-const registry = await import('../../src/registry.js');
+const registry = await import('../../src/registry/index.js');
 const { resolvedBinding } = await import('../../src/sync/binding.js');
 const { codexAdapter, rolloutSearchRoots } = await import('../../src/providers/codex.js');
-const { deriveSessionActivity } = await import('../../src/types.js');
-const { toSessionDto } = await import('../../src/session-dto.js');
+const { deriveSessionActivity } = await import('../../src/records/types.js');
+const { toSessionDto } = await import('../../src/session-dto/index.js');
 const {
   BACKGROUND_CONFIRM_MS, BACKGROUND_TURN_QUIET_MS, __resetBackgroundAgentChecksForTests, countBackgroundAgents, readBackgroundTurn, refreshBackgroundAgents,
 } = await import('../../src/sync/backgroundAgents.js');

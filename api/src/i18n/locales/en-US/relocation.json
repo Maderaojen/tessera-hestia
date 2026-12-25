@@ -1,0 +1,13 @@
+{
+  "relocation.error.invalid": "Both locations must be full paths (starting with /), and they can't be the same.",
+  "relocation.error.fromMissing": "The folder to move isn't there. It may have been moved or deleted already.",
+  "relocation.error.fromStillThere": "The original folder is still there. To move a folder that hasn't moved yet, use Move or rename folder.",
+  "relocation.error.toExists": "Something with that name is already at the new location. Pick another name.",
+  "relocation.error.toMissing": "There's no folder at the new location. Check that you picked the folder where it is now.",
+  "relocation.error.toParentMissing": "The folder the new location goes in doesn't exist.",
+  "relocation.error.intoItself": "A folder can't be moved into itself.",
+  "relocation.error.crossDevice": "The new location is on another disk. Folders can only be moved or renamed within the same disk here.",
+  "relocation.error.busy": "{count} sessions are still open in this folder. End them before moving it.",
+  "relocation.error.protected": "This folder is used by Hestia, the system, or is your home folder, so it can't be moved.",
+  "relocation.error.notFound": "There's no record of that move."
+}

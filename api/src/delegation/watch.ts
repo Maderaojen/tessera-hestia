@@ -1,4 +1,4 @@
-import { formatWakeTime } from '../continuity/engine.js';
+import { formatWakeTime } from '../i18n/time-words.js';
 import type { Delegation } from '../contract/delegation.js';
 import { prompt, t } from '../i18n/index.js';
 import { checkWorking, resumedWork, reviewEnds } from './policy.js';
@@ -80,7 +80,7 @@ async function reviewing(ctx: StepContext, delegation: Delegation): Promise<void
     text: prompt(ended === 'parent_gone' ? 'delegation.record.parentGoneNoReview' : 'delegation.record.parentMovedNoReview'),
   });
   setState(ctx, delegation, 'delivered', ended);
-  ctx.notify(delegation, t(ended === 'parent_gone' ? 'delegation.push.deliveredParentGone' : 'delegation.push.deliveredParentMoved'));
+  ctx.notify(delegation, t(ended === 'parent_gone' ? 'delegation.push.deliveredParentGone' : 'delegation.push.deliveredParentMoved'), 'delegation.delivered');
 }
 
 // The delegating conversation hit its usage limit and continuity waits for
@@ -91,7 +91,7 @@ async function heldByLimit(ctx: StepContext, delegation: Delegation, parentId: s
   const until = await ctx.ports.limitWaitUntil(parentId);
   if (!until) return;
   delegation.parentHeldNoticeAt = ctx.now.toISOString();
-  ctx.notify(delegation, t('delegation.push.parentHeldByLimit', { time: formatWakeTime(until, ctx.now) }));
+  ctx.notify(delegation, t('delegation.push.parentHeldByLimit', { time: formatWakeTime(until, ctx.now) }), 'delegation.delivered');
 }
 
 // The delegate's first reply, to the instruction to read the brief: what it
@@ -106,7 +106,7 @@ async function recordUnderstanding(ctx: StepContext, delegation: Delegation): Pr
     text: text.length > MAX_UNDERSTANDING ? `${text.slice(0, MAX_UNDERSTANDING)}…` : text,
   });
   const line = text.split('\n').find((candidate) => candidate.trim())?.trim() ?? '';
-  ctx.notify(delegation, t('delegation.push.understanding', { line: line.length > 120 ? `${line.slice(0, 120)}…` : line }), 'all');
+  ctx.notify(delegation, t('delegation.push.understanding', { line: line.length > 120 ? `${line.slice(0, 120)}…` : line }), 'delegation.progress');
 }
 
 // Continuity handed the delegate to another profile in the same tmux (ADR

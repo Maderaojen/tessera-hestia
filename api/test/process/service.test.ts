@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { claudeAdapter } from '../../src/providers/claude.js';
 import { clearProcessCache } from '../../src/process/cache.js';
 import { BRIEF_TURNS, withTurnProcess } from '../../src/process/service.js';
-import { type ConversationSegment, type ManagedSession, type Turn } from '../../src/types.js';
-import { toPublicConversation } from '../../src/session-dto.js';
+import { type ConversationSegment, type ManagedSession, type Turn } from '../../src/records/types.js';
+import { toPublicConversation } from '../../src/session-dto/index.js';
 
 let n = 0;
 const at = () => new Date(Date.UTC(2026, 9, 12, 3, 0, n++)).toISOString();

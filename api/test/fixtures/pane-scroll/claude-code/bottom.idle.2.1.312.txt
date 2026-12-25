@@ -1,0 +1,40 @@
+  382
+  383
+  384
+  385
+  386
+  387
+  388
+  389
+  390
+  391
+  392
+  393
+  394
+  395
+  396
+  397
+  398
+  399
+  400
+
+✻ Crunched for 3s · done 下午4:51
+
+❯ Use the AskUserQuestion tool to ask me to pick red or blue. Nothing else.
+
+⏺ User declined to answer questions
+  ⎿  · Which color do you pick: red or blue? (Red / Blue)
+
+✻ Cooked for 1s · done 下午4:52
+
+❯ Use the AskUserQuestion tool to ask me to pick cat or dog. Nothing else.
+
+⏺ User declined to answer questions
+  ⎿  · Which do you pick: cat or dog? (Cat / Dog)
+
+✻ Worked for 1s · done 下午4:53
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

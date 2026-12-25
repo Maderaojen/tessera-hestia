@@ -3,23 +3,23 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../../src/server.js';
-import { issueSessionToken } from '../../src/auth.js';
-import type { ManagedSession } from '../../src/types.js';
-import type { Project } from '../../src/project-store.js';
+import { issueSessionToken } from '../../src/auth/index.js';
+import type { ManagedSession } from '../../src/records/types.js';
+import type { Project } from '../../src/project-store/index.js';
 
-vi.mock('../../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
-  capturePane: vi.fn(async () => ''),
-  getPaneSize: vi.fn(async () => null),
-  sendText: vi.fn(async () => {}),
+vi.mock('../../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
+  readScreen: vi.fn(async () => ''),
+  screenSize: vi.fn(async () => null),
+  submitText: vi.fn(async () => {}),
   sendKey: vi.fn(async () => {}),
-  sendCommandLine: vi.fn(async () => {}),
+  runCommandLine: vi.fn(async () => {}),
   CONTROL_KEYS: ['Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab'],
 }));
 
-vi.mock('../../src/registry.js', () => ({
+vi.mock('../../src/registry/index.js', () => ({
   createSession: vi.fn(),
   getSession: vi.fn(),
   listSessions: vi.fn(),
@@ -30,7 +30,7 @@ vi.mock('../../src/registry.js', () => ({
   reconcile: vi.fn(async () => {}),
 }));
 
-vi.mock('../../src/project-store.js', () => ({
+vi.mock('../../src/project-store/index.js', () => ({
   getProject: vi.fn(),
   listProjects: vi.fn(),
   createProject: vi.fn(),
@@ -40,29 +40,14 @@ vi.mock('../../src/project-store.js', () => ({
   setPrimaryProjectPath: vi.fn(),
   addProjectPath: vi.fn(),
   removeProjectPath: vi.fn(),
+  addLink: vi.fn(),
+  removeLink: vi.fn(),
+  keepRoot: vi.fn(),
   INBOX_PROJECT_ID: 'inbox',
 }));
 
-vi.mock('../../src/notes-store.js', () => ({
-  listNotes: vi.fn(),
-  createNote: vi.fn(),
-  updateNoteText: vi.fn(),
-  deleteNote: vi.fn(),
-  markNotesUsed: vi.fn(),
-  markNotesUnused: vi.fn(),
-  markNotesDone: vi.fn(),
-  markNotesUndone: vi.fn(),
-}));
-
-vi.mock('../../src/tag-index.js', () => ({
-  listAllTags: vi.fn(),
-  syncNoteTags: vi.fn(async () => {}),
-  removeProjectFromAllTags: vi.fn(async () => {}),
-  remapSessionToProject: vi.fn(async () => {}),
-}));
-
-const registry = await import('../../src/registry.js');
-const projectStore = await import('../../src/project-store.js');
+const registry = await import('../../src/registry/index.js');
+const projectStore = await import('../../src/project-store/index.js');
 
 function makeProject(overrides: Partial<Project> = {}): Project {
   return {
@@ -70,7 +55,9 @@ function makeProject(overrides: Partial<Project> = {}): Project {
     name: 'my-project',
     createdAt: '2026-01-01T00:00:00Z',
     deletedAt: null,
-    paths: [],
+    root: null,
+    links: [],
+    nextSessionNumber: 1,
     ...overrides,
   };
 }
@@ -111,11 +98,36 @@ afterEach(() => {
 
 describe('GET /api/projects', () => {
   it('only returns active projects (as project-store.listProjects already filters)', async () => {
-    vi.mocked(projectStore.listProjects).mockResolvedValueOnce([makeProject()]);
+    vi.mocked(projectStore.listProjects).mockResolvedValueOnce([makeProject({ root: '/w/b' })]);
     const app = createApp();
     const res = await request(app).get('/api/projects').set('Authorization', auth);
     expect(res.status).toBe(200);
-    expect(res.body.projects).toEqual([makeProject()]);
+    expect(res.body.projects.map((p: { id: string }) => p.id)).toEqual(['proj-1']);
+  });
+
+  it('sends the root and related folders, and the paths apps before roots read; never the session counter', async () => {
+    const project = makeProject({ root: '/w/b', links: [{ path: '/w/a', addedAt: '2026-01-02T00:00:00Z' }], nextSessionNumber: 7 });
+    vi.mocked(projectStore.listProjects).mockResolvedValueOnce([project]);
+    const res = await request(createApp()).get('/api/projects').set('Authorization', auth);
+    expect(res.body.projects).toEqual([{
+      id: 'proj-1', name: 'my-project', createdAt: '2026-01-01T00:00:00Z', deletedAt: null,
+      root: '/w/b', links: [{ path: '/w/a', addedAt: '2026-01-02T00:00:00Z' }],
+      paths: [{ path: '/w/b', primary: true, addedAt: '2026-01-01T00:00:00Z' }, { path: '/w/a', primary: false, addedAt: '2026-01-02T00:00:00Z' }],
+    }]);
+  });
+
+  it('a project with no root, or with the root of one made before it, asks for its root to be confirmed', async () => {
+    vi.mocked(projectStore.listProjects).mockResolvedValueOnce([
+      makeProject({ id: 'first', name: 'first', root: '/w/app' }),
+      makeProject({ id: 'later', name: 'later', root: '/w/app', createdAt: '2026-02-01T00:00:00Z' }),
+      makeProject({ id: 'none', name: 'none' }),
+    ]);
+    const res = await request(createApp()).get('/api/projects').set('Authorization', auth);
+    expect(res.body.projects.map((p: { id: string; rootCheck?: unknown }) => [p.id, p.rootCheck ?? null])).toEqual([
+      ['first', null],
+      ['later', { code: 'root_shared', params: { projectId: 'first', name: 'first' } }],
+      ['none', { code: 'root_missing' }],
+    ]);
   });
 });
 
@@ -125,7 +137,8 @@ describe('POST /api/projects', () => {
     const app = createApp();
     const res = await request(app).post('/api/projects').set('Authorization', auth).send({ name: 'my-project' });
     expect(res.status).toBe(201);
-    expect(res.body).toEqual(makeProject());
+    // Only a name (apps before roots): no root yet.
+    expect(res.body).toEqual({ id: 'proj-1', name: 'my-project', createdAt: '2026-01-01T00:00:00Z', deletedAt: null, root: null, links: [], rootCheck: { code: 'root_missing' }, paths: [] });
     expect(projectStore.createProject).toHaveBeenCalledWith('my-project');
   });
 
@@ -140,6 +153,46 @@ describe('POST /api/projects', () => {
     const app = createApp();
     const res = await request(app).post('/api/projects').set('Authorization', auth).send({ name: '   ' });
     expect(res.status).toBe(400);
+  });
+
+  it('with an existing folder for its root (project_roots); another project\'s root is project_root_taken', async () => {
+    const root = os.tmpdir();
+    vi.mocked(projectStore.listProjects).mockResolvedValue([]);
+    vi.mocked(projectStore.createProject).mockResolvedValueOnce(makeProject({ root }));
+    const made = await request(createApp()).post('/api/projects').set('Authorization', auth).send({ name: 'my-project', root: { kind: 'existing', path: root } });
+    expect(made.status).toBe(201);
+    expect(made.body.root).toBe(root);
+    expect(projectStore.createProject).toHaveBeenCalledWith('my-project', path.resolve(root));
+    vi.mocked(projectStore.listProjects).mockResolvedValue([makeProject({ id: 'p-hestia', name: 'hestia', root: path.resolve(root) })]);
+    const taken = await request(createApp()).post('/api/projects').set('Authorization', auth).send({ name: 'again', root: { kind: 'existing', path: root } });
+    expect(taken.status).toBe(409);
+    expect(taken.body).toMatchObject({ code: 'project_root_taken', params: { projectId: 'p-hestia', name: 'hestia' } });
+    vi.mocked(projectStore.listProjects).mockReset();
+  });
+
+  it('400s on a root that isn\'t an absolute path', async () => {
+    const res = await request(createApp()).post('/api/projects').set('Authorization', auth).send({ name: 'x', root: { kind: 'existing', path: 'relative' } });
+    expect(res.status).toBe(400);
+    expect(projectStore.createProject).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/projects/:id/links', () => {
+  it('adds a related folder; the project\'s root is project_link_is_root', async () => {
+    const root = path.resolve(os.tmpdir());
+    const project = makeProject({ root: '/w/app' });
+    vi.mocked(projectStore.getProject).mockResolvedValue(project);
+    vi.mocked(projectStore.listProjects).mockResolvedValue([project]);
+    vi.mocked(projectStore.addLink).mockResolvedValueOnce({ ...project, links: [{ path: root, addedAt: '2026-01-02T00:00:00Z' }] });
+    const added = await request(createApp()).post('/api/projects/proj-1/links').set('Authorization', auth).send({ path: root });
+    expect(added.status).toBe(200);
+    expect(added.body.links).toEqual([{ path: root, addedAt: '2026-01-02T00:00:00Z' }]);
+    vi.mocked(projectStore.getProject).mockResolvedValue({ ...project, root });
+    const refused = await request(createApp()).post('/api/projects/proj-1/links').set('Authorization', auth).send({ path: root });
+    expect(refused.status).toBe(409);
+    expect(refused.body.code).toBe('project_link_is_root');
+    vi.mocked(projectStore.getProject).mockReset();
+    vi.mocked(projectStore.listProjects).mockReset();
   });
 });
 
@@ -215,11 +268,14 @@ describe('the inbox', () => {
 });
 
 describe('project paths', () => {
-  it('sets the primary path', async () => {
-    vi.mocked(projectStore.setPrimaryProjectPath).mockResolvedValueOnce(makeProject());
+  it('sets the primary path: the root, sent as a project (no session counter)', async () => {
+    const updated = makeProject({ root: '/work/b', links: [{ path: '/work/a', addedAt: '2026-01-02T00:00:00Z' }] });
+    vi.mocked(projectStore.setPrimaryProjectPath).mockResolvedValueOnce(updated);
+    vi.mocked(projectStore.listProjects).mockResolvedValueOnce([updated]);
     const res = await request(createApp()).post('/api/projects/proj-1/paths/primary').set('Authorization', auth).send({ path: '/work/b' });
     expect(res.status).toBe(200);
     expect(projectStore.setPrimaryProjectPath).toHaveBeenCalledWith('proj-1', '/work/b');
+    expect([res.body.root, res.body.paths[0], res.body.nextSessionNumber]).toEqual(['/work/b', { path: '/work/b', primary: true, addedAt: '2026-01-01T00:00:00Z' }, undefined]);
   });
 
   it('removes a path', async () => {

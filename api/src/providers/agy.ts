@@ -1,18 +1,20 @@
 import path from 'node:path';
 import os from 'node:os';
-import { UUID_SHAPE } from '../ids.js';
-import type { Turn } from '../types.js';
-import { readAgyMessages, readAgyQuotaStop, verifyAgyDatabase } from './agy-sqlite.js';
+import { UUID_SHAPE } from '../records/ids.js';
+import type { Turn } from '../records/types.js';
+import { readAgyMessages, readAgyModel, readAgyOpenTurn, readAgyQuotaStop, readAgyCompactions, readAgyTurnStarts, verifyAgyDatabase } from './agy-sqlite.js';
 import { assembleCompleteTurns, type Msg } from './msg.js';
+import { agyPaneBusy, agyPaneIdle, readAgyInteraction } from './agy-pane.js';
 import type { LocateOpts, TranscriptAdapter } from './types.js';
+import { UNRECORDED_BANG_DELIVERY } from './delivery-rules.js';
 
-/** Agy stores conversations separately from the legacy Gemini CLI. */
+/** Where Agy keeps its conversations, under ~/.gemini. */
 export function agyConversationsRoot(override?: string): string {
   return path.resolve(override ?? path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations'));
 }
 
 // Agy (Gemini product) keeps one SQLite database per conversation, named by
-// its cascade ID. Its format must never reach the Gemini CLI JSON parser.
+// its cascade ID.
 export const agyAdapter: TranscriptAdapter = {
   name: 'gemini',
   async locateSessionFile({ providerSessionId, conversationRoot }: LocateOpts) {
@@ -26,12 +28,25 @@ export const agyAdapter: TranscriptAdapter = {
     return { status: 'resolved', file, identity: 'verified_metadata' } as const;
   },
   async parseMessages(file: string): Promise<Msg[]> { return readAgyMessages(file); },
+  // Agy writes a user step (step_type 14) as soon as a prompt starts a turn,
+  // and writes nothing to SQLite for local `!` shell commands or `/` panels
+  // (verified 1.5.23).
+  async parseTurnStarts(file: string): Promise<string[]> { return readAgyTurnStarts(file); },
+  async parseCompactions(file: string) { return readAgyCompactions(file); },
+  // `!` commands run in the terminal, nothing of them recorded (1.5.23).
+  delivery: UNRECORDED_BANG_DELIVERY,
   async parseTurns(file: string): Promise<Turn[]> { return assembleCompleteTurns(await this.parseMessages(file)); },
-  // Only the quota stop is told from the database: a turn Agy ended on its
-  // quota writes no reply, so nothing else would ever end it. Any other
-  // turn is left to the poller's fallback, as before.
+  // Quota stop ends the turn (no reply is written); an active step, tool-call
+  // reply, or trailing tool step keeps it open until Agy writes a final reply
+  // (or the pane-idle safety net settles it). Any other shape stays unknown
+  // and falls back to quiescence.
   async isTurnComplete(file: string) {
-    return readAgyQuotaStop(file) ? { status: 'supported', value: true } as const : { status: 'unknown' } as const;
+    if (readAgyQuotaStop(file)) return { status: 'supported', value: true } as const;
+    if (readAgyOpenTurn(file)) return { status: 'supported', value: false } as const;
+    return { status: 'unknown' } as const;
+  },
+  async openTurnAtEnd(file: string) {
+    return readAgyOpenTurn(file);
   },
   async readLimitHit(file: string) {
     const stop = readAgyQuotaStop(file);
@@ -44,4 +59,13 @@ export const agyAdapter: TranscriptAdapter = {
     } as const;
   },
   async findPendingInteraction() { return { status: 'unknown' } as const; },
+  // Its TUI (agy-pane.ts, 1.5.3): working says "esc to cancel" under its
+  // box; a tool approval replaces the box. Agy writes nothing of a pending
+  // approval to its database, so the pane is where it is read.
+  paneShowsBusy: agyPaneBusy,
+  paneShowsIdle: agyPaneIdle,
+  paneShowsPermissionPrompt: (paneText: string) => readAgyInteraction(paneText) !== null,
+  readPaneInteraction: readAgyInteraction,
+  // gen_metadata's latest model call (agy-sqlite.ts readAgyModel, 1.5.3).
+  async readModel(file: string) { return readAgyModel(file); },
 };

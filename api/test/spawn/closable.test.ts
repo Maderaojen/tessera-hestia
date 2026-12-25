@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,20 +5,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Delegation, DelegationStatus } from '../../src/contract/delegation.js';
 import type { Fork } from '../../src/contract/fork.js';
 import type { SpawnClosable, SpawnWorkspace } from '../../src/contract/workspace.js';
-import { closableChildren } from '../../src/services/spawn-closable.js';
+import { closableChildren } from '../../src/spawn/wiring.js';
 import { createClosableWatch, inspectClosable, mayBeClosable, type ClosableChild } from '../../src/spawn/closable.js';
 import { ensureWorkspace, mergedInto, planWorkspace, workspaceState } from '../../src/spawn/workspace.js';
-import type { ManagedSession } from '../../src/types.js';
+import type { ManagedSession } from '../../src/records/types.js';
+import { git } from '../support/git-repo.js';
 
 // A finished branch line or delegation, offered for closing in the session
 // list: the cheap rules, git against a real repo, the throttled watch, and
 // which records' rules allow it.
 
 const realGit = { state: workspaceState, mergedInto };
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'init.defaultBranch=main', ...args], { cwd, encoding: 'utf8' }).trim();
-}
 
 const worktreeWs = (patch: Partial<SpawnWorkspace> = {}): SpawnWorkspace => ({
   isolation: 'worktree', repoRoot: '/r', path: '/w', worktree: '/w', branch: 'hestia/fork-x', baseCommit: 'base', ...patch,
@@ -94,6 +90,29 @@ describe('inspectClosable against a real repo', () => {
     git(repo, 'merge', '-q', '--ff-only', 'hestia/fork-c1');
     await writeFile(path.join(ws.path, 'c.txt'), 'dirty\n');
     expect(await inspectClosable(ws, realGit)).toBeNull();
+  });
+
+  // Q-T966 (as Q-T954 for a ticket's): a branch moved onto a newer main
+  // without a commit of its own points at a commit main has, yet nothing
+  // of it was merged.
+  it('just opened, no commit of its own, moved onto a newer main: not closable', async () => {
+    await writeFile(path.join(repo, 'm.txt'), 'm\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'main moved on');
+    git(ws.path, 'rebase', '-q', 'main');
+    expect(await inspectClosable(ws, realGit)).toBeNull();
+  });
+
+  it('merged, then moved onto a newer main: still merged', async () => {
+    await writeFile(path.join(ws.path, 'b.txt'), 'b\n');
+    git(ws.path, 'add', '.');
+    git(ws.path, 'commit', '-q', '-m', 'work');
+    git(repo, 'merge', '-q', '--ff-only', 'hestia/fork-c1');
+    await writeFile(path.join(repo, 'm.txt'), 'm\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'main moved on');
+    git(ws.path, 'rebase', '-q', 'main');
+    expect(await inspectClosable(ws, realGit)).toEqual({ reason: 'merged', into: 'main' });
   });
 
   it('nothing committed but files left uncommitted: not closable', async () => {

@@ -1,7 +1,9 @@
 import { RESUME_IDENTITY_TIMEOUT_MS } from '../config.js';
+import { launchScreenAction, screenName } from '../runtimes/launch-screen-policy.js';
+import { answerLaunchScreen, isShownScreen, readLaunchScreen, type LaunchScreen } from '../runtimes/launch-screen.js';
 import type { RuntimeDriver } from '../runtimes/types.js';
-import * as tmuxCli from '../tmux.js';
-import type { ConversationSegment, ManagedSession } from '../types.js';
+import * as multiplexer from '../multiplexer/index.js';
+import type { ConversationSegment, ManagedSession } from '../records/types.js';
 import { requestRuntimeExit } from './exit.js';
 import { t, type MessageKey } from '../i18n/index.js';
 
@@ -45,28 +47,78 @@ export async function settleResumedIdentity(input: {
   const profile = conversation.launchProfile;
   if (!expected || !profile) return leave(session, runtime, t(RESUME_UNCONFIRMED_MESSAGE));
 
-  const pid = await tmuxCli.getPaneRuntimePid(session.tmuxName, runtime.processIdentity);
+  // Through Codex's daemon (profile.attach) the daemon held the thread
+  // before this CLI started, so its lock alone proves nothing about this
+  // pane: the resume counts only once the CLI is past its start-up screens
+  // at its own input box. Without -c its update menu may come first: it is
+  // skipped the way its catalog entry says (the menu's own key), nothing typed.
+  if (profile.attach) {
+    let screen: string | null = null;
+    try { screen = await multiplexer.readScreen(session.tmuxName); } catch { /* judged on the next poll */ }
+    const shown = screen === null ? null : readLaunchScreen(runtime, screen);
+    const verdict = await actOnScreen(session, runtime, shown);
+    if (verdict) return verdict;
+    if (shown?.kind !== 'input_ready') {
+      const waited = (input.now ?? Date.now()) - Date.parse(input.dispatchedAt ?? '');
+      if (Number.isFinite(waited) && waited >= RESUME_IDENTITY_TIMEOUT_MS) return leave(session, runtime, t(RESUME_UNCONFIRMED_MESSAGE));
+      return { verdict: 'waiting', message: null };
+    }
+  }
+
+  const pid = await multiplexer.runtimePid(session.tmuxName, runtime.processIdentity);
   if (pid !== null) {
-    const observation = await runtime.identity.observe({ pid, profile, startedAt: conversation.startedAt });
+    const observation = await runtime.identity.observe({ pid, profile, startedAt: conversation.startedAt, expected });
     if (observation.status === 'resolved') {
-      return observation.providerSessionId.toLowerCase() === expected
-        ? { verdict: 'confirmed' }
-        : leave(session, runtime, t(RESUME_MISMATCH_MESSAGE));
+      if (observation.providerSessionId.toLowerCase() !== expected) return leave(session, runtime, t(RESUME_MISMATCH_MESSAGE));
+      // Holding it behind a start-up screen (Agy's trust prompt) isn't
+      // being at its box yet: that screen is handled first, since anything
+      // typed now would land in it.
+      if (runtime.identity.holdsBeforeLaunchScreens && runtime.launchScreens?.length) {
+        let screen: string | null = null;
+        try { screen = await multiplexer.readScreen(session.tmuxName); } catch { /* judged on the next poll */ }
+        const verdict = screen === null ? { verdict: 'waiting' as const, message: null } : await actOnScreen(session, runtime, readLaunchScreen(runtime, screen));
+        if (verdict) return verdict;
+      }
+      return { verdict: 'confirmed' };
     }
   }
 
   let pane: string | null = null;
-  try { pane = await tmuxCli.capturePane(session.tmuxName); } catch { /* judged on the next poll */ }
-  if (pane !== null && runtime.resumeConflict?.detect(pane)) {
-    // Never type into it: leave by its own key, which exits the CLI.
-    try { await tmuxCli.sendKey(session.tmuxName, runtime.resumeConflict.dismissKey); } catch { /* the failed attempt says why */ }
-    return { verdict: 'failed', message: t(RESUME_CONFLICT_MESSAGE) };
-  }
-  // A start-up prompt waits on the user, however long that takes.
-  if (pane !== null && runtime.readStartupPrompt?.(pane)) return { verdict: 'waiting', message: t(RESUME_STARTUP_PROMPT_MESSAGE) };
+  try { pane = await multiplexer.readScreen(session.tmuxName); } catch { /* judged on the next poll */ }
+  const verdict = await actOnScreen(session, runtime, pane === null ? null : readLaunchScreen(runtime, pane));
+  if (verdict) return verdict;
   const age = (input.now ?? Date.now()) - Date.parse(input.dispatchedAt ?? '');
   if (Number.isFinite(age) && age >= RESUME_IDENTITY_TIMEOUT_MS) return leave(session, runtime, t(RESUME_UNCONFIRMED_MESSAGE));
   return { verdict: 'waiting', message: null };
+}
+
+// A launch screen on the pane, handled as runtimes/launch-screen-policy.ts says for
+// a resume; null when there is none. Nothing is ever typed into it: an
+// answer or a leave goes the way its catalog entry says.
+async function actOnScreen(session: ManagedSession, runtime: RuntimeDriver, shown: LaunchScreen | null): Promise<ResumeIdentityVerdict | null> {
+  if (!isShownScreen(shown)) return null;
+  const action = launchScreenAction(shown.kind, 'resume');
+  switch (action.do) {
+    case 'answer':
+      await answerLaunchScreen(terminalOf(session.tmuxName), runtime, shown.kind, action.choice).catch(() => 'unsure' as const);
+      return { verdict: 'waiting', message: null };
+    // Its own key exits the CLI (the conversation is open elsewhere).
+    case 'leave':
+      await answerLaunchScreen(terminalOf(session.tmuxName), runtime, shown.kind, action.choice).catch(() => 'unsure' as const);
+      return { verdict: 'failed', message: t(RESUME_CONFLICT_MESSAGE) };
+    // The user's, however long that takes.
+    case 'ask_user':
+      return {
+        verdict: 'waiting',
+        message: shown.kind === 'workspace_trust' ? t(RESUME_STARTUP_PROMPT_MESSAGE) : t('session.resume.launchScreen', { screen: screenName(shown.kind) }),
+      };
+    case 'wait':
+      return null;
+  }
+}
+
+function terminalOf(tmuxName: string) {
+  return { capture: () => multiplexer.readScreen(tmuxName), sendKey: (key: 'Up' | 'Down' | 'Enter' | 'Escape') => multiplexer.sendKey(tmuxName, key) };
 }
 
 // The CLI came up on something that isn't this conversation (or can't be

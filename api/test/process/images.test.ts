@@ -65,7 +65,8 @@ describe('loadProcessImage', () => {
     expect(await code(loadProcessImage({ source: 'file', path: path.join(dir, 'secret.png') }))).toBe('unsupported_media');
     await mkdir(path.join(dir, 'folder.png'));
     expect(await code(loadProcessImage({ source: 'file', path: path.join(dir, 'folder.png') }))).toBe('not_file');
-    expect(await code(loadProcessImage({ source: 'file', path: '/dev/zero' }))).toBe('not_file');
+    // /dev is on the denied list: refused before it is looked at.
+    expect(await code(loadProcessImage({ source: 'file', path: '/dev/zero' }))).toBe('blocked');
     expect(await code(loadProcessImage({ source: 'file', path: path.join(dir, 'gone.png') }))).toBe('missing');
     expect(await code(loadProcessImage({ source: 'file', path: 'relative/shot.png' }))).toBe('missing');
   });

@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyOverridePatch, checkConcurrent, checkDepth, checkInitiation, checkQuota, DEFAULT_LIMITS, DEFAULT_PREFERENCES, depthOf,
-  effectiveLimits, effectivePreferences, gateQuota, looserLimit, lowQuotaDecision, parentReady, pickIsolation, pickProfile, proposalExpired,
+  effectiveLimits, effectivePreferences, gateQuota, looserLimit, lowQuotaDecision, pickIsolation, pickProfile, proposalExpired,
   shouldNotify, type CheckRefusal,
 } from '../../src/delegation/policy.js';
-import { childView } from './fake-ports.js';
 
 // The phase 2 checks (ADR 0015 決策 7, 10, 14), as pure functions.
 
@@ -109,7 +108,7 @@ describe('limits', () => {
     const quota = { remainingPercent: 7, limitedUntil: null };
     const check = checkQuota(quota, DEFAULT_LIMITS, now);
     expect(gateQuota({ check, quota, initiator: 'llm', confirmed: true })).toMatchObject({ ok: false, code: 'quota_too_low' });
-    expect(gateQuota({ check, quota, initiator: 'organizer', confirmed: true })).toMatchObject({ ok: false, code: 'quota_too_low' });
+    expect(gateQuota({ check, quota, initiator: 'system', confirmed: true })).toMatchObject({ ok: false, code: 'quota_too_low' });
     expect(gateQuota({ check, quota, initiator: 'user', confirmed: false }))
       .toMatchObject({ ok: false, status: 409, code: 'quota_low_confirm', params: { remaining: '7', min: '20' } });
     const confirmed = gateQuota({ check, quota, initiator: 'user', confirmed: true });
@@ -123,23 +122,6 @@ describe('limits', () => {
   it('expires a proposal after 24 hours', () => {
     expect(proposalExpired('2026-10-05T10:00:01.000Z', now)).toBe(false);
     expect(proposalExpired('2026-10-05T10:00:00.000Z', now)).toBe(true);
-  });
-});
-
-describe('the delegating CLI is ready to be told', () => {
-  const quiet = { lastTurnAt: '2026-10-06T09:59:00.000Z' };
-  it('only when up, idle, nothing on screen, not switching or handed off, and quiet for a while', () => {
-    expect(parentReady(childView(quiet), false, now)).toBe(true);
-    expect(parentReady(childView(), false, now)).toBe(true);
-    expect(parentReady(childView({ ...quiet, phase: 'replying' }), false, now)).toBe(false);
-    expect(parentReady(childView({ ...quiet, phase: 'awaiting_approval' }), false, now)).toBe(false);
-    expect(parentReady(childView({ ...quiet, running: false }), false, now)).toBe(false);
-    expect(parentReady(childView({ ...quiet, switching: true }), false, now)).toBe(false);
-    expect(parentReady(childView({ ...quiet, interaction: true }), false, now)).toBe(false);
-    expect(parentReady(childView({ ...quiet, startupPrompt: 'workspace_trust' }), false, now)).toBe(false);
-    expect(parentReady(childView(quiet), true, now)).toBe(false);
-    expect(parentReady(childView({ lastTurnAt: '2026-10-06T09:59:45.000Z' }), false, now)).toBe(false);
-    expect(parentReady(childView({ ...quiet, lastSentAt: '2026-10-06T09:59:50.000Z' }), false, now)).toBe(false);
   });
 });
 

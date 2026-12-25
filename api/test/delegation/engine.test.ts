@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createDelegationEngine, decodeDelegationState, emptyDelegationState, type DelegationEngine } from '../../src/delegation/engine.js';
 import { jsonFileStore } from '@maderaojen/json-file-store';
+import { DELEGATION_REPEAT_WITHIN_MS } from '../../src/contract/delegation.js';
 import { childView, fakePorts, firstTurnOver, later, newWorld, type World } from './fake-ports.js';
 
 let dir: string;
@@ -57,14 +58,14 @@ async function working(engine: DelegationEngine): Promise<string> {
 }
 
 describe('starting a delegation', () => {
-  it('records it as starting, with the planned worktree, branch and brief', async () => {
+  it('records it as starting, with the planned worktree, branch and brief, its session chosen already (ADR 0107)', async () => {
     const engine = makeEngine();
     const result = await engine.startDelegation({ ...request, title: 'Status JSON flag' }, 'user');
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.delegation).toMatchObject({
       id: 'ab12cd34', title: 'Status JSON flag', initiator: 'user', parentSessionId: 'p1', parentConversationId: 'c1',
-      profileId: 'native:codex', profileLabel: 'Codex CLI', state: 'starting', round: 1, childSessionId: null,
+      profileId: 'native:codex', profileLabel: 'Codex CLI', state: 'starting', round: 1, childSessionId: expect.any(String),
       workspace: { isolation: 'worktree', path: '/work/hestia-delegate-ab12cd34/api', branch: 'delegate/ab12cd34-status-json-flag', baseCommit: 'base0001' },
       briefFile: '/work/hestia-delegate-ab12cd34/api/.hestia/delegations/ab12cd34/brief.md',
       startup: { stage: 'workspace' },
@@ -81,6 +82,60 @@ describe('starting a delegation', () => {
     expect(result.ok && result.delegation.workspace.branch).toBe('delegate/ab12cd34-json');
     const chinese = await engine.startDelegation({ ...request, title: '狀態輸出' }, 'user');
     expect(chinese.ok && chinese.delegation.workspace.branch).toBe('delegate/ef56ab78');
+  });
+
+  // 重送只算一次 (ADR 0123, 工單 Q-T1366): `agent new` run again (it timed out, the LLM wasn't sure) is the one started.
+  it('the same start asked again by the same session\'s LLM, while the first is still on, is that one: already, nothing more made', async () => {
+    const engine = makeEngine();
+    await engine.setSettings({ preferences: { llmInitiated: 'allow', targets: ['native:codex'] } });
+    const first = await engine.startDelegation(request, 'llm');
+    const again = await engine.startDelegation({ ...request, task: `${request.task}\n` }, 'llm');
+    expect(first.ok && again.ok).toBe(true);
+    if (!first.ok || !again.ok) return;
+    expect(again.already).toBe(true);
+    expect(again.delegation.id).toBe(first.delegation.id);
+    expect(await engine.list({})).toHaveLength(1);
+  });
+
+  it('another task, another folder, or once the window has passed or the first has ended: a new one', async () => {
+    world.projectFolders = ['/work/hestia-worktrees/hestia-ticket-abc'];
+    world.ids.push('d3', 'd4', 'd5', 'd6', 'd7');
+    world.sessionIds.push('child-3', 'child-4', 'child-5', 'child-6', 'child-7');
+    const engine = makeEngine();
+    await engine.setSettings({ preferences: { llmInitiated: 'allow', targets: ['native:codex'] } });
+    const first = await engine.startDelegation(request, 'llm');
+    if (!first.ok) throw new Error(first.message);
+    expect((await engine.startDelegation({ ...request, task: 'Something else' }, 'llm')).ok && 'new').toBe('new');
+    const elsewhere = await engine.startDelegation({ ...request, cwd: '/work/hestia-worktrees/hestia-ticket-abc' }, 'llm');
+    expect(elsewhere.ok && elsewhere.already).toBeFalsy();
+    await engine.stopDelegation(first.delegation.id);
+    const afterStop = await engine.startDelegation(request, 'llm');
+    expect(afterStop.ok && afterStop.already).toBeFalsy();
+    if (!afterStop.ok) return;
+    later(world, DELEGATION_REPEAT_WITHIN_MS);
+    const afterWindow = await engine.startDelegation(request, 'llm');
+    expect(afterWindow.ok && afterWindow.already).toBeFalsy();
+    // The user's two the same are both started (their presses carry an Idempotency-Key each): engine-phase2's limits.
+  });
+
+  it('works in a folder asked for (a ticket\'s workspace) as it is, shared', async () => {
+    world.projectFolders = ['/work/hestia-worktrees/hestia-ticket-abc'];
+    const engine = makeEngine();
+    const result = await engine.startDelegation({ ...request, cwd: '/work/hestia-worktrees/hestia-ticket-abc' }, 'user');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.delegation).toMatchObject({
+      folder: '/work/hestia-worktrees/hestia-ticket-abc',
+      workspace: { isolation: 'shared', path: '/work/hestia-worktrees/hestia-ticket-abc', worktree: null, branch: null },
+      briefFile: '/work/hestia-worktrees/hestia-ticket-abc/.hestia/delegations/ab12cd34/brief.md',
+    });
+  });
+
+  it('refuses a folder outside the delegating session\'s project, and one asked for with a worktree of its own', async () => {
+    const engine = makeEngine();
+    expect(await engine.startDelegation({ ...request, cwd: '/etc' }, 'user')).toMatchObject({ ok: false, status: 400, code: 'path_outside_project' });
+    world.projectFolders = ['/work/t'];
+    expect(await engine.startDelegation({ ...request, cwd: '/work/t', isolation: 'worktree' }, 'user')).toMatchObject({ ok: false, code: 'invalid_request' });
   });
 
   it('refuses an unknown session, a missing profile and an unknown profile', async () => {
@@ -108,11 +163,11 @@ describe('starting a delegation', () => {
     const brief = world.briefs.get(d.briefFile)!;
     expect(brief).toContain('Add a --json flag');
     expect(brief).toContain('delegate/ab12cd34');
-    expect(brief).toContain('hestia delegate done --report-file /work/hestia-delegate-ab12cd34/api/.hestia/delegations/ab12cd34/report.md');
+    expect(brief).toContain('hestia agent done --report-file /work/hestia-delegate-ab12cd34/api/.hestia/delegations/ab12cd34/report.md');
     // Where the delegating conversation is, not a copy of it.
     expect(brief).not.toContain('parent-conversation');
-    expect(brief).toContain('hestia conversation show --upstream');
-    expect(brief).toContain('hestia conversation show --session p1 --conversation c1 --turns ..2');
+    expect(brief).toContain('hestia agent read --upstream');
+    expect(brief).toContain('hestia agent read p1 --conversation c1 --turns ..2');
     expect(world.upstreamReads).toEqual([{ sessionId: 'p1', conversationId: 'c1', upTo: null }]);
     expect(d.parentTurnsAtStart).toBe(2);
     expect(brief).toContain('那些改動不在這裡');
@@ -234,7 +289,7 @@ describe('starting a delegation', () => {
     const id = await started(engine);
     await engine.advance();
     expect(await engine.get(id)).toMatchObject({ state: 'stopped', stateReason: 'launch_failed', stateDetail: expect.stringContaining('already exists'), startup: null });
-    expect(world.notices).toEqual([{ id, body: expect.stringMatching(/^沒有啟動成功：/) }]);
+    expect(world.notices).toEqual([{ id, body: expect.stringMatching(/^啟動失敗：/) }]);
   });
 
   it('stops as launch_failed when the launch is refused', async () => {
@@ -276,6 +331,52 @@ describe('the trust prompt and other start-up screens', () => {
     later(world, 5_000);
     await engine.advance();
     expect(world.sent).toHaveLength(1);
+  });
+
+  // 2026-12-13 (工單 Q-T1224): the system's delegation into a ticket's worktree its
+  // module made and recorded may answer it — that folder only, not the system's in general.
+  it('answers it for the system\'s delegation into the ticket\'s worktree its module vouches for, and for no other', async () => {
+    const ticketFolder = '/work/hestia-worktrees/hestia-ticket-abc';
+    world.projectFolders = [ticketFolder];
+    const engine = makeEngine();
+    const vouched = await engine.startDelegation({ ...request, cwd: ticketFolder, ticketWorktree: true }, 'system');
+    if (!vouched.ok) throw new Error(vouched.message);
+    await upToBriefing(engine, vouched.delegation.id);
+    world.children.set('child-1', childView({ startupPrompt: 'workspace_trust' }));
+    await engine.advance();
+    expect(world.trustAnswers).toEqual(['child-1']);
+    expect((await engine.get(vouched.delegation.id))!.reports.at(-1)).toMatchObject({ kind: 'decision', text: expect.stringContaining(ticketFolder) });
+  });
+
+  it('never answers it for the system\'s delegation into a folder nobody vouched for', async () => {
+    const ticketFolder = '/work/hestia-worktrees/hestia-ticket-abc';
+    world.projectFolders = [ticketFolder];
+    const engine = makeEngine();
+    const plain = await engine.startDelegation({ ...request, cwd: ticketFolder }, 'system');
+    if (!plain.ok) throw new Error(plain.message);
+    await upToBriefing(engine, plain.delegation.id);
+    world.children.set('child-1', childView({ startupPrompt: 'workspace_trust' }));
+    await engine.advance();
+    expect(world.trustAnswers).toEqual([]);
+    expect(await engine.get(plain.delegation.id)).toMatchObject({ state: 'needs_attention', stateReason: 'workspace_trust' });
+  });
+
+  it('takes no word of a ticket\'s worktree from anyone but the system, nor without a folder', async () => {
+    world.projectFolders = ['/work/hestia-worktrees/hestia-ticket-abc'];
+    const engine = makeEngine();
+    const user = await engine.startDelegation({ ...request, cwd: '/work/hestia-worktrees/hestia-ticket-abc', ticketWorktree: true }, 'user');
+    expect(user.ok && user.delegation.trustFolder).toBeFalsy();
+    const noFolder = await engine.startDelegation({ ...request, ticketWorktree: true }, 'system');
+    expect(noFolder.ok && noFolder.delegation.trustFolder).toBeFalsy();
+  });
+
+  // 2026-12-23: the system's initiator was renamed; a record written under the
+  // older name is the system's still (its trustFolder keeps working).
+  it('reads a record\'s initiator other than the user\'s or an LLM\'s as the system\'s', () => {
+    const state = decodeDelegationState({ delegations: {
+      a: { id: 'a', initiator: 'older-name' }, b: { id: 'b', initiator: 'user' }, c: { id: 'c', initiator: 'llm' },
+    } });
+    expect(Object.values(state.delegations).map((d) => d.initiator)).toEqual(['system', 'user', 'llm']);
   });
 
   it('asks the user when the trust prompt stays after answering', async () => {
@@ -512,13 +613,33 @@ describe('delivering', () => {
     expect(result).toMatchObject({ ok: true, delegation: { state: 'delivered', startup: null, briefSentAt: expect.any(String) } });
   });
 
-  it('--blocked needs attention at once with the question, even with uncommitted work, and resumes on the user\'s answer', async () => {
+  // 「我不要再看到這種技術讓我決策」 (ADR 0124): a question is the delegating conversation's first.
+  it('--blocked asks the delegating conversation, not the user, while it is there', async () => {
+    const engine = makeEngine();
+    const id = await working(engine);
+    const before = world.notices.length;
+    const result = await engine.deliver(id, { fromSessionId: 'child-1', report: 'Which flag name?\nOptions: --json, --format', blocked: true });
+    expect(result).toMatchObject({ ok: true, delegation: { state: 'working', stateReason: 'asked_parent', stateDetail: 'Which flag name?' } });
+    expect(world.notices.length).toBe(before);
+    expect((await engine.get(id))?.outbox).toMatchObject([{ to: 'parent', event: 'blocked' }]);
+  });
+
+  it('--blocked goes to the user once the delegating conversation is gone', async () => {
+    const engine = makeEngine();
+    const id = await working(engine);
+    world.children.delete('p1');
+    const result = await engine.deliver(id, { fromSessionId: 'child-1', report: 'Which flag name?', blocked: true });
+    expect(result).toMatchObject({ ok: true, delegation: { state: 'needs_attention', stateReason: 'blocked' } });
+    expect(world.notices.at(-1)?.body).toBe('被指派者需要你決定：Which flag name?');
+  });
+
+  it('--blocked --needs-user needs attention at once with the question, even with uncommitted work, and resumes on the user\'s answer', async () => {
     const engine = makeEngine();
     const id = await working(engine);
     world.clean = false;
     // The delegate runs it inside its own turn.
     world.children.set('child-1', childView({ phase: 'replying', lastSentAt: world.now.toISOString() }));
-    const result = await engine.deliver(id, { fromSessionId: 'child-1', report: 'Which flag name?\nOptions: --json, --format', blocked: true });
+    const result = await engine.deliver(id, { fromSessionId: 'child-1', report: 'Which flag name?\nOptions: --json, --format', blocked: true, needsUser: true });
     expect(result).toMatchObject({ ok: true, delegation: { state: 'needs_attention', stateReason: 'blocked', stateDetail: 'Which flag name?' } });
     expect(world.notices.at(-1)?.body).toBe('被指派者需要你決定：Which flag name?');
     await engine.advance();
@@ -543,13 +664,28 @@ describe('accepting, rejecting, stopping', () => {
     const result = await engine.accept(id);
     expect(result).toMatchObject({ ok: true, delegation: { state: 'accepted', endedAt: world.now.toISOString() } });
     expect((await engine.get(id))!.reports.at(-1)).toMatchObject({ kind: 'decision', by: 'user', verdict: 'accept' });
-    expect(await engine.accept(id)).toMatchObject({ ok: false, code: 'delegation_state' });
+    // Accepted again (ADR 0123): made already, nothing added; rejecting it now is still refused.
+    const reports = (await engine.get(id))!.reports.length;
+    expect(await engine.accept(id)).toMatchObject({ ok: true, already: true, delegation: { state: 'accepted' } });
+    expect((await engine.get(id))!.reports).toHaveLength(reports);
+    expect(await engine.reject(id)).toMatchObject({ ok: false, code: 'delegation_state' });
   });
 
   it('rejects a delivered one', async () => {
     const engine = makeEngine();
     const id = await delivered(engine);
     expect(await engine.reject(id)).toMatchObject({ ok: true, delegation: { state: 'rejected' } });
+    expect(await engine.reject(id)).toMatchObject({ ok: true, already: true, delegation: { state: 'rejected' } });
+  });
+
+  it('takes the delegate\'s done again, the same report, as made already (ADR 0123)', async () => {
+    const engine = makeEngine();
+    const id = await delivered(engine);
+    const reports = (await engine.get(id))!.reports.length;
+    expect(await engine.deliver(id, { fromSessionId: 'child-1', report: 'done' })).toMatchObject({ ok: true, already: true });
+    expect((await engine.get(id))!.reports).toHaveLength(reports);
+    // Another report after it was delivered: not this one, still refused.
+    expect(await engine.deliver(id, { fromSessionId: 'child-1', report: 'more' })).toMatchObject({ ok: false, code: 'delegation_state' });
   });
 
   it('accepts only what was delivered', async () => {
@@ -567,7 +703,8 @@ describe('accepting, rejecting, stopping', () => {
     expect(world.interrupted).toEqual(['child-1']);
     await engine.advance();
     expect((await engine.get(id))?.state).toBe('stopped');
-    expect(await engine.stopDelegation(id)).toMatchObject({ ok: false, code: 'delegation_state' });
+    // Stopped again (ADR 0123): made already.
+    expect(await engine.stopDelegation(id)).toMatchObject({ ok: true, already: true, delegation: { state: 'stopped', stateReason: 'user' } });
   });
 
   it('stops one still starting', async () => {

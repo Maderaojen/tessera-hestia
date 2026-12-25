@@ -1,9 +1,30 @@
 import type { LaunchGuard } from './launch-guard.js';
 import type { PermissionMode } from './permissions.js';
 import { typedText } from './typed.js';
+import { squeeze } from './promptMarks.js';
 
 // Carrying on after a CLI hits its usage limit.
-// Needs the `continuity` capability (meta.ts).
+// An extension (api/src/extensions/continuity/): its capabilities are in
+// GET /meta while it is there.
+
+/**
+ * - continuity: carrying a conversation on after a usage limit —
+ *   GET/PUT /continuity and /sessions/:id/continuity, for a runtime with the
+ *   `limit_hit` capability;
+ * - handoff_options: a handoff's own choices — StartHandoffRequest
+ *   `briefBy` and `afterReport`, handoffSource 'incoming', the session
+ *   continuity's `selfBrief`, POST /sessions/:id/continuity/handoff/dismiss;
+ * - handoff_brief: conversations' `handoff` (the handoff each started
+ *   from), handoff events' `handoffId`, and GET
+ *   /sessions/:id/continuity/handoffs/:handoffId/brief (login only;
+ *   HandoffBriefResponse);
+ * - continuity_resume_hit: a usage limit nothing carries on from is offered
+ *   in the conversation — the session continuity's `unhandledHit`, pending
+ *   `by: 'user'`, POST /sessions/:id/continuity/resume-hit and the error
+ *   codes no_limit_hit, limit_reset_unknown.
+ */
+export const CONTINUITY_CAPABILITIES = ['continuity', 'handoff_options', 'handoff_brief', 'continuity_resume_hit'] as const;
+export type ContinuityCapability = (typeof CONTINUITY_CAPABILITIES)[number];
 
 /**
  * A CLI's report that it stopped on a usage limit, as its transcript adapter
@@ -208,9 +229,34 @@ export type ContinuityPending = {
   // Times it was put off because the CLI was waiting on a prompt.
   postponed: number;
   // 'cli': the CLI carries on by itself (hit.cliResumesAt); at wakeAt the
-  // app only checks that it did. Absent: the app sends resumePrompt.
-  by?: 'cli';
+  // app only checks that it did. 'user': the user asked for this one from
+  // the conversation (POST …/continuity/resume-hit): the app sends
+  // resumePrompt even with the mode off or the daily cap reached. Absent:
+  // the app sends resumePrompt, as the mode says.
+  by?: 'cli' | 'user';
 };
+
+/**
+ * A usage limit the conversation running now ends on that nothing is set to
+ * carry on from, offered in the conversation (capability
+ * `continuity_resume_hit`). Why nothing is: 'off' — the mode was off when it
+ * was seen; 'no_reset_time' — the CLI didn't say when it resets;
+ * 'daily_cap' — the day's automatic carry-ons were used up; 'cancelled' —
+ * the user cancelled the carry-on.
+ */
+export type UnhandledLimitHit = {
+  conversationId: string;
+  hit: LimitHit;
+  reason: 'off' | 'no_reset_time' | 'daily_cap' | 'cancelled';
+};
+
+/**
+ * POST /sessions/:id/continuity/resume-hit: carry on from the unhandled hit
+ * once its limit resets (shortly, if it has already). `always`: also from
+ * now on — the host's default mode becomes 'wait_resume', and a session's
+ * own 'off' goes back to the default (only with the user's login).
+ */
+export type ResumeLimitHitRequest = { always?: boolean };
 
 export type ContinuityEventKind =
   | 'detected' // a limit hit was seen while the mode is off
@@ -237,6 +283,21 @@ export type ContinuityEventKind =
 // A handoff's events carry its id (capability `handoff_brief`): its brief
 // can be read from the history.
 export type ContinuityEvent = { at: string; kind: ContinuityEventKind; detail: string | null; handoffId?: string };
+
+// A 'handoff_started' event's detail: what started it and who takes over,
+// "<trigger> → <label>" (written by the backend, read by the app's history
+// for the profile taken over to). One place for the format, so neither side
+// guesses it.
+const HANDOFF_STARTED_SEPARATOR = ' → ';
+export function handoffStartedDetail(trigger: string, toLabel: string): string {
+  return `${trigger}${HANDOFF_STARTED_SEPARATOR}${toLabel}`;
+}
+/** Who a 'handoff_started' detail says takes over, or null when it doesn't say. */
+export function handoffStartedTarget(detail: string | null | undefined): string | null {
+  if (!detail) return null;
+  const at = detail.indexOf(HANDOFF_STARTED_SEPARATOR);
+  return at < 0 ? null : detail.slice(at + HANDOFF_STARTED_SEPARATOR.length) || null;
+}
 
 /** GET /sessions/:id/continuity/handoffs/:handoffId/brief (capability `handoff_brief`). */
 export type HandoffBriefResponse = {
@@ -271,6 +332,10 @@ export type SessionContinuityResponse = {
   // The last handoff whose CLI never took over, until it is started again
   // or dismissed (ADR 0030). Needs the `handoff_relaunch` capability.
   failedHandoff?: FailedHandoff | null;
+  // The limit hit offered in the conversation, while it still ends on it
+  // and nothing (no carry-on, no handoff) is under way. Needs the
+  // `continuity_resume_hit` capability.
+  unhandledHit?: UnhandledLimitHit | null;
 };
 
 /** The heading the CLI taking over adds its notes under ('incoming'). */
@@ -320,7 +385,6 @@ export function hasIncomingNotes(brief: string): boolean {
 
 export type HandoffMessageKind = 'write_brief' | 'brief' | 'confirm';
 
-const squeeze = (text: string) => text.replace(/\s+/g, '');
 // Each message's fixed opening and closing (the brief's path sits in the
 // middle). The opening an earlier version used is still recognized.
 const WRITE_BRIEF_HEADS = [squeeze(HANDOFF_MESSAGES.writeBrief('')).slice(0, 18), '額度快用完了，接下來會交給另一個LLM接手。'];

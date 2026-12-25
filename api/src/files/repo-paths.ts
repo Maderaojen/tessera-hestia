@@ -1,14 +1,17 @@
 import { realpath } from 'node:fs/promises';
-import { resolveInsideRoot as resolveFenced, type ResolvedPath } from '@maderaojen/fs-guard';
-import { denied } from './denied-paths.js';
-import * as projectStore from '../project-store.js';
-import { spawnRoots } from '../spawn/roots.js';
+import { resolveInsideRoot as resolveFenced, type FdLocator, type OpenHooks, type OpenOptions, type ResolvedPath } from '@maderaojen/fs-guard';
+import { denied } from '../denied-paths/index.js';
+import * as projectStore from '../project-store/index.js';
+import { projectRoots } from './project-roots.js';
+import { protectedFolders } from '../host-platform/protected-folders.js';
+import { projectFolders } from '../contract/projectFolders.js';
 
 // Where the project files and git view may look. Unlike the directory
 // browser (fs-browser.ts), which lists folders anywhere, this one sends file
 // contents and diffs over the network, so it is fenced:
-// - only under one of the project's own registered paths (the "root"), or
-//   one of its delegations' or branch lines' worktrees while it exists;
+// - only under one of the project's roots (project-roots.ts): its own
+//   registered paths, its delegations' and branch lines' worktrees while
+//   they exist, and its repos' other worktrees at the same subfolder;
 // - never through `..`, an absolute path, a symlink pointing out, or into
 //   any `.git` folder;
 // - never at this backend's own secrets or the user's keys (denied-paths.ts),
@@ -31,13 +34,16 @@ export class RepoPathError extends Error {
   }
 }
 
-/** The project and the realpath of one of its registered paths. */
+/** The project and the realpath of one of its roots (project-roots.ts). */
 export async function resolveProjectRoot(projectId: string, root: string): Promise<{ project: projectStore.Project; rootReal: string }> {
   const project = await projectStore.getProject(projectId);
   if (!project || project.deletedAt) throw new RepoPathError('project_not_found', 'project not found');
-  if (!project.paths.some((entry) => entry.path === root) && !(await spawnRoots(projectId)).some((entry) => entry.path === root)) {
+  if (!projectFolders(project).some((folder) => folder.path === root) && !(await projectRoots(projectId)).some((entry) => entry.path === root)) {
     throw new RepoPathError('root_unknown', 'not one of the project\'s paths');
   }
+  // A root in a folder the system guards (macOS's 文件, 桌面…): its question
+  // answered first, or PermissionPending, before reads that can't be stopped.
+  await protectedFolders().ensure(root);
   try {
     return { project, rootReal: await realpath(root) };
   } catch {
@@ -46,9 +52,27 @@ export async function resolveProjectRoot(projectId: string, root: string): Promi
 }
 
 /**
+ * For tests only: fs-guard's hooks (lose the race on purpose: swap a folder
+ * for a symlink between the check and the open) and a forced locator.
+ */
+export type OpenTestOptions = { hooks?: OpenHooks; locator?: FdLocator };
+
+/**
+ * What every read of a client's path passes to fs-guard's *InsideRoot
+ * (openFileInsideRoot, readFileInsideRoot, statInsideRoot,
+ * listDirectoryInsideRoot): the fence above, then the opened file verified
+ * to be the one it passed. Throws FileGuardError: the fence's codes,
+ * 'outside' also when the path changed in between.
+ */
+export function openOptions(test?: OpenTestOptions): OpenOptions {
+  return { denied, ...test };
+}
+
+/**
  * `relative` (a path under the root, from a client) checked against the
  * fence above. Answers it absolute and normalised; throws FileGuardError
- * 'outside', 'forbidden' or 'sensitive'.
+ * 'outside', 'forbidden' or 'sensitive'. A check only: to read what it
+ * names, use the *InsideRoot functions with openOptions().
  */
 export function resolveInsideRoot(rootReal: string, relative: string): Promise<ResolvedPath> {
   return resolveFenced(rootReal, relative, { denied });

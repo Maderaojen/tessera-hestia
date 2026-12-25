@@ -7,10 +7,14 @@ import { readdir, readFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import type { TailscaleStatus } from '../host-platform/types.js';
 import { fingerprintOf } from './authorizedKeys.js';
 
 /** The first OpenSSH with authorized_keys' expiry-time (release notes of 7.7, 2018). */
 export const EXPIRY_TIME_SINCE = [7, 7] as const;
+
+/** The first OpenSSH with authorized_keys' permitlisten (release notes of 7.8, 2018); an older one refuses a key line carrying it. */
+export const PERMIT_LISTEN_SINCE = [7, 8] as const;
 
 /** sshd_config's keyword lines, Include expanded (relative paths from /etc/ssh, `*` in the last part), Match blocks left out. */
 export async function readSshdConfig(file: string, read = (p: string) => readFile(p, 'utf8'), depth = 0): Promise<[string, string][] | null> {
@@ -116,6 +120,12 @@ export function supportsExpiryTime(version: [number, number]): boolean {
   return version[0] > EXPIRY_TIME_SINCE[0] || (version[0] === EXPIRY_TIME_SINCE[0] && version[1] >= EXPIRY_TIME_SINCE[1]);
 }
 
+/** Whether the sshd that sent this banner reads permitlisten; false for anything not known to (not OpenSSH, older, no banner). */
+export function supportsPermitListen(banner: SshdBanner): boolean {
+  const version = banner.kind === 'banner' ? openSshVersion(banner.text) : null;
+  return version !== null && (version[0] > PERMIT_LISTEN_SINCE[0] || (version[0] === PERMIT_LISTEN_SINCE[0] && version[1] >= PERMIT_LISTEN_SINCE[1]));
+}
+
 /**
  * The SHA256 fingerprints of the host's ed25519 and ECDSA keys (readable by
  * everyone). Not RSA: the iOS app can't use an RSA host key.
@@ -130,20 +140,93 @@ export async function hostKeyFingerprints(dir: string, read = (p: string) => rea
   return fingerprints;
 }
 
-/** `tailscale status --json`'s own DNS name and 100.x address, when there are any. */
-export function tailscaleAddresses(status: unknown): string[] {
-  const self = (status as { Self?: { DNSName?: unknown; TailscaleIPs?: unknown } } | null)?.Self;
-  if (!self) return [];
-  const out: string[] = [];
-  if (typeof self.DNSName === 'string' && self.DNSName) out.push(self.DNSName.replace(/\.$/, ''));
-  if (Array.isArray(self.TailscaleIPs)) {
-    for (const ip of self.TailscaleIPs) if (typeof ip === 'string' && net.isIPv4(ip)) out.push(ip);
-  }
-  return out;
+/** This machine's Tailscale DNS name and 100.x address, when there are any. */
+export function tailscaleAddresses(status: TailscaleStatus | null): string[] {
+  if (!status) return [];
+  return [...(status.dnsName ? [status.dnsName] : []), ...status.ipv4];
 }
 
-/** Without Tailscale: the host name and every non-loopback IPv4 address. */
+// Interfaces a phone on the same network can't be reached through: containers
+// and VMs (docker0, br-…, veth…, virbr…, vmnet…), VPNs and overlays (utun,
+// tailscale0, tun/tap, wg, zt) and Apple's peer-to-peer links (awdl, llw).
+// Tailscale's own addresses come from Tailscale, not from here.
+const VIRTUAL_INTERFACE = /^(?:docker|br-|veth|virbr|vmnet|vboxnet|utun|tailscale|tun|tap|wg|zt|bridge|awdl|llw|anpi|cni|flannel|kube|lxc|lxd|podman)/i;
+
+/** 100.64.0.0/10 (shared address space, Tailscale's) and 169.254.0.0/16 (link-local): no way in from the LAN. */
+function lanReachable(ip: string): boolean {
+  const [a, b] = ip.split('.').map(Number);
+  if (a === 169 && b === 254) return false;
+  return !(a === 100 && b! >= 64 && b! <= 127);
+}
+
+/**
+ * The machine's own addresses on the local network: each non-loopback IPv4
+ * address of a real interface, then the host name (a .local name answers on
+ * Apple devices; a bare one only where the network's DNS knows it).
+ */
 export function localAddresses(hostname = os.hostname(), interfaces = os.networkInterfaces()): string[] {
-  const ips = Object.values(interfaces).flatMap((list) => list ?? []).filter((each) => each.family === 'IPv4' && !each.internal).map((each) => each.address);
-  return [hostname, ...ips].filter((each, index, all) => each && all.indexOf(each) === index);
+  const ips = Object.entries(interfaces)
+    .filter(([name]) => !VIRTUAL_INTERFACE.test(name))
+    .flatMap(([, list]) => list ?? [])
+    .filter((each) => each.family === 'IPv4' && !each.internal && lanReachable(each.address))
+    .map((each) => each.address);
+  return [...ips, hostname].filter((each, index, all) => each && all.indexOf(each) === index);
+}
+
+/**
+ * The addresses an SSH link offers, when none were named: the first local
+ * one and Tailscale's name first (a device at home without Tailscale, one
+ * on the tailnet), then the rest of each. Both kinds, never one instead of
+ * the other: the SSH road is for devices without Tailscale
+ * (docs/internal/architecture/maps/hestia-connect-flow.json, host-connect).
+ */
+export function offeredAddresses(local: string[], tailnet: string[], max: number): string[] {
+  const order = [local[0], tailnet[0], ...local.slice(1), ...tailnet.slice(1)];
+  return order.filter((each, index): each is string => !!each && order.indexOf(each) === index).slice(0, max);
+}
+
+/** A host key as a device pins it: its type, its wire format in base64, its fingerprint. */
+export type HostPublicKey = { algorithm: string; publicKey: string; fingerprint: string };
+
+/** The host keys hostKeyFingerprints reads (ed25519, then ECDSA), whole: a device that gets them over its login pins one without asking. */
+export async function hostPublicKeys(dir: string, read = (p: string) => readFile(p, 'utf8')): Promise<HostPublicKey[]> {
+  const keys: HostPublicKey[] = [];
+  for (const name of ['ssh_host_ed25519_key.pub', 'ssh_host_ecdsa_key.pub']) {
+    const [algorithm, base64] = (await read(path.join(dir, name)).catch(() => '')).trim().split(/\s+/);
+    if (algorithm && base64 && /^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+      keys.push({ algorithm, publicKey: base64, fingerprint: fingerprintOf(Buffer.from(base64, 'base64')) });
+    }
+  }
+  return keys;
+}
+
+/**
+ * Whether sshd lets a password in (docs/plans/connect-tightening.md 第 4
+ * 階段: said, never changed). `sshd -T`'s answer when there is one (it
+ * often needs root), else sshd_config's global lines with OpenSSH's own
+ * defaults for what they leave out: PasswordAuthentication yes,
+ * KbdInteractiveAuthentication yes (ChallengeResponseAuthentication before
+ * 8.7), UsePAM no; keyboard-interactive asks for the password through PAM.
+ * Null when neither can be read: nothing is guessed.
+ */
+export function passwordLogin(entries: [string, string][] | null): boolean | null {
+  if (!entries) return null;
+  const on = (keyword: string, fallback: boolean) => {
+    const value = firstValue(entries, keyword)?.toLowerCase();
+    return value === undefined ? fallback : value === 'yes';
+  };
+  const kbd = firstValue(entries, 'kbdinteractiveauthentication') !== null
+    ? on('kbdinteractiveauthentication', true)
+    : on('challengeresponseauthentication', true);
+  return on('passwordauthentication', true) || (kbd && on('usepam', false));
+}
+
+/** `sshd -T`'s lines as sshd_config entries; null when it didn't run (its output not one). */
+export function sshdTestEntries(output: string | null): [string, string][] | null {
+  if (!output) return null;
+  const entries = output.split('\n').flatMap((line) => {
+    const match = /^(\S+)\s+(.*)$/.exec(line.trim());
+    return match ? [[match[1]!.toLowerCase(), match[2]!.trim()] as [string, string]] : [];
+  });
+  return entries.some(([keyword]) => keyword === 'passwordauthentication') ? entries : null;
 }

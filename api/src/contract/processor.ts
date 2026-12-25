@@ -14,7 +14,7 @@ export const PROCESSOR_FAILURE_CODES = [
 ] as const;
 export type ProcessorFailureCode = (typeof PROCESSOR_FAILURE_CODES)[number];
 
-// A JSON Schema in the strict form both CLIs accept (recap/schema.ts).
+// A JSON Schema in the strict form both CLIs accept (extensions/recap/schema.ts).
 export type JsonSchemaObject = { readonly [key: string]: unknown };
 
 /** A piece of the input; a proposal points back at it through sourceRefs. */
@@ -64,6 +64,11 @@ export type ProcessorRunOptions<T> = {
   // or manual answer is checked by the caller with the same function
   // once it comes back.
   parse?: ProcessorParse<T>;
+  // Someone waiting gave up:
+  // the run stops, the whole process group is killed, and it ends as
+  // `failed` — the caller knows why and ignores the outcome. Without it a
+  // run goes to the end or its timeout, as before.
+  signal?: AbortSignal;
 };
 
 export type Processor = {

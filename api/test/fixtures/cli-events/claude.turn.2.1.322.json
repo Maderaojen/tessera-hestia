@@ -1,0 +1,57 @@
+{
+ "cli": "claude",
+ "version": "2.1.322",
+ "captured": "2026-11-11",
+ "note": "claude -p --model haiku --settings <hooks that save stdin>; one Bash tool call",
+ "inputs": [
+  {
+   "session_id": "4dd9d846-c797-4a71-8156-ef29784d2615",
+   "transcript_path": "/Users/someone/.claude/projects/-tmp-run/4dd9d846-c797-4a71-8156-ef29784d2615.jsonl",
+   "cwd": "/Users/someone/run",
+   "prompt_id": "de933e17-7963-4bfe-845b-dd1d8f2064c9",
+   "permission_mode": "default",
+   "hook_event_name": "UserPromptSubmit",
+   "prompt": "<redacted prompt>"
+  },
+  {
+   "session_id": "4dd9d846-c797-4a71-8156-ef29784d2615",
+   "transcript_path": "/Users/someone/.claude/projects/-tmp-run/4dd9d846-c797-4a71-8156-ef29784d2615.jsonl",
+   "cwd": "/Users/someone/run",
+   "prompt_id": "de933e17-7963-4bfe-845b-dd1d8f2064c9",
+   "permission_mode": "default",
+   "effort": {
+    "level": "medium"
+   },
+   "hook_event_name": "PreToolUse",
+   "tool_name": "Bash",
+   "tool_input": {
+    "command": "echo hi",
+    "description": "Print hi via echo"
+   },
+   "tool_use_id": "toolu_01JGymCTbnFQmQ4NZrL5g7tK"
+  },
+  {
+   "session_id": "4dd9d846-c797-4a71-8156-ef29784d2615",
+   "transcript_path": "/Users/someone/.claude/projects/-tmp-run/4dd9d846-c797-4a71-8156-ef29784d2615.jsonl",
+   "cwd": "/Users/someone/run",
+   "prompt_id": "de933e17-7963-4bfe-845b-dd1d8f2064c9",
+   "permission_mode": "default",
+   "effort": {
+    "level": "medium"
+   },
+   "hook_event_name": "Stop",
+   "stop_hook_active": false,
+   "last_assistant_message": "The command `echo hi` printed `hi`.",
+   "background_tasks": [],
+   "session_crons": []
+  },
+  {
+   "session_id": "4dd9d846-c797-4a71-8156-ef29784d2615",
+   "transcript_path": "/Users/someone/.claude/projects/-tmp-run/4dd9d846-c797-4a71-8156-ef29784d2615.jsonl",
+   "cwd": "/Users/someone/run",
+   "prompt_id": "de933e17-7963-4bfe-845b-dd1d8f2064c9",
+   "hook_event_name": "SessionEnd",
+   "reason": "other"
+  }
+ ]
+}

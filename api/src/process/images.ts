@@ -1,8 +1,9 @@
-import { open, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { isSensitivePath } from '@maderaojen/fs-guard';
+import { FileGuardError, isSensitivePath, openFileInsideRoot } from '@maderaojen/fs-guard';
 import { PROCESS_IMAGE_MAX_BYTES, type ProcessImage } from '../contract/process.js';
-import { isDeniedPath } from '../files/denied-paths.js';
+import { isDeniedPath } from '../denied-paths/index.js';
+import { openOptions, type OpenTestOptions } from '../files/repo-paths.js';
+import { readOmittedData, type OmittedData } from '../providers/jsonl.js';
 
 // A process item's images (capability process_images): what the CLI saw,
 // shown in the item's detail. A result's own image (Claude: a tool_result's
@@ -14,7 +15,9 @@ import { isDeniedPath } from '../files/denied-paths.js';
 // a document that can carry script — so a secret named like an image
 // isn't sent.
 
-export type RawProcessImage = { source: 'result'; data: string } | { source: 'file'; path: string };
+// A result's data may have been left out of the cached transcript
+// (providers/jsonl.ts): then where to read it back from.
+export type RawProcessImage = { source: 'result'; data: string } | { source: 'result'; omitted: OmittedData } | { source: 'file'; path: string };
 
 export class ProcessImageError extends Error {
   constructor(public readonly code: 'missing' | 'blocked' | 'not_file' | 'unsupported_media' | 'too_large', message: string) {
@@ -49,30 +52,41 @@ function blocked(target: string): boolean {
   return isSensitivePath(target) || isDeniedPath(target);
 }
 
-/** One image's bytes and type, or why not. */
-export async function loadProcessImage(image: RawProcessImage): Promise<{ type: string; bytes: Buffer }> {
+// fs-guard's refusal in this API's words. The root is / (the file may be
+// anywhere), so 'outside' is only the path changing while it was opened.
+function openRefusal(error: unknown): ProcessImageError {
+  if (error instanceof FileGuardError) {
+    if (error.code === 'forbidden' || error.code === 'sensitive') return new ProcessImageError('blocked', 'path may hold secrets');
+    if (error.code === 'not_a_file') return new ProcessImageError('not_file', 'not a regular file');
+    if (error.code === 'outside') return new ProcessImageError('missing', 'the file changed while it was opened');
+  }
+  return new ProcessImageError('missing', 'the file is gone');
+}
+
+/** One image's bytes and type, or why not. `test`: fs-guard's hooks, for tests only. */
+export async function loadProcessImage(image: RawProcessImage, test?: OpenTestOptions): Promise<{ type: string; bytes: Buffer }> {
   if (image.source === 'result') {
+    const data = 'omitted' in image ? await readOmittedData(image.omitted) : image.data;
+    if (data === null) throw new ProcessImageError('missing', 'the transcript no longer holds the image');
     // Base64 is 4/3 of the bytes: refuse a block too large before decoding it.
-    if (image.data.length > Math.ceil(PROCESS_IMAGE_MAX_BYTES / 3) * 4 + 4) throw new ProcessImageError('too_large', 'image over 15 MB');
-    return checked(Buffer.from(image.data, 'base64'));
+    if (data.length > Math.ceil(PROCESS_IMAGE_MAX_BYTES / 3) * 4 + 4) throw new ProcessImageError('too_large', 'image over 15 MB');
+    return checked(Buffer.from(data, 'base64'));
   }
   const file = image.path;
   if (!path.isAbsolute(file)) throw new ProcessImageError('missing', 'the transcript names no absolute path');
   if (blocked(file)) throw new ProcessImageError('blocked', 'path may hold secrets');
-  const real = await realpath(file).catch(() => {
-    throw new ProcessImageError('missing', 'the file is gone');
-  });
-  if (blocked(real)) throw new ProcessImageError('blocked', 'path may hold secrets');
-  const handle = await open(real, 'r').catch(() => {
-    throw new ProcessImageError('missing', 'the file is gone');
-  });
+  // Under / with the denied list: its realpath checked (secrets, denied
+  // folders, by identity too), then opened and verified to be that file, a
+  // regular one (not a device, FIFO or folder).
+  let opened;
   try {
-    // Opened, then checked: a regular file (not a device, FIFO or folder)
-    // and still the one realpath named.
-    const opened = await handle.stat();
-    if (!opened.isFile()) throw new ProcessImageError('not_file', 'not a regular file');
-    if (opened.size > PROCESS_IMAGE_MAX_BYTES) throw new ProcessImageError('too_large', 'image over 15 MB');
-    if (await realpath(file).catch(() => null) !== real) throw new ProcessImageError('missing', 'the file changed while it was opened');
+    opened = await openFileInsideRoot('/', path.resolve(file).slice(1), openOptions(test));
+  } catch (error) {
+    throw openRefusal(error);
+  }
+  const { handle, stats } = opened;
+  try {
+    if (stats.size > BigInt(PROCESS_IMAGE_MAX_BYTES)) throw new ProcessImageError('too_large', 'image over 15 MB');
     return checked(await handle.readFile());
   } finally {
     await handle.close();

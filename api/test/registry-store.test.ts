@@ -3,10 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+vi.mock('../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -15,15 +15,15 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 });
 
 let stateDir: string;
-let registry: typeof import('../src/registry.js');
-let sessionStream: typeof import('../src/session-stream.js');
+let registry: typeof import('../src/registry/index.js');
+let sessionStream: typeof import('../src/streams/session-stream.js');
 
 beforeEach(async () => {
   vi.resetModules();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-registry-store-test-'));
   process.env.HESTIA_STATE_DIR = stateDir;
-  registry = await import('../src/registry.js');
-  sessionStream = await import('../src/session-stream.js');
+  registry = await import('../src/registry/index.js');
+  sessionStream = await import('../src/streams/session-stream.js');
 });
 
 afterEach(async () => {
@@ -101,5 +101,71 @@ describe('registry store', () => {
     ]);
     expect(results.filter(Boolean)).toHaveLength(1);
     expect(registry.ownsLaunchAttemptLocally(session.id, '2026-01-01T00:00:01Z')).toBe(false);
+  });
+
+  it('writes the file as JSON.stringify(records, null, 2) would, with no file left beside it', async () => {
+    const fs = await import('node:fs/promises');
+    await registry.createSession('/some/project', 'proj-1');
+    const second = await registry.createSession('/other/project', 'proj-2');
+    await registry.updateSession(second.id, { alias: '第二\n行 "引號"' });
+    const text = await fs.readFile(path.join(stateDir, 'registry.json'), 'utf-8');
+    expect(text).toBe(JSON.stringify(JSON.parse(text), null, 2));
+    expect(JSON.parse(text)).toHaveLength(2);
+    expect((await fs.readdir(stateDir)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('settled waits for the changes asked for to be on disk', async () => {
+    const session = await registry.createSession('/some/project', 'proj-1');
+    void registry.updateSession(session.id, { alias: 'a' });
+    void registry.updateSession(session.id, { alias: 'b' });
+    await new Promise((resolve) => { setImmediate(resolve); });
+    await registry.settled();
+    expect((await readDisk())[0]?.alias).toBe('b');
+  });
+
+  it('takes away what a write cut off long ago left, never one that may be under way', async () => {
+    const fs = await import('node:fs/promises');
+    const old = 'registry.json.31506519-4c73-417a-9a0a-699bf1f48793.tmp';
+    const fresh = 'registry.json.2bc81a19-fb07-499f-a6da-47b2d26fb826.tmp';
+    const others = 'other.json.31506519-4c73-417a-9a0a-699bf1f48793.tmp';
+    for (const name of ['registry.json', old, fresh, others]) await fs.writeFile(path.join(stateDir, name), '[]');
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60_000);
+    for (const name of [old, others]) await fs.utimes(path.join(stateDir, name), twoHoursAgo, twoHoursAgo);
+    await registry.listAllSessions();
+    expect((await fs.readdir(stateDir)).filter((name) => name.endsWith('.tmp')).sort()).toEqual([others, fresh].sort());
+  });
+
+  it('reads a mirrored turn list back as the conversation\'s own, and keeps one that differs', async () => {
+    const { shareActiveTurns } = await import('../src/registry/store.js');
+    const turn = (index: number) => ({ index, user: { text: `問 ${index}`, at: `2026-12-13T00:00:0${index}Z` }, assistant: { text: `答 ${index}` } });
+    const record = (mirror: unknown[]) => ({
+      id: 's', activeConversationId: 'c', turns: mirror,
+      conversations: [{ id: 'c', turns: [turn(1), turn(2)] }],
+    }) as unknown as Parameters<typeof shareActiveTurns>[0];
+
+    const same = shareActiveTurns(record([turn(1), turn(2)]));
+    expect(same.turns).toBe(same.conversations![0]!.turns);
+
+    const differs = shareActiveTurns(record([turn(1), { ...turn(2), assistant: { text: '別的' } }]));
+    expect(differs.turns).not.toBe(differs.conversations![0]!.turns);
+    expect(differs.turns[1]!.assistant.text).toBe('別的');
+  });
+
+  it('writes each record\'s turns as they are now, the same list shared by two places written in both', async () => {
+    const fs = await import('node:fs/promises');
+    const store = await import('../src/registry/store.js');
+    const session = await registry.createSession('/some/project', 'proj-1');
+    const turn = (index: number, text: string) => ({ index, user: { text: `問 ${index}`, at: `2026-12-13T00:00:0${index}Z` }, assistant: { text, at: null } });
+    const disk = async () => {
+      const text = await fs.readFile(path.join(stateDir, 'registry.json'), 'utf-8');
+      expect(text).toBe(JSON.stringify(JSON.parse(text), null, 2));
+      return JSON.parse(text) as Array<{ turns: unknown[]; conversations: { turns: unknown[] }[] }>;
+    };
+    const first = [turn(1, '答 "一"\n第二行')];
+    await store.commit(session.id, (current) => ({ next: { ...current!, turns: first, conversations: [{ ...(current!.conversations?.[0] ?? {}), id: 'c1', turns: first } as never] }, result: null }));
+    expect((await disk())[0]).toMatchObject({ turns: first, conversations: [{ turns: first }] });
+    const second = [...first, turn(2, '答二')];
+    await store.commit(session.id, (current) => ({ next: { ...current!, turns: second }, result: null }));
+    expect((await disk())[0]).toMatchObject({ turns: second, conversations: [{ turns: first }] });
   });
 });

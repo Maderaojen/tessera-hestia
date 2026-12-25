@@ -1,11 +1,12 @@
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { childEnv } from '../../child-env.js';
+import { childEnv } from '../../programs/child-env.js';
 import type { Processor, ProcessorRequest, ProcessorRunOptions } from '../../contract/processor.js';
 import { getRuntimeDriver } from '../../runtimes/index.js';
 import { profileCommand } from '../../runtimes/model-switch.js';
-import type { LaunchProfileSnapshot } from '../../types.js';
+import { snapshotAccountCommand } from '../../accounts/registry.js';
+import type { LaunchProfileSnapshot } from '../../records/types.js';
 import { claudePrintArgs, codexExecArgs } from './args.js';
 import { checkAnswer, claudeDiagnostics, classifyClaudePrint, classifyCodexExec, codexDiagnostics, type CliOutcome } from './classify.js';
 import { accountLimit, cliProcessorProfile } from './profiles.js';
@@ -61,7 +62,8 @@ export async function runCli<T>(
     } else {
       args = claudePrintArgs({ model: target.model, schema: JSON.stringify(request.outputSchema) });
     }
-    const command = profileCommand(profile, args, nativeEnv, getRuntimeDriver(runtimeId)?.updateCheckOff?.env);
+    const account = await snapshotAccountCommand(profile);
+    const command = account.ok ? profileCommand(profile, args, nativeEnv, getRuntimeDriver(runtimeId)?.updateCheckOff?.env, account.command) : null;
     if (!command) {
       console.warn(`[${logTag}] ${profile.id}: launch profile can't run its CLI`);
       return { status: 'failed', code: 'runner_unavailable' };
@@ -69,13 +71,18 @@ export async function runCli<T>(
     const env: NodeJS.ProcessEnv = { ...childEnv(), ...command.env };
     // A native account is the CLI with no override (claude-code.ts's nativeUnsetEnv).
     if (profile.source === 'native') for (const name of getRuntimeDriver(runtimeId)?.accountStatus?.nativeUnsetEnv ?? []) delete env[name];
+    for (const name of command.unsetEnv) delete env[name];
 
     const started = Date.now();
-    const exit = await run(command.argv, env, runnerDir, request.prompt, request.timeoutMs ?? config.timeoutMs);
+    const exit = await run(command.argv, env, runnerDir, request.prompt, request.timeoutMs ?? config.timeoutMs, options.signal);
     const label = `[${logTag}] ${profile.id} ${target.model}`;
     if (exit.error) {
       console.warn(`${label}: could not start ${command.argv[0]}: ${exit.error.code ?? exit.error.message}`);
       return { status: 'failed', code: 'runner_unavailable' };
+    }
+    if (exit.aborted) {
+      console.warn(`${label}: cancelled after ${Date.now() - started}ms`);
+      return { status: 'failed', code: 'run_failed' };
     }
     if (exit.timedOut) {
       console.warn(`${label}: timed out after ${Date.now() - started}ms`);

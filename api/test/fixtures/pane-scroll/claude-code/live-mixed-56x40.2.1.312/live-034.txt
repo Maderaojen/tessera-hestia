@@ -1,0 +1,40 @@
+  - 第八項：[38;5;153m/Volumes[39m 通常用來掛載外接磁碟或映像檔
+
+  [1mPython 程式碼區塊（20 行）[0m
+
+  [34mimport[39m math
+
+
+  [34mdef[39m [33mclassify[39m(n: [36mint[39m) -> [36mstr[39m:
+      [31m"""回傳數字是否為質數、完全平方數或一般數。"""[39m
+      [34mif[39m n < [32m2[39m:
+          [34mreturn[39m [31m"其他"[39m
+      [34mif[39m math.isqrt(n) ** [32m2[39m == n:
+          [34mreturn[39m [31m"完全平方數"[39m
+      [34mfor[39m d [34min[39m [36mrange[39m([32m2[39m, math.isqrt(n) + [32m1[39m):
+          [34mif[39m n % d == [32m0[39m:
+              [34mreturn[39m [31m"一般數"[39m
+      [34mreturn[39m [31m"質數"[39m
+
+
+  [34mdef[39m [33msummarize[39m(limit: [36mint[39m = [32m30[39m) -> [36mdict[39m[[36mstr[39m,
+  [36mlist[39m[[36mint[39m]]:
+      result: [36mdict[39m[[36mstr[39m, [36mlist[39m[[36mint[39m]] = {}
+      [34mfor[39m n [34min[39m [36mrange[39m([32m1[39m, limit + [32m1[39m):
+          label = classify(n)
+          result.setdefault(label, []).append(n)
+      [34mreturn[39m result
+
+
+  [34mif[39m __name__ == [31m"__main__"[39m:
+      [34mfor[39m label, values [34min[39m summarize().items():
+          [36mprint[39m([31mf"[39m{label}: {values}")
+
+  [1m總結[0m
+
+  這次的操作包含兩個 Bash 指令與數個 Markdown
+
+[38;5;244m────────────────────────────────────────────────────────
+[38;5;246m❯ [39m
+[38;5;244m────────────────────────────────────────────────────────
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;246m (shift+tab to cycle) · esc to inter…[39m

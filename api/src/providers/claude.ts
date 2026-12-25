@@ -1,17 +1,22 @@
 import { open, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { PROVIDER_ROOTS } from '../config.js';
-import { RFC4122_UUID } from '../ids.js';
-import type { Turn } from '../types.js';
+import { RFC4122_UUID } from '../records/ids.js';
+import type { Turn } from '../records/types.js';
 import { fileExists } from './locate.js';
-import { readClaudeInteraction } from './claude-interaction.js';
+import { claudePaneEndsWithUnknownMenu, readClaudeInteraction } from './claude-interaction.js';
+import { claudeInputBoxShown, claudeInputBoxTopMaybeCut } from './claude-input-box.js';
 import { readClaudeSuggestion } from './claude-suggestion.js';
 import { claudeLimitHit } from './claude-limit.js';
 import { listClaudeSubagents, locateClaudeSubagentFile, openClaudeSubagents } from './claude-subagents.js';
-import { readJsonlLines } from './jsonl.js';
+import { readJsonlDerived, readJsonlLines } from './jsonl.js';
 import { claudePermissionModes } from './permission-mode.js';
+import { claudeModel } from './cli-model.js';
 import { assembleCompleteTurns, dedupe, isWrapper, textFromContent, type Msg, type SourcedMsg } from './msg.js';
-import type { LocateOpts, OpenTurn, TranscriptAdapter } from './types.js';
+import { bashCommandAsTyped, bashInput, bashOutput, isBashOutput } from './claude-bash.js';
+import { RECORDED_BANG_DELIVERY } from './delivery-rules.js';
+import { claudeLocalCommandEnds, claudeSlashPrompt, isClaudeSlashEcho } from './claude-slash.js';
+import type { LocateOpts, OpenTurn, TranscriptAdapter, TranscriptCompaction } from './types.js';
 
 export const INTERRUPTED_MARKER = /^\[Request interrupted by user(?: for tool use)?\]$/;
 
@@ -47,6 +52,13 @@ export const CLAUDE_SESSION_ID = RFC4122_UUID;
 const PEEK_BYTES = 64 * 1024;
 const MAX_CONTINUATION_HOPS = 20;
 
+// A peek's records, kept while the file stays as it was (same inode, size
+// and time): the poller peeks at every session's transcript every tick, and
+// reading and parsing 64 KB each time came to ~85 MB a minute on dev
+// (2026-12-13). The records are only read.
+const PEEKS_KEPT = 256;
+const peeked = new Map<string, { stamp: string; records: Record<string, unknown>[] }>();
+
 async function peek(filePath: string, from: 'head' | 'tail'): Promise<Record<string, unknown>[] | null> {
   let handle;
   try {
@@ -55,7 +67,11 @@ async function peek(filePath: string, from: 'head' | 'tail'): Promise<Record<str
     return null;
   }
   try {
-    const { size } = await handle.stat();
+    const { size, dev, ino, mtimeMs } = await handle.stat();
+    const key = `${from}:${filePath}`;
+    const stamp = `${dev}:${ino}:${size}:${mtimeMs}`;
+    const kept = peeked.get(key);
+    if (kept?.stamp === stamp) return kept.records;
     const length = Math.min(size, PEEK_BYTES);
     const buffer = Buffer.alloc(length);
     await handle.read(buffer, 0, length, from === 'head' ? 0 : size - length);
@@ -69,6 +85,9 @@ async function peek(filePath: string, from: 'head' | 'tail'): Promise<Record<str
         if (parsed && typeof parsed === 'object') records.push(parsed as Record<string, unknown>);
       } catch { /* partial or blank line */ }
     }
+    peeked.delete(key);
+    peeked.set(key, { stamp, records });
+    if (peeked.size > PEEKS_KEPT) peeked.delete(peeked.keys().next().value!);
     return records;
   } finally {
     await handle.close();
@@ -95,6 +114,62 @@ function queuedFollowUp(rec: Record<string, unknown>): Msg | null {
   const ts = typeof a.timestamp === 'string' ? a.timestamp : typeof rec.timestamp === 'string' ? rec.timestamp : null;
   return { role: 'user', text, ts, followUp: true };
 }
+
+// Messages the CLI holds but has not written as messages yet, oldest
+// first, with when each was queued. Claude Code (2.1.29x+, verified
+// 2.1.312) records its input queue as `queue-operation` records: `enqueue`
+// (with the text) when a message is sent while a reply is being written;
+// `dequeue` (no text, the oldest first) when the reply is over and it starts
+// the next turn with it, its user record written right after; `remove`
+// (with the text) when it takes it into the turn going on (reason
+// absorbed_mid_turn, a queued_command attachment written right after) or
+// lets it go (cleared on cancel, dropped by a hook). A message counts as
+// held from its enqueue until the record carrying its text is written, so
+// the gap between a dequeue and its user record isn't read as "gone". The
+// queue also carries the CLI's own wake-ups; their texts are never a send's.
+export function claudeQueuedPrompts(records: readonly unknown[]): { text: string; at: string | null }[] {
+  const queued: { text: string; at: string | null }[] = [];
+  const taken: { text: string; at: string | null }[] = [];
+  const takeOut = (list: { text: string }[], text: string) => {
+    const index = list.findIndex((entry) => entry.text.trim() === text.trim());
+    if (index >= 0) list.splice(index, 1);
+    return index >= 0;
+  };
+  for (const record of records) {
+    if (!record || typeof record !== 'object') continue;
+    const rec = record as Record<string, unknown>;
+    if (rec.isSidechain === true) continue;
+    if (rec.type === 'queue-operation') {
+      const text = typeof rec.content === 'string' ? unwrapPastedContent(rec.content) : null;
+      const at = typeof rec.timestamp === 'string' ? rec.timestamp : null;
+      if (rec.operation === 'enqueue' && text) queued.push({ text, at });
+      else if (rec.operation === 'dequeue') {
+        const next = queued.shift();
+        if (next) taken.push(next);
+      } else if (rec.operation === 'remove' && text) {
+        const index = queued.findIndex((entry) => entry.text === text);
+        const [entry] = index >= 0 ? queued.splice(index, 1) : [];
+        if (entry && rec.reason === 'absorbed_mid_turn') taken.push(entry);
+      }
+      continue;
+    }
+    // The record carrying a taken message's text: it is in now.
+    const written = rec.type === 'user' && rec.isMeta !== true
+      ? textFromContent((rec.message as Record<string, unknown> | undefined)?.content)
+      : rec.type === 'attachment' ? textFromContent((rec.attachment as Record<string, unknown> | undefined)?.prompt) : null;
+    if (written) {
+      // A queued `!` command is enqueued as what followed the `!`, and
+      // written as its `<bash-input>` record (claude-bash.ts).
+      const text = bashInput(written)?.trim() ?? unwrapPastedContent(written);
+      if (!takeOut(taken, text)) takeOut(queued, text);
+    }
+  }
+  return [...taken, ...queued];
+}
+
+// Asked every poll while a send is tracked: walked once per change (the
+// parse cache grows one array in place).
+const queuedMemo = new WeakMap<readonly unknown[], { length: number; queued: { text: string; at: string | null }[] }>();
 
 // A message as it was typed or pasted, from how Claude Code records it
 // (seen 2.1.278–2.1.300): a paste it folded into "[Pasted text #N +M
@@ -168,9 +243,12 @@ async function readClaudeMessages(sessionFilePath: string, withFollowUps: boolea
 // position (process/claude.ts reads the records around them).
 export function claudeMessagesFromRecords(records: readonly unknown[], withFollowUps: boolean, offset = 0): SourcedMsg[] {
   const messages: SourcedMsg[] = [];
+  const takenBack = cancelledPrompts(records, offset);
+  let lastBashCommandSrc = -1;
   for (let i = offset; i < records.length; i++) {
     const record = records[i];
     if (typeof record !== 'object' || record === null) continue;
+    if (takenBack.has(i)) continue;
     const rec = record as Record<string, unknown>;
     const typ = rec.type;
     if (withFollowUps && typ === 'attachment') {
@@ -208,9 +286,38 @@ export function claudeMessagesFromRecords(records: readonly unknown[], withFollo
       continue;
     }
     const raw = textFromContent(role === 'assistant' ? withNarration(content) : content);
+    const ts = typeof rec.timestamp === 'string' ? rec.timestamp : null;
+    // A slash command that prompts the model is the person's turn, as they
+    // typed it; one the CLI runs itself, and the echo /compact leaves, are
+    // not conversation (claude-slash.ts).
+    if (role === 'user' && raw) {
+      // A `!` command is the person's turn, as typed; its output is not
+      // something they said (claude-bash.ts).
+      const output = bashOutput(raw);
+      if (output) {
+        // Kept on the command it answers, the message just before it.
+        const command = messages.at(-1);
+        if (command && command.role === 'user' && command.src === lastBashCommandSrc && !command.shellOutput) command.shellOutput = output;
+        continue;
+      }
+      const command = bashCommandAsTyped(raw);
+      if (command) { messages.push({ role: 'user', text: command, ts, src: i }); lastBashCommandSrc = i; continue; }
+    }
+    if (role === 'user') {
+      const slash = claudeSlashPrompt(records, i);
+      if (slash) { messages.push({ role: 'user', text: slash, ts, src: i }); continue; }
+      if (isClaudeSlashEcho(records, i)) continue;
+    }
     const text = role === 'user' && raw ? asTyped(raw, rec, records, i) : raw;
     if (!text || isWrapper(text)) continue;
-    const ts = typeof rec.timestamp === 'string' ? rec.timestamp : null;
+    // Messages held in the CLI's queue behind a reply are written once it
+    // is over, one user record each (promptSource "queued"), all answered
+    // by one reply (2.1.312): the ones after the first join it as
+    // follow-ups rather than each replacing the one before, unanswered.
+    if (role === 'user' && rec.promptSource === 'queued' && messages.at(-1)?.role === 'user') {
+      messages.push({ role: 'user', text, ts, followUp: true, src: i });
+      continue;
+    }
     // Esc mid-reply makes the CLI append a user-role
     // "[Request interrupted by user]" entry right after whatever partial
     // text it had generated. Not something the human typed — read as the
@@ -226,8 +333,31 @@ export function claudeMessagesFromRecords(records: readonly unknown[], withFollo
   return dedupe(messages);
 }
 
+// Prompts the CLI took back (2.1.314, sync/cancelledSend.ts): an Esc before
+// any reply puts the text back into the input box and leaves only the
+// user record, and the next prompt is written as its sibling — the same
+// parentUuid — with no reply between the two. Never part of the
+// conversation the model sees; the record positions are returned.
+function cancelledPrompts(records: readonly unknown[], offset: number): Set<number> {
+  const taken = new Set<number>();
+  let open: { index: number; parent: unknown } | null = null;
+  for (let i = offset; i < records.length; i++) {
+    const rec = records[i] as Record<string, unknown> | null;
+    if (!rec || typeof rec !== 'object' || rec.isSidechain === true) continue;
+    if (rec.type === 'assistant' || isInterruptMarker(rec)) {
+      open = null;
+    } else if (isHumanPrompt(records, i)) {
+      if (open && rec.parentUuid !== undefined && rec.parentUuid === open.parent) taken.add(open.index);
+      open = { index: i, parent: rec.parentUuid };
+    }
+  }
+  return taken;
+}
+
 export const claudeAdapter: TranscriptAdapter = {
   name: 'claude',
+  // `!` commands recorded as `<bash-input>` (claude-bash.ts).
+  delivery: RECORDED_BANG_DELIVERY,
 
   // Claude Code encodes the cwd into the project directory name under
   // ~/.claude/projects/ using an undocumented scheme. Rather than
@@ -256,7 +386,16 @@ export const claudeAdapter: TranscriptAdapter = {
   // message" from this (a terminal-typed prompt, delivery), and a mid-turn
   // follow-up is neither. parseTurns and parseFollowUps add those.
   async parseMessages(sessionFilePath: string): Promise<Msg[]> {
-    return readClaudeMessages(sessionFilePath, false);
+    return (await readClaudeMessages(sessionFilePath, false)).filter((message) => !message.followUp);
+  },
+
+  async parseQueuedPrompts(sessionFilePath: string) {
+    const records = await readJsonlLines(sessionFilePath);
+    const known = queuedMemo.get(records);
+    if (known && known.length === records.length) return known.queued;
+    const queued = claudeQueuedPrompts(records);
+    queuedMemo.set(records, { length: records.length, queued });
+    return queued;
   },
 
   async parseFollowUps(sessionFilePath: string): Promise<Msg[]> {
@@ -274,6 +413,25 @@ export const claudeAdapter: TranscriptAdapter = {
       if (rec && typeof rec === 'object' && isCompactSummary(rec) && typeof rec.timestamp === 'string') times.push(rec.timestamp);
     }
     return times;
+  },
+
+  // Each compaction: its summary record (isCompactSummary), whose text is
+  // what the model goes on from.
+  async parseCompactions(sessionFilePath: string) {
+    const compactions: TranscriptCompaction[] = [];
+    for (const record of await readJsonlLines(sessionFilePath)) {
+      const rec = record as Record<string, unknown> | null;
+      if (!rec || typeof rec !== 'object' || !isCompactSummary(rec) || typeof rec.timestamp !== 'string') continue;
+      const message = rec.message as { content?: unknown } | undefined;
+      const summary = textFromContent(message?.content).trim();
+      compactions.push({ id: typeof rec.uuid === 'string' ? rec.uuid : `claude-${rec.timestamp}`, at: rec.timestamp, summary: summary || null });
+    }
+    return compactions;
+  },
+
+  // Each command it ran itself, at its output record (claude-slash.ts).
+  async parseLocalCommandEnds(sessionFilePath: string) {
+    return claudeLocalCommandEnds(await readJsonlLines(sessionFilePath));
   },
 
   // Every assistant message record carries a `stop_reason`: 'tool_use' when
@@ -379,10 +537,13 @@ export const claudeAdapter: TranscriptAdapter = {
     return records ? claudeLimitHit(records) : null;
   },
 
-  readPermissionModes: async (sessionFilePath: string) => claudePermissionModes(await readJsonlLines(sessionFilePath)),
+  // Asked of every session every tick: answered again only when the transcript changes.
+  readPermissionModes: (sessionFilePath: string) => readJsonlDerived(sessionFilePath, 'permission-modes', claudePermissionModes),
+  // The model of its latest reply (cli-model.ts); the same cached parse.
+  readModel: (sessionFilePath: string) => readJsonlDerived(sessionFilePath, 'model', claudeModel),
 
   listSubagents: listClaudeSubagents,
-  openTurnAtEnd: async (sessionFilePath: string) => claudeOpenTurnAtEnd(await readJsonlLines(sessionFilePath)),
+  openTurnAtEnd: (sessionFilePath: string) => readJsonlDerived(sessionFilePath, 'open-turn', claudeOpenTurnAtEnd),
   // A background agent's end is always written to the main transcript (its
   // task notification), so there is nothing further to check.
   openBackgroundSubagents: openClaudeSubagents,
@@ -409,15 +570,31 @@ export const claudeAdapter: TranscriptAdapter = {
   // Claude Code 2.1.296's prompt suggestion (providers/claude-suggestion.ts).
   readPaneSuggestion: readClaudeSuggestion,
 
+  // 2.1.312: also any permission the full reading finds (the plan-mode
+  // approval asks "Would you like to proceed?", not "Do you want to …").
   paneShowsPermissionPrompt(paneText: string) {
-    return /Do you want to [^\n]*\?/.test(paneText) && /^\s*(?:❯\s*)?1\.\s+Yes\b/m.test(paneText);
+    return (/Do you want to [^\n]*\?/.test(paneText) && /^\s*(?:❯\s*)?1\.\s+Yes\b/m.test(paneText))
+      || readClaudeInteraction(paneText)?.screen.kind === 'permission';
+  },
+
+  // A menu waiting on a choice that no reading knows (a screen a new version
+  // adds): not busy, not at the input box, and a row under the cursor near
+  // the end (claude-interaction.ts claudePaneEndsWithUnknownMenu). Verified
+  // against 2.1.312 captures: none of its idle, busy or known prompt screens
+  // reads as one; its folder-trust screen and a renamed permission do.
+  paneShowsUnrecognizedPrompt(paneText: string) {
+    if (this.paneShowsBusy?.(paneText) || this.paneShowsIdle?.(paneText)) return false;
+    return claudePaneEndsWithUnknownMenu(paneText);
   },
 
   // Same verification: the footer reads "esc to interrupt" whenever the CLI
   // is generating, thinking or running a tool, and "? for shortcuts" when
-  // idle at the prompt.
+  // idle at the prompt. Claude Code 2.1.310 (real panes, a tool running for
+  // minutes and the model thinking) no longer prints "esc to interrupt";
+  // what shows it working is the spinner line just above the input box
+  // (claudeSpinnerAboveInputBox).
   paneShowsBusy(paneText: string) {
-    return /esc to interrupt/i.test(paneText);
+    return claudePaneShowsBusy(paneText);
   },
 
   // Verified against Claude Code 2.1.281 by capturing real panes (manual
@@ -432,13 +609,31 @@ export const claudeAdapter: TranscriptAdapter = {
   // on screen while busy, hence the explicit busy/prompt exclusions.
   paneShowsIdle(paneText: string) {
     if (this.paneShowsBusy?.(paneText) || this.paneShowsPermissionPrompt?.(paneText)) return false;
-    const lines = paneText.split('\n');
-    // A session with a name (`-n`, which the app passes) carries it at the
-    // right end of the box's top rule: "────── my-session ─".
-    const isRule = (line: string | undefined) => line !== undefined && /^─{20,}(?: .+ ─+)?\s*$/.test(line);
-    return lines.some((line, i) => /^❯(?:\s|$)/.test(line) && isRule(lines[i - 1]) && lines.slice(i + 1).some(isRule));
+    return claudeInputBoxShown(paneText);
   },
 };
+
+/** Whether Claude Code shows itself working (ClaudeAdapter.paneShowsBusy). */
+export function claudePaneShowsBusy(paneText: string): boolean {
+  return /esc to interrupt/i.test(paneText) || claudeSpinnerAboveInputBox(paneText);
+}
+
+// Claude Code's working spinner (2.1.310): at the start of a line, one of
+// its glyphs, a word ending in "…" ("Doing…", "Zesting…"), then nothing or
+// the elapsed time in brackets "(1m 4s · ↓ 937 tokens · thinking)". Once
+// the turn is over the line turns into "✻ Worked for 3s · done …" (no
+// "…"), and "✻ Waiting for 2 background agents to finish" is a turn that
+// is over too. Only the few lines just above the input box are looked at
+// (the spinner and a tip under it), so a reply quoting one doesn't count.
+const SPINNER_LINE = /^[·✢✳✶✻✽*] \S[^\n]*…(?: \(\d[^\n]*\))?\s*$/;
+const SPINNER_LOOKBACK_LINES = 4;
+
+function claudeSpinnerAboveInputBox(paneText: string): boolean {
+  const lines = paneText.split('\n');
+  const top = claudeInputBoxTopMaybeCut(lines);
+  const above = (top >= 0 ? lines.slice(0, top) : lines).filter((line) => line.trim() !== '').slice(-SPINNER_LOOKBACK_LINES);
+  return above.some((line) => SPINNER_LINE.test(line));
+}
 
 // Claude Code closes every turn it finishes with a `system` record of
 // subtype `turn_duration` (2.1.294–2.1.296, real transcripts: every
@@ -468,7 +663,7 @@ export function claudeOpenTurnAtEnd(records: readonly unknown[]): OpenTurn | nul
     if (isWakeUp(rec)) {
       sawTurn = true;
       opener = { openedBy: 'cli', at: null };
-    } else if (isHumanPrompt(rec)) {
+    } else if (isHumanPrompt(records, i)) {
       opener = { openedBy: 'user', at: typeof rec.timestamp === 'string' ? rec.timestamp : null };
     } else if (rec.type === 'assistant') {
       sawTurn = true;
@@ -489,12 +684,15 @@ const openTurnMemo = new WeakMap<readonly unknown[], { length: number; open: Ope
 
 // A message a person sent: what claudeMessagesFromRecords reads as the
 // user's, short of a mid-turn follow-up.
-function isHumanPrompt(rec: Record<string, unknown>): boolean {
+function isHumanPrompt(records: readonly unknown[], index: number): boolean {
+  const rec = records[index] as Record<string, unknown>;
   if (rec.type !== 'user' || rec.isMeta === true || isHarnessInjected(rec) || isCompactSummary(rec)) return false;
   const content = (rec.message as Record<string, unknown> | null | undefined)?.content;
   if (Array.isArray(content) && content.some((b) => !!b && typeof b === 'object' && (b as Record<string, unknown>).type === 'tool_result')) return false;
   const text = textFromContent(content);
-  return !!text && !isWrapper(text) && !INTERRUPTED_MARKER.test(text.trim());
+  if (!text || INTERRUPTED_MARKER.test(text.trim()) || isBashOutput(text)) return false;
+  if (isWrapper(text)) return claudeSlashPrompt(records, index) !== null;
+  return !isClaudeSlashEcho(records, index);
 }
 
 function isInterruptMarker(rec: Record<string, unknown>): boolean {

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 // @ts-expect-error a plain .mjs script, no declarations
-import { checkI18n } from '../scripts/check-i18n.mjs';
+import { checkI18n, wordingProblems } from '../scripts/check-i18n.mjs';
 import { localeFromAcceptLanguage, localeFromEnv, prompt, t, tIn } from '../src/i18n/index.js';
 
 const API = fileURLToPath(new URL('../', import.meta.url));
@@ -37,6 +37,64 @@ describe('the API\'s text files (scripts/check-i18n.mjs)', () => {
       'Unused key: demo.a.two',
       'Unused key: brief.a.one',
     ]));
+  });
+
+  it('lets a module list its own Chinese to keep beside its text, so the core\'s list never names a module', () => {
+    dir = mkdtempSync(path.join(tmpdir(), 'api-check-i18n-'));
+    write('modules/tasks/core/match.ts', "const OLD = /舊的說法/;\nconst s = '中文';\n");
+    write('modules/tasks/i18n/allowed-cjk.json', JSON.stringify([
+      { file: 'core/match.ts', match: 'const OLD = ', reason: 'matches what older hosts wrote' },
+      { file: 'core/match.ts', match: 'const GONE = ', reason: 'left behind' },
+    ]));
+    const problems = checkI18n(dir);
+    expect(problems).toEqual(expect.arrayContaining([
+      expect.stringMatching(/^modules\/tasks\/core\/match\.ts:2: Chinese in code/),
+      'modules/tasks/i18n/allowed-cjk.json entry for modules/tasks/core/match.ts matches nothing; remove it',
+    ]));
+    expect(problems.join('\n')).not.toContain('match.ts:1:');
+  });
+
+  it('holds interface text to terminology.md\'s wording rules, the CLI\'s tmux aside', () => {
+    const problems = (zh: Record<string, string>, en: Record<string, string> = {}) => wordingProblems({ 'zh-TW': zh, 'en-US': en }, []);
+    expect(problems({ 'session.a.one': '請檢查 tmux', 'session.a.two': '沒辦法連到 port {port}' }, { 'session.a.one': 'Please log in...' })).toEqual([
+      'Wording (docs/reference/terminology.md): session.a.two uses 沒辦法; use 無法',
+      'Wording (docs/reference/terminology.md): session.a.two uses port; use 連接埠',
+      'Wording (docs/reference/terminology.md): session.a.one uses 檢查 tmux; use 請到終端機確認',
+      'Wording (docs/reference/terminology.md): session.a.one uses please; use the imperative',
+      'Wording (docs/reference/terminology.md): session.a.one uses log in／log out; use sign in／sign out',
+      'Wording (docs/reference/terminology.md): session.a.one uses ...; use …',
+    ]);
+    expect(problems({ 'cli.a.one': '請檢查 tmux', 'cli.a.two': '用 --ssh-port 指定連接埠 {port}' }, { 'cli.a.one': 'Remote Login' })).toEqual([]);
+  });
+
+  it('holds the host, the session and connect as the one taught command, in the CLI\'s output too', () => {
+    const problems = (zh: Record<string, string>, en: Record<string, string> = {}) => wordingProblems({ 'zh-TW': zh, 'en-US': en }, []);
+    expect(problems({ 'cli.a.one': '手機無法連到你的電腦', 'cli.a.two': '過期了就再執行一次 hestia pair', 'cli.a.three': '另一個 hestia ssh-authorize 正在寫入' }, { 'cli.a.one': 'this machine\'s sshd' })).toEqual([
+      'Wording (docs/reference/terminology.md): cli.a.one uses 電腦／機器; use 主機',
+      'Wording (docs/reference/terminology.md): cli.a.one uses computer／machine; use host',
+      'Wording (docs/reference/terminology.md): cli.a.two uses hestia pair／ssh-authorize; use {command} connect',
+      'Wording (docs/reference/terminology.md): cli.a.three uses hestia pair／ssh-authorize; use {command} connect',
+    ]);
+    expect(problems({ 'cli.a.one': '請重新啟動後端' }, { 'cli.a.one': 'Restart the backend' })).toEqual([
+      'Wording (docs/reference/terminology.md): cli.a.one uses 後端／伺服器錯誤; use 主機上的 Hestia／主機',
+      'Wording (docs/reference/terminology.md): cli.a.one uses backend／on the server; use Hestia on the host／the host',
+    ]);
+    expect(problems({ 'cli.a.one': '要連線就再執行一次 {command} connect。', 'cli.a.two': '這台主機' }, { 'cli.a.one': 'Run {command} connect --public-key' })).toEqual([]);
+  });
+
+  it('checks the install scripts\' text for the command, tailnet and this-device rules only', () => {
+    dir = mkdtempSync(path.join(tmpdir(), 'api-check-i18n-'));
+    write('scripts/i18n/locales/zh-TW/install.json', '{\n  "install.a.one": "之後執行 hestia pair",\n  "install.a.two": "這台機器",\n  "install.a.three": "開放給你的 tailnet",\n  "install.a.four": "在這台 Mac 上執行"\n}\n');
+    write('scripts/i18n/locales/en-US/install.json', '{\n  "install.a.one": "Later, run hestia pair",\n  "install.a.two": "This machine",\n  "install.a.three": "Open to your tailnet",\n  "install.a.four": "Run it on this Mac"\n}\n');
+    const wording = checkI18n(dir).filter((problem: string) => problem.startsWith('Wording'));
+    expect(wording.sort()).toEqual([
+      'Wording (docs/reference/terminology.md): install.a.four uses this Mac; use this computer',
+      'Wording (docs/reference/terminology.md): install.a.four uses 這台 Mac; use 這台電腦',
+      'Wording (docs/reference/terminology.md): install.a.one uses hestia pair／ssh-authorize; use {command} connect',
+      'Wording (docs/reference/terminology.md): install.a.one uses hestia pair／ssh-authorize; use {command} connect',
+      'Wording (docs/reference/terminology.md): install.a.three uses tailnet; use Tailscale',
+      'Wording (docs/reference/terminology.md): install.a.three uses tailnet; use Tailscale',
+    ]);
   });
 
   it('checks an optional module\'s own text on its own keys, its tests aside', () => {
@@ -98,9 +156,9 @@ describe('the API\'s languages', () => {
   });
 
   it('words interface text in either language and prompts only in Chinese', () => {
-    expect(tIn('en-US', 'push.session.replied', { cli: 'Codex' })).toBe('Codex finished replying');
-    expect(tIn('zh-TW', 'push.session.replied', { cli: 'Codex' })).toBe('Codex 回覆完成');
-    expect(t('push.session.replied', { cli: 'Codex' })).toBe('Codex 回覆完成');
-    expect(prompt('handoff.brief.heading')).toBe('# 交接（系統整理）');
+    expect(tIn('en-US', 'push.session.replied', { cli: 'Codex' })).toBe('Codex is done');
+    expect(tIn('zh-TW', 'push.session.replied', { cli: 'Codex' })).toBe('Codex 做完了');
+    expect(t('push.session.replied', { cli: 'Codex' })).toBe('Codex 做完了');
+    expect(prompt('upstream.locations.heading')).toBe('## 上游對話紀錄在哪裡');
   });
 });

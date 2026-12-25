@@ -1,0 +1,174 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+    <channel>
+        <title>Security Bulletins on Tailscale</title>
+        <link>https://tailscale.com/security-bulletins/</link>
+        <description>Recent security bulletins from Tailscale</description>
+        <lastBuildDate>Wed, 28 Oct 2026 06:38:53 GMT</lastBuildDate>
+        <docs>https://validator.w3.org/feed/docs/rss2.html</docs>
+        <generator>tailscale.com</generator>
+        <language>en-US</language>
+        <copyright>© 2026 Tailscale Inc. All rights reserved.</copyright>
+        <atom:link href="https://tailscale.com/security-bulletins/index.xml" rel="self" type="application/rss+xml"/>
+        <item>
+            <title>TS-2026-017</title>
+            <link>https://tailscale.com/security-bulletins/#ts-2026-017</link>
+            <guid>https://tailscale.com/security-bulletins/#ts-2026-017</guid>
+            <pubDate>Mon, 26 Oct 2026 00:00:00 GMT</pubDate>
+            <description>&lt;p&gt;&lt;strong&gt;&lt;em&gt;Description&lt;/em&gt;&lt;/strong&gt;: HTTP/2 shared serve context could send the wrong &lt;code&gt;Tailscale-App-Capabilities&lt;/code&gt; values across mounts.&lt;/p&gt;
+&lt;h4&gt;What happened?&lt;/h4&gt;
+&lt;p&gt;&lt;a href=&quot;/docs/features/tailscale-serve&quot;&gt;Tailscale Serve&lt;/a&gt; can proxy requests to local backends allowing private services to be shared on your tailnet. When enabled with TLS, the server advertises HTTP/2 and all streams on one connection shared a single &lt;code&gt;serveHTTPContext&lt;/code&gt;. A race condition occurred because the handler wrote &lt;code&gt;AppCapabilities&lt;/code&gt; per request while the reverse proxy read them in a shared hook. Concurrent streams on the same connection could race on this field, causing capabilities from one mount to bleed into requests for another mount.&lt;/p&gt;
+&lt;p&gt;Tailscale now derives request capabilities from a per-request context rather than sharing state across all streams on an HTTP/2 connection.&lt;/p&gt;
+&lt;p&gt;This vulnerability is fixed in Tailscale version 1.104.4 or newer.&lt;/p&gt;
+&lt;h4&gt;What was the impact?&lt;/h4&gt;
+&lt;p&gt;Applications that inspect a request&#039;s &lt;code&gt;Tailscale-App-Capabilities&lt;/code&gt; to authorize a peer might have made incorrect decisions based on capability headers intended for another application. A peer holding a capability for one mount could potentially receive privileged responses from a different mount they are not authorized to access.&lt;/p&gt;
+&lt;h4&gt;Who was affected?&lt;/h4&gt;
+&lt;p&gt;This affects nodes with serve TLS enabled and at least two mounts with different capability requirements on the same node. The issue requires concurrent streams multiplexed on a single connection.&lt;/p&gt;
+&lt;h4&gt;What do I need to do?&lt;/h4&gt;
+&lt;p&gt;If you use Tailscale Serve with TLS enabled, upgrade to Tailscale version 1.104.4 or newer.&lt;/p&gt;
+</description>
+        </item>
+<item>
+            <title>TS-2026-016</title>
+            <link>https://tailscale.com/security-bulletins/#ts-2026-016</link>
+            <guid>https://tailscale.com/security-bulletins/#ts-2026-016</guid>
+            <pubDate>Mon, 26 Oct 2026 00:00:00 GMT</pubDate>
+            <description>&lt;p&gt;&lt;strong&gt;&lt;em&gt;Description&lt;/em&gt;&lt;/strong&gt;: &lt;code&gt;tailscale serve&lt;/code&gt; Unix backends could reach privileged sockets, including the &lt;code&gt;tailscaled&lt;/code&gt; local API socket.&lt;/p&gt;
+&lt;h4&gt;What happened?&lt;/h4&gt;
+&lt;p&gt;&lt;a href=&quot;/docs/features/tailscale-serve&quot;&gt;Tailscale Serve&lt;/a&gt; can proxy incoming connections to local backends, including Unix domain sockets, making them accessible over your tailnet. Two weaknesses existed in how &lt;code&gt;tailscale serve&lt;/code&gt; handled Unix backend targets. First, TCP forwards to Unix sockets lacked a guard and dialed the target as root. This allowed raw bytes to be passed directly into the local API socket using the daemon&#039;s own user permissions. Second, the symlink guard for HTTP proxies only ran during configuration reload rather than per dial. A user could replace a benign backend path with a symlink after configuration to defeat this guard.&lt;/p&gt;
+&lt;p&gt;Tailscale now restricts TCP forwards to the tailscaled socket and revalidates backend targets during each dial.&lt;/p&gt;
+&lt;p&gt;This vulnerability is fixed in Tailscale version 1.104.4 or newer.&lt;/p&gt;
+&lt;h4&gt;What was the impact?&lt;/h4&gt;
+&lt;p&gt;The first issue allowed full node takeover by providing remote access to the local API. The second issue allowed root-context dials of arbitrary root-only Unix sockets.&lt;/p&gt;
+&lt;h4&gt;Who was affected?&lt;/h4&gt;
+&lt;p&gt;This affects nodes where a local operator has the ability to write serve configurations or where local users have write access to configured backend paths.&lt;/p&gt;
+&lt;h4&gt;What do I need to do?&lt;/h4&gt;
+&lt;p&gt;If you use Tailscale Serve with Unix socket backends, upgrade to Tailscale version 1.104.4 or newer.&lt;/p&gt;
+</description>
+        </item>
+<item>
+            <title>TS-2026-014</title>
+            <link>https://tailscale.com/security-bulletins/#ts-2026-014</link>
+            <guid>https://tailscale.com/security-bulletins/#ts-2026-014</guid>
+            <pubDate>Mon, 26 Oct 2026 00:00:00 GMT</pubDate>
+            <description>&lt;p&gt;&lt;strong&gt;&lt;em&gt;Description&lt;/em&gt;&lt;/strong&gt;: Tailscale SSH Unix socket forwarding could grant peers access to root-only sockets.&lt;/p&gt;
+&lt;h4&gt;What happened?&lt;/h4&gt;
+&lt;p&gt;&lt;a href=&quot;/docs/features/tailscale-ssh&quot;&gt;Tailscale SSH&lt;/a&gt; allows the forwarding of TCP and Unix sockets between a client and a host. The SSH server in the root-privileged &lt;code&gt;tailscaled&lt;/code&gt; process validated Unix socket paths lexically but would perform the operations as root. This created three vulnerabilities. First, it allowed privileged dials via local forwarding (&lt;code&gt;ssh -L&lt;/code&gt;). Second, it allowed socket replacement via remote forwarding (&lt;code&gt;ssh -R&lt;/code&gt;) by unlinking root-owned sockets. Third, a race condition defeated the path allowlist because the kernel re-resolves paths after the initial check.&lt;/p&gt;
+&lt;p&gt;These issues combined to remove the path allowlist as a security boundary. This gave authenticated peers with authorized forwarding access a route to root-only Unix sockets on the node.&lt;/p&gt;
+&lt;p&gt;Tailscale now performs Unix socket forwarding on behalf of the authenticated user rather than as root.&lt;/p&gt;
+&lt;p&gt;This vulnerability is fixed in Tailscale version 1.104.4 or newer.&lt;/p&gt;
+&lt;h4&gt;What was the impact?&lt;/h4&gt;
+&lt;p&gt;An attacker could reach root-only sockets such as the Docker socket or the &lt;code&gt;tailscaled&lt;/code&gt; local API.&lt;/p&gt;
+&lt;h4&gt;Who was affected?&lt;/h4&gt;
+&lt;p&gt;This issue affects users with Tailscale SSH enabled who also allow local or remote forwarding in their access policies.&lt;/p&gt;
+&lt;h4&gt;What do I need to do?&lt;/h4&gt;
+&lt;p&gt;If you use Tailscale SSH with local or remote forwarding, upgrade to Tailscale version 1.104.4 or newer.&lt;/p&gt;
+&lt;p&gt;As a mitigation, you can disable SSH forwarding by setting &lt;code&gt;TS_SSH_DISABLE_FORWARDING=1&lt;/code&gt; in the &lt;code&gt;tailscaled&lt;/code&gt; service environment and restarting the service. This disables forwarding without disabling all of Tailscale SSH.&lt;/p&gt;
+</description>
+        </item>
+<item>
+            <title>TS-2026-015</title>
+            <link>https://tailscale.com/security-bulletins/#ts-2026-015</link>
+            <guid>https://tailscale.com/security-bulletins/#ts-2026-015</guid>
+            <pubDate>Mon, 26 Oct 2026 00:00:00 GMT</pubDate>
+            <description>&lt;p&gt;&lt;strong&gt;&lt;em&gt;Description&lt;/em&gt;&lt;/strong&gt;: Memory exhaustion in Tailscale SSH session handling could lead to denial of service.&lt;/p&gt;
+&lt;h4&gt;What happened?&lt;/h4&gt;
+&lt;p&gt;&lt;a href=&quot;/docs/features/tailscale-ssh&quot;&gt;Tailscale SSH&lt;/a&gt; provides a secure shell server integrated into &lt;code&gt;tailscaled&lt;/code&gt;. An issue in the embedded SSH server&#039;s session handling allowed authenticated peers to cause unbounded memory growth in the &lt;code&gt;tailscaled&lt;/code&gt; process. This occurred through continuous window-change messages and environment variable appends within a session. These allocations persisted even after the peer disconnected.&lt;/p&gt;
+&lt;p&gt;Tailscale now bounds the memory used for session handling and releases it when the peer disconnects.&lt;/p&gt;
+&lt;p&gt;This vulnerability is fixed in Tailscale version 1.104.4 or newer.&lt;/p&gt;
+&lt;h4&gt;What was the impact?&lt;/h4&gt;
+&lt;p&gt;An attacker could exhaust available memory on the host, leading to an out-of-memory (OOM) kill of the &lt;code&gt;tailscaled&lt;/code&gt; process. Because &lt;code&gt;tailscaled&lt;/code&gt; is central to all node networking state, such a crash disrupts every Tailscale connection on the node.&lt;/p&gt;
+&lt;h4&gt;Who was affected?&lt;/h4&gt;
+&lt;p&gt;This issue affects nodes running the Tailscale SSH server. An authenticated SSH session permitted by policy is required to trigger the condition.&lt;/p&gt;
+&lt;h4&gt;What do I need to do?&lt;/h4&gt;
+&lt;p&gt;If you use Tailscale SSH, upgrade to Tailscale version 1.104.4 or newer.&lt;/p&gt;
+</description>
+        </item>
+<item>
+            <title>TS-2026-013</title>
+            <link>https://tailscale.com/security-bulletins/#ts-2026-013</link>
+            <guid>https://tailscale.com/security-bulletins/#ts-2026-013</guid>
+            <pubDate>Wed, 21 Oct 2026 00:00:00 GMT</pubDate>
+            <description>&lt;p&gt;&lt;strong&gt;&lt;em&gt;Description&lt;/em&gt;&lt;/strong&gt;: Leaked private keys for eMudhra TLS intermediate certificates&lt;/p&gt;
+&lt;h4&gt;What happened?&lt;/h4&gt;
+&lt;p&gt;To validate TLS connections, the Tailscale client and Tailscale servers rely on the host operating system&#039;s root certificate store (for example, &lt;code&gt;ca-certificates&lt;/code&gt; on Linux).
+Our control plane certificates are signed by Let&#039;s Encrypt, so the Tailscale client also embeds Let&#039;s Encrypt CA certificates, in case they&#039;re absent from your system&#039;s certificate store.
+Tailscale accepts any TLS connection which is signed by a certificate trusted by the system certificate store.&lt;/p&gt;
+&lt;p&gt;Eight TLS intermediate certificates owned by eMudhra Limited have been compromised.
+This would allow an attacker to create new certificates for websites they do not control, and these certificates would be trusted by any device that trusts the compromised certificates.
+Users connecting to the malicious website would receive no warning about incorrect certificates.&lt;/p&gt;
+&lt;p&gt;Tailscale v1.104.2 or later includes Go 1.27.3, which explicitly distrusts the compromised certificates, even if they are still included in your system certificate store.&lt;/p&gt;
+&lt;p&gt;Tailscale&#039;s internal services have been updated to distrust the compromised certificates, by updating to Go 1.27.3 and updating the host certificate stores.&lt;/p&gt;
+&lt;h4&gt;What was the impact?&lt;/h4&gt;
+&lt;p&gt;An attacker could create TLS certificate for domains they did not own.
+Devices would accept these TLS certificates as valid and connect to the attacker-controlled website.&lt;/p&gt;
+&lt;h4&gt;Who was affected?&lt;/h4&gt;
+&lt;p&gt;This issue affects any device running on an operating system where the compromised eMudhra intermediate root certificates remain in the system certificate store.&lt;/p&gt;
+&lt;p&gt;Standard Tailscale mesh traffic between nodes (WireGuard end-to-end encryption using Tailscale node keys) is not affected, as node-to-node data plane traffic does not rely on public Web PKI or system certificate stores.&lt;/p&gt;
+&lt;h4&gt;What do I need to do?&lt;/h4&gt;
+&lt;p&gt;Update to Tailscale v1.104.2 or later.&lt;/p&gt;
+</description>
+        </item>
+<item>
+            <title>TS-2026-012</title>
+            <link>https://tailscale.com/security-bulletins/#ts-2026-012</link>
+            <guid>https://tailscale.com/security-bulletins/#ts-2026-012</guid>
+            <pubDate>Tue, 13 Oct 2026 00:00:00 GMT</pubDate>
+            <description>&lt;p&gt;&lt;strong&gt;&lt;em&gt;Description&lt;/em&gt;&lt;/strong&gt;: A bug in &lt;code&gt;libtailscale&lt;/code&gt;&#039;s use of the &lt;code&gt;SCM_RIGHTS&lt;/code&gt; file-descriptor passing API could attribute the wrong file descriptor to a connection, causing &lt;code&gt;tailscale_getremoteaddr&lt;/code&gt; to return the wrong peer address.&lt;/p&gt;
+&lt;h4&gt;What happened?&lt;/h4&gt;
+&lt;p&gt;&lt;a href=&quot;https://github.com/tailscale/libtailscale&quot;&gt;libtailscale&lt;/a&gt; embeds a full Tailscale node in applications written in other languages, exposing a C API that is wrapped by bindings such as TailscaleKit (Swift), the &lt;code&gt;tailscale&lt;/code&gt; Ruby gem, and the &lt;code&gt;tailscale&lt;/code&gt; Python package. Accepted connections are delivered to the application as file descriptors passed over a socketpair via the &lt;a href=&quot;https://man7.org/linux/man-pages/man7/unix.7.html&quot;&gt;SCM_RIGHTS&lt;/a&gt; API, each accompanied by its remote address.&lt;/p&gt;
+&lt;p&gt;The listener&#039;s address table was keyed by the sender-side descriptor number, but lookups used the receiver-side descriptor number that recvmsg installs. The sender&#039;s number is closed immediately after the descriptor is sent and differs from the number the receiver holds. This worked by coincidence when descriptor allocation was predictable. However, under load, one connection&#039;s address could be attributed to another connection&#039;s descriptor, so &lt;code&gt;tailscale_getremoteaddr&lt;/code&gt; returned the remote address of a different connection than the one asked about. In the connection copy path, the same confusion could act on a reused descriptor number, shutting down reads or writes on an unrelated descriptor in the embedding application.&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;libtailscale&lt;/code&gt; now sends each accepted connection&#039;s remote address as sendmsg data alongside the descriptor rights (one fixed-size record per connection, read exactly once per accept) and records it under the descriptor number the receiver actually holds. A descriptor number is never acted on after its file has been closed.&lt;/p&gt;
+&lt;p&gt;This vulnerability is fixed in libtailscale version 0.2.0 or newer.&lt;/p&gt;
+&lt;h4&gt;What was the impact?&lt;/h4&gt;
+&lt;p&gt;&lt;code&gt;tailscale_getremoteaddr&lt;/code&gt; could return the remote address of a different connection than the one asked about. An unrelated file descriptor in the embedding application could be shut down for reads or writes, disrupting the application.&lt;/p&gt;
+&lt;h4&gt;Who was affected?&lt;/h4&gt;
+&lt;p&gt;Applications that embed Tailscale using &lt;code&gt;libtailscale&lt;/code&gt; or its bindings (TailscaleKit, the &lt;code&gt;tailscale&lt;/code&gt; Ruby gem, the &lt;code&gt;tailscale&lt;/code&gt; Python package) and use the listener API or open connections through the library, built from libtailscale revisions prior to version 0.2.0. The standard Tailscale client and &lt;code&gt;tailscaled&lt;/code&gt;-based deployments are not affected.&lt;/p&gt;
+&lt;h4&gt;What do I need to do?&lt;/h4&gt;
+&lt;p&gt;If you embed Tailscale via &lt;code&gt;libtailscale&lt;/code&gt;, update to version 0.2.0 of the Ruby gem, Python package, or source distribution, or rebuild TailscaleKit from current &lt;code&gt;libtailscale&lt;/code&gt; source. If your application made access or accounting decisions based on the address returned by &lt;code&gt;tailscale_getremoteaddr&lt;/code&gt;, review those decisions and logs for the period it ran an affected build.&lt;/p&gt;
+&lt;h4&gt;Credits&lt;/h4&gt;
+&lt;p&gt;We would like to thank Barnabas Ratki of Douro Labs for reporting this issue.&lt;/p&gt;
+</description>
+        </item>
+<item>
+            <title>TS-2026-011</title>
+            <link>https://tailscale.com/security-bulletins/#ts-2026-011</link>
+            <guid>https://tailscale.com/security-bulletins/#ts-2026-011</guid>
+            <pubDate>Tue, 18 Aug 2026 00:00:00 GMT</pubDate>
+            <description>&lt;p&gt;&lt;strong&gt;&lt;em&gt;Description&lt;/em&gt;&lt;/strong&gt;: Insufficient validation of 4via6 subnet router destinations permitted access to host-scoped addresses, including cloud metadata and loopback services.&lt;/p&gt;
+&lt;h4&gt;What happened?&lt;/h4&gt;
+&lt;p&gt;&lt;a href=&quot;/docs/features/subnet-routers/4via6-subnets&quot;&gt;4via6 subnet routers&lt;/a&gt; embed an IPv4 address within an IPv6 address. When a peer sends traffic to such an address, the router unmaps the embedded IPv4 address and forwards the traffic to it.&lt;/p&gt;
+&lt;p&gt;Previously, this forwarding path did not check the class of the embedded IPv4 address. A peer with ACL access to an advertised 4via6 site could therefore reach host-scoped addresses as seen from the router, including its cloud metadata service and services bound to loopback. Tailscale&#039;s packet filter already drops link-local destinations, but for 4via6 traffic it only sees the outer IPv6 address, so that check previously did not run against the embedded IPv4 destination.&lt;/p&gt;
+&lt;p&gt;Tailscale now refuses host-scoped IPv4 destinations (loopback, link-local, multicast and broadcast) at every point that acts on an unmapped 4via6 address.&lt;/p&gt;
+&lt;p&gt;This vulnerability is fixed in Tailscale version 1.102.3 or newer.&lt;/p&gt;
+&lt;h4&gt;What was the impact?&lt;/h4&gt;
+&lt;p&gt;A peer with ACL access to an advertised 4via6 route could reach host-scoped addresses from the router&#039;s network namespace. On cloud-hosted routers, this included the cloud metadata service, allowing the peer to obtain the router&#039;s instance credentials. On any router, services bound to loopback became reachable, bypassing the host firewall.&lt;/p&gt;
+&lt;h4&gt;Who was affected?&lt;/h4&gt;
+&lt;p&gt;Tailnets using 4via6 subnet routing where a subnet router advertises a site prefix and a peer has ACL access to it.&lt;/p&gt;
+&lt;h4&gt;What do I need to do?&lt;/h4&gt;
+&lt;p&gt;If you use 4via6 subnet routing, upgrade your subnet routers to Tailscale version 1.102.3 or newer.&lt;/p&gt;
+&lt;h4&gt;Credits&lt;/h4&gt;
+&lt;p&gt;We would like to thank the Anthropic infrastructure security team for reporting this issue.&lt;/p&gt;
+</description>
+        </item>
+<item>
+            <title>TS-2026-003</title>
+            <link>https://tailscale.com/security-bulletins/#ts-2026-003</link>
+            <guid>https://tailscale.com/security-bulletins/#ts-2026-003</guid>
+            <pubDate>Fri, 29 May 2026 00:00:00 GMT</pubDate>
+            <description>&lt;p&gt;&lt;strong&gt;&lt;em&gt;Description&lt;/em&gt;&lt;/strong&gt;: OAuth access tokens recorded in tailnet audit logs.&lt;/p&gt;
+&lt;h4&gt;What happened?&lt;/h4&gt;
+&lt;p&gt;The Tailscale coordination server emits an &lt;a href=&quot;/docs/features/logging/audit-logging&quot;&gt;audit log&lt;/a&gt; recording all changes to a tailnet&#039;s configuration including the creation and management of access credentials.&lt;/p&gt;
+&lt;p&gt;A bug in the Tailscale coordination server caused it to record the complete &lt;a href=&quot;/docs/features/oauth-clients&quot;&gt;OAuth client access tokens&lt;/a&gt; within the audit log entries that describe their creation. This made the OAuth access tokens accessible to other tailnet actors who had access to the logs.&lt;/p&gt;
+&lt;h4&gt;What was the impact?&lt;/h4&gt;
+&lt;p&gt;A tailnet admin with access to audit logs would have been able to retrieve OAuth access tokens from the logs and use them to make authorized requests to the Tailscale API within the token&#039;s one hour validity window.&lt;/p&gt;
+&lt;h4&gt;Who was affected?&lt;/h4&gt;
+&lt;p&gt;All tailnets that used OAuth Clients to create access tokens from March 1st, 2026 to May 29th, 2026 are impacted.&lt;/p&gt;
+&lt;h4&gt;What do I need to do?&lt;/h4&gt;
+&lt;p&gt;There is no action necessary on the part of customers. New access tokens are now recorded in a redacted form in the audit log. Access tokens are created with a maximum valid lifetime of one hour so all historical tokens have already expired.&lt;/p&gt;
+&lt;h4&gt;Credits&lt;/h4&gt;
+&lt;p&gt;We would like to thank Conor Power (Snapchat) for reporting this issue.&lt;/p&gt;
+</description>
+        </item>
+    </channel>
+</rss>

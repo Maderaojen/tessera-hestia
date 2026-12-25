@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 // hestia — the app's command for this machine's terminal.
 //
-//   hestia open [dir] [--claude|--codex|--gemini|--agy] [--project NAME] [--no-attach]
-//   hestia pair [--url BACKEND_URL] [--link web|app|both] [--no-wait]
-//   hestia delegate (start|stop|done|review|status) …   (see delegate.ts)
-//   hestia conversation show …                           (see conversation.ts)
+//   hestia open [dir] [--claude|--codex|--agy] [--project NAME] [--no-attach]
+//   hestia connect [--url URL] [--no-ssh | --no-url] …   (see connect.ts: pair and ssh-authorize in one QR code)
+//   hestia web [--no-open]                                (see web.ts: this host's Hestia in this machine's browser)
+//   hestia agent (find|new|tell|read|status|review|stop|done) …   (see agent.ts: an agent directing another)
+//   hestia delegate …, session …, conversation show …   (the old names of agent's, see help.ts)
+//   hestia folder-access [--no-wait]                      (see folderAccess.ts: macOS's Full Disk Access)
+//
+// Not in --help, kept for the installer and older habits (help.ts):
+//   hestia pair [--url BACKEND_URL] [--link web|app|both] [--no-wait] [--json]
 //   hestia ssh-authorize [--address HOST]… [--public-key KEY] (see sshAuthorize.ts)
-//   hestia connect [--url URL] [--no-ssh] …              (see connect.ts: pair and ssh-authorize in one QR code)
 //
 // Opens a tmux for the project the directory (default: here) belongs to,
 // registered with the app so it shows up on the phone too, and attaches to
@@ -19,7 +23,7 @@
 // `pair` shows a QR code (and the link in it) that logs a phone in to this
 // backend without typing the password: the app's add-host form with this
 // backend's address and a one-use pairing code good for three minutes (see
-// auth.ts's issuePairingCode). In a terminal it then waits for the code to
+// auth/pairing.ts's issuePairingCode). In a terminal it then waits for the code to
 // be used and says which device used it, offering to take that login back
 // (--no-wait just prints and exits). The address is --url, else
 // HESTIA_PUBLIC_URL from the API's .env (scripts/install.sh writes
@@ -30,48 +34,61 @@
 //
 // It talks to the API on this machine (HOST/PORT from the API's .env) with
 // the token the API writes at
-// start (see auth.ts's issueLocalToolToken).
-import { execFile, spawnSync } from 'node:child_process';
+// start (see auth/index.ts's issueLocalToolToken).
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { appLinkScheme, COMMAND_NAME, DEFAULT_FRONTEND_ORIGIN, HOST, LOCAL_TOOL_TOKEN_PATH, localApiOrigin, PORT } from '../config.js';
+import { childEnv } from '../programs/child-env.js';
+import { COMMAND_NAME, DEFAULT_FRONTEND_ORIGIN, HOST, LOCAL_TOOL_TOKEN_PATH, localApiOrigin, PORT, SSH_OUTSIDE_PATH } from '../config.js';
+import { writeOutsideAddress } from '../ssh-access/outsideAddress.js';
 import { hostPlatform } from '../host-platform/index.js';
+import { agentCommand, readTicketWorkspace } from './agent.js';
 import { attachCommand } from './attach.js';
-import { CONVERSATION_USAGE, conversationCommand } from './conversation.js';
-import { defaultTmuxName, DELEGATE_USAGE, delegateCommand, fileReader } from './delegate.js';
-import { frontendOrigin, pairBackendUrl, pairingLinks, pairLinkKinds, phoneReachHint } from './pairLink.js';
-import { projectsForDirectory } from './projectMatch.js';
-import { connect, CONNECT_USAGE, type PairingCodeStatus } from './connect.js';
-import { SSH_AUTHORIZE_USAGE, sshAuthorize, type SshAuthorizeDeps } from './sshAuthorize.js';
+import { conversationCommand } from './conversation.js';
+import { sessionCommand } from './session.js';
+import { callModuleCli, moduleCommand } from './modules.js';
+import { folderAccessCommand } from './folderAccess.js';
+import { installedServiceName } from '../host-platform/shared.js';
+import { defaultTmuxName, delegateCommand, fileReader } from './delegate.js';
+import { frontendOrigin, pairBackendUrl, pairingLinks, pairLinkKinds } from '../device-joining/pairLink.js';
+import { phoneReachHint } from './pairLink.js';
+import { projectsOfFolder, type ProjectFoldersLike } from '../contract/projectFolders.js';
+import { shortHostName } from '../contract/hosts.js';
+import { connect } from './connect.js';
+import { localApi, type LocalApiInit } from './localApi.js';
+import { reportTokenCommand } from './reportToken.js';
+import { webCommand } from './web.js';
+import { openInBrowser } from '../host-platform/browser.js';
+import { hestiaUsage, PAIR_USAGE } from './help.js';
+import type { PairCodeJson, PairingCodeRequest, PairingCodeResponse, PairingCodeStatus } from '../contract/pairing.js';
+import type { RemoteControlResponse, RemoteControlUpdate } from '../contract/remoteControl.js';
+import type { SshAccessInfo } from '../contract/sshAccess.js';
+import { sshAuthorize, type SshAuthorizeDeps } from './sshAuthorize.js';
 import { terminalQr } from './terminalQr.js';
-import { combinedUsage } from './usage.js';
-import { localAddresses, readSshdBanner } from '../ssh-access/sshdInfo.js';
+import { ensureRemoteControl as askRemoteControl } from './remoteControlAsk.js';
+import { usageNamed } from './usage.js';
+import { hostSshDeps } from '../ssh-access/hostSshDeps.js';
 import { currentLocale, localeFromEnv, setDefaultLocale, t } from '../i18n/index.js';
 
 // The command speaks the terminal's language (HESTIA_LOCALE, else LANG…),
 // and asks the API to answer in it too.
 setDefaultLocale(localeFromEnv());
 
-type Project = { id: string; name: string; paths: { path: string; primary: boolean }[] };
+type Project = ProjectFoldersLike & { name: string };
 type Session = { id: string; tmuxName: string; tmuxSocket?: string | null };
 
 const CLI_FLAGS: Record<string, string> = {
   '--claude': 'native:claude',
   '--codex': 'native:codex',
-  '--gemini': 'native:gemini',
   '--agy': 'native:agy',
 };
 
-const USAGE = combinedUsage([
-  'usage: hestia open [dir] [--claude|--codex|--gemini|--agy] [--project NAME] [--no-attach]',
-  CONNECT_USAGE,
-  'usage: hestia pair [--url BACKEND_URL] [--link web|app|both] [--no-wait]',
-  DELEGATE_USAGE,
-  CONVERSATION_USAGE,
-  SSH_AUTHORIZE_USAGE,
-], COMMAND_NAME);
+const USAGE = hestiaUsage(COMMAND_NAME);
+
+// A code for another device: `connect`, `pair` and `ssh-authorize` (routes/auth.ts).
+const REMOTE_PAIRING: PairingCodeRequest = { scope: 'remote' };
 
 function fail(message: string): never {
   console.error(`hestia: ${message}`);
@@ -80,20 +97,9 @@ function fail(message: string): never {
 
 const API_ORIGIN = localApiOrigin(HOST, PORT);
 
-async function api<T>(token: string, route: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
-  const res = await fetch(`${API_ORIGIN}/api${route}`, {
-    method: init.method ?? 'GET',
-    headers: { 'Content-Type': 'application/json', 'X-Hestia-Token': token, 'Accept-Language': currentLocale() },
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-  }).catch(() => fail(`can't reach the API at ${API_ORIGIN} — is it running?`));
-  if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-    // The code too, so an LLM running `hestia delegate` can tell why (limit_reached, quota_too_low…).
-    const text = body.error ?? `${res.status} ${res.statusText}`;
-    fail(body.code && !['internal_error'].includes(body.code) ? `${body.code}: ${text}` : text);
-  }
-  return (await res.json()) as T;
-}
+// This install's API with the given token (localApi.ts).
+const apiWith = (token: string | null) => localApi({ origin: API_ORIGIN, token, locale: currentLocale, fail });
+const api = <T>(token: string, route: string, init?: LocalApiInit): Promise<T> => apiWith(token).call<T>(route, init);
 
 async function localToolToken(): Promise<string> {
   return (await readFile(LOCAL_TOOL_TOKEN_PATH, 'utf8').catch(() => fail(`no token at ${LOCAL_TOOL_TOKEN_PATH} — is the API running?`))).trim();
@@ -108,11 +114,6 @@ const cyan = paint('36');
 const green = paint('32');
 const yellow = paint('33');
 
-type PairingStatus =
-  | { status: 'pending'; expiresInMs: number }
-  | { status: 'used'; usedAt: number; device: string | null }
-  | { status: 'expired' };
-
 function clock(ms: number): string {
   const seconds = Math.max(0, Math.ceil(ms / 1000));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
@@ -121,7 +122,7 @@ function clock(ms: number): string {
 // Until the code is used or expires, the countdown on one line; then who
 // used it, and the chance to take that login back.
 async function waitForPairing(token: string, code: string): Promise<void> {
-  const status = () => api<PairingStatus>(token, '/auth/pairing-code/status', { method: 'POST', body: { code } });
+  const status = () => api<PairingCodeStatus>(token, '/auth/pairing-code/status', { method: 'POST', body: { code } });
   let state = await status();
   while (state.status === 'pending') {
     process.stdout.write(`\r\x1b[2K  ${dim(t('cli.pair.waiting', { left: clock(state.expiresInMs) }))}`);
@@ -130,7 +131,7 @@ async function waitForPairing(token: string, code: string): Promise<void> {
   }
   process.stdout.write('\r\x1b[2K');
   if (state.status === 'expired') {
-    console.log(`  ${yellow(t('cli.pair.expired'))}${t('cli.pair.expiredAgain')}`);
+    console.log(`  ${yellow(t('cli.pair.expired'))}${t('cli.pair.expiredAgain', { command: COMMAND_NAME })}`);
     return;
   }
   const at = new Date(state.usedAt).toLocaleTimeString(currentLocale(), { hour12: false });
@@ -149,19 +150,36 @@ async function pair(args: string[]): Promise<void> {
   let linkChoice = process.env.HESTIA_PAIR_LINK;
   let linkSource = 'HESTIA_PAIR_LINK';
   let wait = true;
+  let json = false;
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--url') { url = args[++i] ?? fail('--url needs an address'); urlSource = '--url'; }
+    if (args[i] === '--json') json = true;
+    else if (args[i] === '--url') { url = args[++i] ?? fail('--url needs an address'); urlSource = '--url'; }
     else if (args[i] === '--link') { linkChoice = args[++i] ?? fail('--link needs web, app or both'); linkSource = '--link'; }
     else if (args[i] === '--no-wait') wait = false;
-    else fail(`unknown option ${args[i]}\n${USAGE}`);
+    else fail(`unknown option ${args[i]}\n${usageNamed(PAIR_USAGE, COMMAND_NAME)}`);
+  }
+  // --json: the code alone, for a program on the other end of an SSH
+  // session (the app installing Hestia here): no address needed, nothing waited for.
+  if (json) {
+    const token = await localToolToken();
+    // The program that asks is the device that installed Hestia here over
+    // SSH to control it: it can only use
+    // the code with remote control on, so this turns it on, as `connect`'s
+    // yes does. Someone with a shell here as this user can do that anyway.
+    await ensureRemoteControl(token, 'turnOn');
+    const { code, expiresInMs } = await api<PairingCodeResponse>(token, '/auth/pairing-code', { method: 'POST', body: REMOTE_PAIRING });
+    const out: PairCodeJson = { v: 1, code, expiresInMs, port: PORT, name: COMMAND_NAME };
+    console.log(JSON.stringify(out));
+    return;
   }
   const kinds = pairLinkKinds(linkChoice) ?? fail(`${linkSource} must be web, app or both (got ${JSON.stringify(linkChoice)})`);
   if (!url) fail(t('cli.pair.noUrl'));
   const backendUrl = pairBackendUrl(url)
     ?? fail(t('cli.pair.badUrl', { source: urlSource, url }));
   const token = await localToolToken();
-  const { code, expiresInMs } = await api<{ code: string; expiresInMs: number }>(token, '/auth/pairing-code', { method: 'POST' });
-  const links = pairingLinks(kinds, frontendOrigin(process.env.CORS_ALLOWED_ORIGINS, DEFAULT_FRONTEND_ORIGIN), backendUrl, code, appLinkScheme(process.env));
+  if (!(await ensureRemoteControl(token, 'ask'))) process.exit(1);
+  const { code, expiresInMs } = await api<PairingCodeResponse>(token, '/auth/pairing-code', { method: 'POST', body: REMOTE_PAIRING });
+  const links = pairingLinks(kinds, frontendOrigin(process.env.CORS_ALLOWED_ORIGINS, DEFAULT_FRONTEND_ORIGIN), backendUrl, code);
   const link = links[0]!.link;
   const qr = terminalQr(link, { color: Boolean(process.stdout.isTTY) });
   const minutes = Math.round(expiresInMs / 60_000);
@@ -175,7 +193,7 @@ async function pair(args: string[]): Promise<void> {
     ...links.map((each) => `${dim(t(each.kind === 'app' ? 'cli.pair.openInApp' : 'cli.pair.openInBrowser'))}${cyan(each.link)}`),
     '',
     dim(t('format.text.bullet', { text: phoneReachHint(backendUrl) })),
-    dim(t('cli.pair.validFor', { minutes })),
+    dim(t('cli.pair.validFor', { minutes, command: COMMAND_NAME })),
     dim(t('cli.pair.secret')),
     dim(t('cli.pair.ssh')),
   ].map((line) => (line ? `  ${line}` : line)).join('\n'));
@@ -183,6 +201,24 @@ async function pair(args: string[]): Promise<void> {
     console.log('');
     await waitForPairing(token, code);
   }
+}
+
+// 遠端控制 for the commands that pair another device (remoteControlAsk.ts).
+async function ensureRemoteControl(token: string | null, mode: 'ask' | 'turnOn'): Promise<boolean> {
+  if (!token) return true;
+  const remote = apiWith(token);
+  return askRemoteControl({
+    read: () => remote.tryCall<RemoteControlResponse>('/remote-control'),
+    turnOn: () => remote.tryCall<RemoteControlResponse>('/remote-control', { method: 'PUT', body: { on: true } satisfies RemoteControlUpdate }),
+    interactive: Boolean(process.stdin.isTTY),
+    ask,
+    out: (line) => console.log(line),
+    err: (line) => console.error(line),
+    commandName: COMMAND_NAME,
+    user: os.userInfo().username,
+    sayAway: process.env.HESTIA_AWAY_SAID !== '1',
+    paint: { question: bold, done: green },
+  }, mode);
 }
 
 async function ask(question: string): Promise<string> {
@@ -197,7 +233,7 @@ async function ask(question: string): Promise<string> {
 // Where the new tmux goes: a project id, or a name to find or create.
 async function chooseProject(projects: Project[], directory: string, named: string | null): Promise<{ projectId: string } | { projectName: string }> {
   if (named) return { projectName: named };
-  const matches = projectsForDirectory(projects, directory);
+  const matches = projectsOfFolder(projects, path.resolve(directory));
   if (matches.length === 1) return { projectId: matches[0]!.id };
   const folderName = path.basename(directory);
   if (!process.stdin.isTTY) {
@@ -240,22 +276,8 @@ async function open(args: string[]): Promise<void> {
   const projectName = 'projectName' in target ? target.projectName : projects.find((p) => p.id === target.projectId)?.name;
   console.log(t('cli.open.opened', { tmux: session.tmuxName, project: projectName }));
   if (!attach) return;
-  const { command, env } = attachCommand(session, process.env);
+  const { command, env } = attachCommand(session, childEnv());
   process.exit(spawnSync('tmux', command, { stdio: 'inherit', env }).status ?? 0);
-}
-
-// The machine's Tailscale status, for the addresses ssh-authorize offers; null without Tailscale.
-function tailscaleStatus(): Promise<unknown> {
-  return new Promise((resolve) => {
-    execFile('tailscale', ['status', '--json'], { timeout: 3000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
-      if (error) return resolve(null);
-      try {
-        resolve(JSON.parse(stdout));
-      } catch {
-        resolve(null);
-      }
-    });
-  });
 }
 
 // Ctrl-C at the y/N question: the same as Ctrl-C anywhere else in the run.
@@ -277,38 +299,24 @@ async function optionalToolToken(): Promise<string | null> {
   return (await readFile(LOCAL_TOOL_TOKEN_PATH, 'utf8').catch(() => '')).trim() || null;
 }
 
-// A call to this install's API that answers null instead of exiting: ssh-authorize and connect carry on without it.
-async function tryApi<T>(token: string | null, route: string, body?: unknown): Promise<T | null> {
-  if (!token) return null;
-  const res = await fetch(`${API_ORIGIN}/api${route}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Hestia-Token': token, 'Accept-Language': currentLocale() },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  }).catch(() => null);
-  return res?.ok ? ((await res.json()) as T) : null;
+// A POST to this install's API that answers null instead of exiting: ssh-authorize, connect and web carry on without it.
+const tryApi = <T>(token: string | null, route: string, body?: unknown): Promise<T | null> => apiWith(token).tryCall<T>(route, { method: 'POST', body });
+
+// The API's SSH listener (ssh-forward/listener.ts), as the API says: only it
+// knows whether it got the port. Null from an API that is down or older.
+async function askForwardPort(token: string | null): Promise<number | null> {
+  const info = await apiWith(token).tryCall<SshAccessInfo>('/ssh-access/device');
+  return typeof info?.forwardPort === 'number' ? info.forwardPort : null;
 }
 
-// ssh-authorize's (and connect's) world: this account, this machine's sshd, the terminal.
-function sshDeps(issuePairingCode: () => Promise<string | null>): SshAuthorizeDeps {
-  const user = os.userInfo();
+// ssh-authorize's (and connect's) world: this machine's (hostSshDeps), and the terminal.
+function sshDeps(issuePairingCode: () => Promise<string | null>, forwardPort: number | null): SshAuthorizeDeps {
   return {
-    uid: process.getuid?.() ?? user.uid,
-    username: user.username,
-    home: user.homedir,
-    files: { sshDir: path.join(user.homedir, '.ssh'), uid: user.uid },
-    hestiaPort: PORT,
-    commandName: COMMAND_NAME,
-    scheme: appLinkScheme(process.env),
-    remoteLoginSetting: hostPlatform().sshd.remoteLoginSetting,
-    sshdConfigPath: '/etc/ssh/sshd_config',
-    hostKeyDir: '/etc/ssh',
-    now: () => new Date(),
+    ...hostSshDeps(),
+    forwardPort: () => forwardPort,
     out: (line) => console.log(line),
     interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
     confirm,
-    banner: (port) => readSshdBanner(port),
-    tailscaleStatus,
-    localAddresses: () => localAddresses(),
     issuePairingCode,
     onInterrupt: (cleanup) => {
       const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
@@ -320,10 +328,11 @@ function sshDeps(issuePairingCode: () => Promise<string | null>): SshAuthorizeDe
 
 async function sshAuthorizeCommand(args: string[]): Promise<void> {
   let token: string | null = null;
+  if (!args.some((arg) => arg === '--help' || arg === '-h') && !(await ensureRemoteControl(await optionalToolToken(), 'ask'))) process.exit(1);
   const outcome = await sshAuthorize(args, sshDeps(async () => {
     token = await optionalToolToken();
-    return (await tryApi<{ code?: string }>(token, '/auth/pairing-code'))?.code ?? null;
-  }));
+    return (await tryApi<PairingCodeResponse>(token, '/auth/pairing-code', REMOTE_PAIRING))?.code ?? null;
+  }, await askForwardPort(await optionalToolToken())));
   // Then like `hestia pair`: who used the code, and the chance to take it back.
   if (outcome.pairingCode && token && process.stdout.isTTY) {
     console.log('');
@@ -347,15 +356,20 @@ async function askWithin(question: string, timeoutMs: number): Promise<string> {
   }
 }
 
+// Options that pair nothing: no need for remote control to be on.
+const CONNECT_WITHOUT_PAIRING = new Set(['--help', '-h', '--check', '--public-key']);
+
 async function connectCommand(args: string[]): Promise<void> {
   const token = await optionalToolToken();
+  if (!args.some((arg) => CONNECT_WITHOUT_PAIRING.has(arg)) && !(await ensureRemoteControl(token, 'ask'))) process.exit(1);
   const code = await connect(args, {
-    ...sshDeps(async () => (await tryApi<{ code?: string }>(token, '/auth/pairing-code'))?.code ?? null),
+    ...sshDeps(async () => (await tryApi<PairingCodeResponse>(token, '/auth/pairing-code', REMOTE_PAIRING))?.code ?? null, await askForwardPort(token)),
+    saveOutsideAddress: (endpoint) => writeOutsideAddress(SSH_OUTSIDE_PATH, endpoint),
     envUrl: process.env.HESTIA_PUBLIC_URL,
     envLinkKind: process.env.HESTIA_PAIR_LINK,
     frontendOrigin: frontendOrigin(process.env.CORS_ALLOWED_ORIGINS, DEFAULT_FRONTEND_ORIGIN),
-    hostName: os.hostname().split('.')[0] || os.hostname(),
-    newPairingCode: () => tryApi<{ code: string; expiresInMs: number }>(token, '/auth/pairing-code'),
+    hostName: shortHostName(os.hostname()),
+    newPairingCode: () => tryApi<PairingCodeResponse>(token, '/auth/pairing-code', REMOTE_PAIRING),
     pairingStatus: (each) => tryApi<PairingCodeStatus>(token, '/auth/pairing-code/status', { code: each }),
     cancelPairingCode: async (each) => { await tryApi(token, '/auth/pairing-code/cancel', { code: each }); },
     revokePairing: async (each) => (await tryApi<{ revoked: boolean }>(token, '/auth/pairing-code/revoke', { code: each }))?.revoked ?? false,
@@ -367,12 +381,35 @@ async function connectCommand(args: string[]): Promise<void> {
   process.exit(code);
 }
 
+// `hestia web` (web.ts): this host's Hestia in this machine's browser, signed in.
+async function webPagesCommand(args: string[]): Promise<void> {
+  const token = await optionalToolToken();
+  const code = await webCommand(args, {
+    origin: API_ORIGIN,
+    commandName: COMMAND_NAME,
+    servesPages: async () => {
+      const res = await fetch(`${API_ORIGIN}/`).catch(() => null);
+      if (!res) return null;
+      await res.body?.cancel();
+      return res.ok && (res.headers.get('content-type') ?? '').includes('text/html');
+    },
+    // This computer's own browser: a login that keeps working with remote control off.
+    newPairingCode: () => tryApi<PairingCodeResponse>(token, '/auth/pairing-code', { scope: 'local' } satisfies PairingCodeRequest),
+    openBrowser: (url) => openInBrowser(url),
+    remoteSession: Boolean(process.env.SSH_CONNECTION),
+    print: (line) => console.log(line),
+    error: (line) => console.error(`${COMMAND_NAME}: ${line}`),
+  });
+  process.exit(code);
+}
+
 const [command, ...rest] = process.argv.slice(2);
 if (command === '--help' || command === '-h' || command === 'help') console.log(USAGE);
 else if (command === 'open') await open(rest);
 else if (command === 'pair') await pair(rest);
 else if (command === 'ssh-authorize') await sshAuthorizeCommand(rest);
 else if (command === 'connect') await connectCommand(rest);
+else if (command === 'web') await webPagesCommand(rest);
 else if (command === 'delegate') {
   const token = await localToolToken();
   await delegateCommand(rest, {
@@ -382,6 +419,24 @@ else if (command === 'delegate') {
     tmuxName: () => defaultTmuxName(process.env),
     readFile: fileReader,
     log: (line) => console.log(line),
+  });
+} else if (command === 'agent') {
+  const token = await localToolToken();
+  const tmuxName = () => defaultTmuxName(process.env);
+  await agentCommand(rest, {
+    api: (route, init) => api(token, route, init),
+    fail,
+    env: process.env,
+    tmuxName,
+    readFile: fileReader,
+    log: (line) => console.log(line),
+    now: () => new Date(),
+    commandName: COMMAND_NAME,
+    // The ticket's workspace from the ledger module, as `hestia ledger worktree <id>` asks (modules.ts).
+    async ticketWorkspace(ticketId) {
+      const asked = await callModuleCli('ledger', ['worktree', ticketId, '--json'], { post: apiWith(token).post, tmuxName, cwd: process.cwd() });
+      return readTicketWorkspace(asked);
+    },
   });
 } else if (command === 'conversation') {
   const token = await localToolToken();
@@ -393,4 +448,38 @@ else if (command === 'delegate') {
     now: () => new Date(),
     log: (text) => console.log(text),
   });
+} else if (command === 'session') {
+  const token = await localToolToken();
+  await sessionCommand(rest, {
+    api: (route, init) => api(token, route, init),
+    tmuxName: () => defaultTmuxName(process.env),
+    readFile: fileReader,
+    fail,
+    log: (text) => console.log(text),
+    commandName: COMMAND_NAME,
+  });
+} else if (command === 'folder-access') {
+  const token = await localToolToken();
+  await folderAccessCommand(rest, {
+    api: (route, init) => api(token, route, init),
+    fail,
+    log: (line) => console.log(line),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: () => Date.now(),
+    restartCommand: hostPlatform().service.restartCommand(installedServiceName(process.env)),
+  });
+} else if (command === 'report-token') {
+  const token = await localToolToken();
+  await reportTokenCommand(rest, { api: (route, init) => api(token, route, init), fail, log: (line) => console.log(line), cwd: process.cwd(), commandName: COMMAND_NAME });
+} else if (command && !command.startsWith('-')) {
+  // A module's command (cli/modules.ts): `hestia ledger …`.
+  const token = await localToolToken();
+  process.exit(await moduleCommand(command, rest, {
+    post: apiWith(token).post,
+    tmuxName: () => defaultTmuxName(process.env),
+    cwd: process.cwd(),
+    log: (text) => console.log(text),
+    error: (text) => console.error(text),
+    noSuchFeature: t('cli.module.missing', { command }),
+  }));
 } else fail(USAGE);

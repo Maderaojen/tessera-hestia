@@ -1,15 +1,17 @@
+import { READ_BACK_CLOCK_SKEW_MS } from '../config.js';
 import type { PermissionMode } from '../contract/permissions.js';
-import * as registry from '../registry.js';
+import * as registry from '../registry/index.js';
 import { recordedRuntime } from '../runtimes/resolve.js';
-import { recordSessionEvent, type SessionEventSource } from '../session-events.js';
+import { recordSessionEvent, type SessionEventSource } from '../records/session-events.js';
 import * as sessionService from '../services/sessions.js';
 import * as transitions from '../services/transitions.js';
 import { activeConversation } from '../sync/binding.js';
 import { answerStartupPrompt, refreshStartupPrompt } from '../sync/startupPrompt.js';
-import * as tmuxCli from '../tmux.js';
-import { activeTurnPhase, type ConversationSegment, type ManagedSession } from '../types.js';
+import * as multiplexer from '../multiplexer/index.js';
+import { activeTurnPhase, cliComingUp, inTransition, type ConversationSegment, type ManagedSession } from '../records/types.js';
 import type { SessionView } from './ports.js';
 import { t } from '../i18n/index.js';
+import { launchScreenSpec } from '../runtimes/launch-screen.js';
 
 // The tmux and CLI a delegation or a branch line starts, against the real
 // app: made, launched, read, answered and closed as the app's own buttons
@@ -17,22 +19,19 @@ import { t } from '../i18n/index.js';
 
 export type { SessionView } from './ports.js';
 
-// A turn's recorded time can trail the send by the CLI's own delay.
-const SEND_SKEW_MS = 5_000;
-
 export function sessionView(session: ManagedSession): SessionView {
   const conversation = activeConversation(session);
   const lastTurn = conversation?.turns.at(-1);
   return {
     profileId: conversation?.launchProfile?.id ?? null,
     running: session.status === 'ready',
-    switching: !!(session.clearPending || session.launchPending || session.resumePending) || session.status === 'launching',
-    launching: session.status === 'launching' || !!session.launchPending,
+    switching: inTransition(session),
+    launching: cliComingUp(session),
     phase: activeTurnPhase(session),
     provider: session.provider,
     startupPrompt: session.startupPrompt?.kind ?? null,
     interaction: !!session.pendingInteraction,
-    lastTurnAt: lastTurn?.assistant.at ?? lastTurn?.user.at ?? null,
+    lastTurnAt: lastTurn?.assistant.endedAt ?? lastTurn?.assistant.at ?? lastTurn?.user.at ?? null,
     lastSentAt: conversation?.lastUserMessageAt ?? null,
     lastError: session.lastError,
   };
@@ -58,14 +57,12 @@ export async function ensureSession(input: {
 }): Promise<void> {
   if (await registry.getSession(input.sessionId)) return;
   const tmuxName = registry.tmuxNameFor(input.sessionId);
-  if (await tmuxCli.sessionExists(tmuxName)) {
-    await tmuxCli.killSession(tmuxName);
+  if (await multiplexer.sessionExists(tmuxName)) {
+    await multiplexer.closeSession(tmuxName);
     await recordSessionEvent({ sessionId: input.sessionId, action: 'kill_leftover', result: 'ok', source: input.source, detail: input.detail });
   }
-  // Its worktree isn't one of the project's paths (spawn/roots.ts); in the
-  // starting session's own folder, it is one already.
   await sessionService.createSession(input.cwd, input.projectId, {
-    id: input.sessionId, env: input.env, rememberPath: false,
+    id: input.sessionId, env: input.env,
     ...(input.forkOrigin ? { forkOrigin: input.forkOrigin } : {}),
     ...(input.delegationOrigin ? { delegationOrigin: input.delegationOrigin } : {}),
   });
@@ -107,8 +104,8 @@ export async function answerTrust(sessionId: string): Promise<'answered' | 'unsu
   const session = await registry.getSession(sessionId);
   const conversation = session ? activeConversation(session) : undefined;
   const runtime = session && conversation ? recordedRuntime(session, conversation) : undefined;
-  if (!session || !runtime?.readStartupPrompt) return 'unsure';
-  const answer = await answerStartupPrompt(session.tmuxName, runtime, 'trust').catch(() => 'unsure' as const);
+  if (!session || !runtime || !launchScreenSpec(runtime, 'workspace_trust')) return 'unsure';
+  const answer = await answerStartupPrompt(session.tmuxName, runtime, 'workspace_trust', 'trust').catch(() => 'unsure' as const);
   if (answer === 'unsure') return 'unsure';
   const latest = (await registry.getSession(sessionId)) ?? session;
   await refreshStartupPrompt(latest, runtime).catch(() => null);
@@ -120,16 +117,20 @@ export type CloseOutcome = { ok: true; closed: boolean } | { ok: false; reason: 
 /**
  * Closes the tmux as the app's 關閉此 tmux does: its CLI asked to exit
  * first (`force` ends it as it is). `closed` is false when there was no
- * tmux left to close.
+ * tmux left to close. The same close, so what follows is what follows any
+ * of the app's closes (session-end/policy.ts: the record is kept, ended by
+ * the app); the branch line's or delegation's worktree is theirs to remove
+ * after it (fork/engine.ts, delegation/engine.ts).
  */
 export async function closeSession(sessionId: string, source: SessionEventSource, options: { force?: boolean } = {}): Promise<CloseOutcome> {
   const session = await registry.getSession(sessionId);
-  if (!session || !(await tmuxCli.sessionExists(session.tmuxName))) return { ok: true, closed: false };
+  if (!session || !(await multiplexer.sessionExists(session.tmuxName))) return { ok: true, closed: false };
   const result = await sessionService.closeSession(sessionId, { force: options.force });
   await recordSessionEvent({ sessionId, action: options.force ? 'close_force' : 'close', result: result.status, source });
   if (result.status === 'closed') return { ok: true, closed: true };
   if (result.status === 'not_found') return { ok: true, closed: false };
-  return { ok: false, reason: result.status === 'in_transition' ? 'in_transition' : result.status };
+  // Asked about background work (left with its cancel key): to a branch line or delegate, an exit that didn't happen.
+  return { ok: false, reason: result.status === 'in_transition' ? 'in_transition' : result.status === 'background_work' ? 'exit_unverified' : result.status };
 }
 
 /** The reply to the first turn that began at or after `since`, once it is over; null before. */
@@ -137,7 +138,7 @@ export async function firstReplyAfter(sessionId: string, since: string): Promise
   const session = await registry.getSession(sessionId);
   const conversation = session ? activeConversation(session) : undefined;
   if (!session || !conversation) return null;
-  const after = Date.parse(since) - SEND_SKEW_MS;
+  const after = Date.parse(since) - READ_BACK_CLOCK_SKEW_MS;
   const index = conversation.turns.findIndex((turn) => !!turn.user.at && Date.parse(turn.user.at) >= after);
   if (index < 0) return null;
   // Over: a later turn began, or the CLI is back at its input box.

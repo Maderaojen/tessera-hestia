@@ -5,23 +5,23 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../../src/server.js';
-import { issueSessionToken } from '../../src/auth.js';
-import type { Project } from '../../src/project-store.js';
+import { issueSessionToken } from '../../src/auth/index.js';
+import type { Project } from '../../src/project-store/index.js';
 import type { RepoLogPage } from '../../src/contract/repo.js';
 
 // The history the git graph draws (phase 3), against real repos in a temp
 // folder: local branches, their upstreams, the default branch, paging.
 
-vi.mock('../../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
+vi.mock('../../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
   CONTROL_KEYS: ['Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab'],
 }));
 
 const store = vi.hoisted(() => ({ project: null as Project | null }));
-vi.mock('../../src/project-store.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/project-store.js')>();
+vi.mock('../../src/project-store/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/project-store/index.js')>();
   return { ...actual, getProject: vi.fn(async (id: string) => (store.project?.id === id ? store.project : undefined)) };
 });
 
@@ -56,7 +56,7 @@ let auth: string;
 function useProject(...paths: string[]): void {
   store.project = {
     id: 'p1', name: 'proj', createdAt: '2026-10-01T00:00:00.000Z', deletedAt: null,
-    paths: paths.map((p, i) => ({ path: p, primary: i === 0, addedAt: '2026-10-01T00:00:00.000Z' })),
+    root: paths[0] ?? null, links: paths.slice(1).map((p) => ({ path: p, addedAt: '2026-10-01T00:00:00.000Z' })), nextSessionNumber: 1,
   };
 }
 

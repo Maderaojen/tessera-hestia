@@ -1,9 +1,9 @@
 // Files the user attached — images and other files uploaded from the
-// composer, or a note's image. The API stores and serves them; a client
+// composer. The API stores and serves them; a client
 // only ever holds an attachment, never a path on the API's machine.
 
 export type Attachment = {
-  // Opaque to clients: what a note refers to its image by.
+  // Opaque to clients.
   id: string;
   // 'file' (capability composer_attachments): any other file, served as a
   // download. A client that doesn't know a kind shows it as a file.
@@ -25,7 +25,7 @@ export type UploadedAttachment = Attachment & {
   promptText: string;
 };
 
-/** POST /sessions/:id/uploads and POST /notes/uploads. */
+/** POST /sessions/:id/uploads. */
 export type UploadResponse = {
   attachment: UploadedAttachment;
   /**

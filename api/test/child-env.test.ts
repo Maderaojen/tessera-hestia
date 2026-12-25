@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { childEnv, scrubTmuxServerEnv, SECRET_ENV_NAMES } from '../src/child-env.js';
+import { childEnv, scrubTmuxServerEnv, SECRET_ENV_NAMES } from '../src/programs/child-env.js';
 
 describe('childEnv', () => {
   it('drops the login secrets and keeps everything else', () => {
     const base = {
       AUTH_USERNAME: 'alice', AUTH_PASSWORD_HASH: 'scrypt:aa:bb', AUTH_LOCAL_USERS: 'ai-dev:scrypt:cc:dd',
+      // The old plaintext key an .env from before hashes may still hold.
+      AUTH_PASSWORD: 'correct-horse',
       AUTH_MAX_LOGIN_ATTEMPTS: '5', PATH: '/usr/bin', HOME: '/home/dev', PORT: '4791', HESTIA_STATE_DIR: '/tmp/state',
     };
     expect(childEnv(base)).toEqual({
@@ -46,6 +48,13 @@ describe('scrubTmuxServerEnv', () => {
     await scrubTmuxServerEnv(run);
     expect(run).toHaveBeenCalledTimes(SECRET_ENV_NAMES.length);
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('logs a server that is there but can\'t be reached: its secrets are still in it', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const run = vi.fn().mockRejectedValue(Object.assign(new Error('Command failed'), { stderr: 'error connecting to /tmp/tmux-1000/default (Permission denied)' }));
+    await scrubTmuxServerEnv(run);
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 
   it('logs an unexpected failure once and never throws', async () => {

@@ -1,15 +1,17 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import type { ModelCatalog, ModelChoice } from '../contract/models.js';
-import { listModels } from '../model-lists.js';
-import * as registry from '../registry.js';
+import { listModels } from '../model-lists/index.js';
+import * as registry from '../registry/index.js';
 import { recordedRuntime } from '../runtimes/resolve.js';
 import type { ModelTerminal, RuntimeDriver } from '../runtimes/types.js';
+import { returnToBottom } from '../sync/paneScroll.js';
 import { refreshStartupPrompt, startupPromptPossible } from '../sync/startupPrompt.js';
 import { sendRuntimeText } from '../sync/input.js';
-import * as tmuxCli from '../tmux.js';
-import { deriveSessionActivity, type ConversationSegment, type LaunchProfileSnapshot, type ManagedSession } from '../types.js';
-import { sendError } from './errors.js';
+import * as multiplexer from '../multiplexer/index.js';
+import { deriveSessionActivity, type ConversationSegment, type LaunchProfileSnapshot, type ManagedSession, findActiveConversation } from '../records/types.js';
+import { sendError } from '../http/errors.js';
+import { parseRequest } from '../http/parse.js';
 
 // Listing and switching the model of the CLI running in a tmux (contract/
 // models.ts). The switch is typed into the CLI itself, the way each
@@ -17,8 +19,8 @@ import { sendError } from './errors.js';
 // new sessions too, while other running CLIs keep theirs.
 export const modelsRouter = Router();
 
-// The lists are cached in model-lists.ts, shared with the recaps' model choice.
-export { clearModelLists } from '../model-lists.js';
+// The lists are cached in model-lists/index.ts, shared with the recaps' model choice.
+export { clearModelLists } from '../model-lists/index.js';
 
 type Target =
   | { ok: true; session: ManagedSession; conversation: ConversationSegment; runtime: RuntimeDriver; profile: LaunchProfileSnapshot }
@@ -27,7 +29,7 @@ type Target =
 function modelTarget(session: ManagedSession | null | undefined): Target {
   if (!session) return { ok: false, status: 404, code: 'not_found', message: 'not found' };
   if (session.status === 'dead') return { ok: false, status: 409, code: 'session_dead', message: 'session is dead' };
-  const conversation = session.conversations?.find((item) => item.id === session.activeConversationId);
+  const conversation = findActiveConversation(session);
   if (!session.provider || !conversation) {
     return { ok: false, status: 409, code: 'no_active_conversation', message: 'no active CLI conversation is bound to this tmux session' };
   }
@@ -71,21 +73,18 @@ function paneTerminal(tmuxName: string, runtime: RuntimeDriver): ModelTerminal {
   return {
     // With scrollback, so an answer counted before the switch can't scroll
     // out of what is compared (see awaitNewAnswer).
-    capture: () => tmuxCli.capturePane(tmuxName, { history: HISTORY_LINES }),
+    capture: () => multiplexer.readScreen(tmuxName, { history: HISTORY_LINES }),
     submit: (text) => sendRuntimeText(tmuxName, runtime, text),
-    type: (text) => tmuxCli.typeText(tmuxName, text),
-    sendKey: (key) => tmuxCli.sendKey(tmuxName, key),
+    type: (text) => multiplexer.typeText(tmuxName, text),
+    sendKey: (key) => multiplexer.sendKey(tmuxName, key),
   };
 }
 
 const switchSchema = z.object({ model: z.string().min(1), effort: z.string().min(1).nullable().optional() });
 
 modelsRouter.post('/:id/model', async (req, res) => {
-  const parsed = switchSchema.safeParse(req.body);
-  if (!parsed.success) {
-    sendError(res, 400, 'invalid_request', parsed.error.message);
-    return;
-  }
+  const parsed = parseRequest(res, switchSchema, req.body);
+  if (!parsed) return;
   const target = modelTarget(await registry.getSession(req.params.id));
   if (!target.ok) {
     sendError(res, target.status, target.code, target.message);
@@ -119,20 +118,24 @@ modelsRouter.post('/:id/model', async (req, res) => {
       sendError(res, 502, 'model_list_failed', `couldn't list ${runtime.label}'s models: ${reason}`, { cli: runtime.label, reason });
       return;
     }
-    const option = options.find((candidate) => candidate.id === parsed.data.model);
+    const option = options.find((candidate) => candidate.id === parsed.model);
     if (!option) {
-      sendError(res, 400, 'model_unknown', `no model "${parsed.data.model}" for this account`, { model: parsed.data.model });
+      sendError(res, 400, 'model_unknown', `no model "${parsed.model}" for this account`, { model: parsed.model });
       return;
     }
     let effort: string | null = null;
     if (option.efforts.length > 0) {
-      effort = parsed.data.effort ?? option.defaultEffort ?? option.efforts[0]!;
+      effort = parsed.effort ?? option.defaultEffort ?? option.efforts[0]!;
       if (!option.efforts.includes(effort)) {
         sendError(res, 400, 'invalid_request', `${option.label} has no effort "${effort}"`);
         return;
       }
     }
 
+    // The answer is told apart by counting the CLI's answers on screen
+    // before and after: a view scrolled back (from someone's own terminal,
+    // or while its history is collected) shows other lines (ADR 0055 決策 3).
+    await returnToBottom(session.tmuxName, runtime);
     const result = await runtime.models!.switchModel(paneTerminal(session.tmuxName, runtime), option, effort);
     if (result.status === 'rejected') {
       sendError(res, 409, 'model_rejected', result.message, { reason: result.message });

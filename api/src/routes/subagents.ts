@@ -1,11 +1,11 @@
 import { Router } from 'express';
-import type { SubagentSummary } from '../providers/types.js';
-import * as registry from '../registry.js';
+import type { SubagentSummary } from '../contract/subagents.js';
 import { resolvedBinding } from '../sync/binding.js';
 import { subagentOutlivedItsCli } from '../sync/backgroundAgents.js';
-import type { ManagedSession } from '../types.js';
+import type { ManagedSession } from '../records/types.js';
 import { readSubagentProcess, subagentPublicTurns } from '../process/subagents.js';
-import { sendError } from './errors.js';
+import { sendError } from '../http/errors.js';
+import { requireSession } from './session-request.js';
 
 export const subagentsRouter = Router();
 
@@ -29,11 +29,8 @@ export function settleStale(session: ManagedSession, agents: SubagentSummary[]):
 // subagents can't be read, simply has none to show. (The poller only
 // counts the ones still out, cheaply: sync/backgroundAgents.ts.)
 subagentsRouter.get('/:id/subagents', async (req, res) => {
-  const session = await registry.getSession(req.params.id);
-  if (!session) {
-    sendError(res, 404, 'not_found', 'not found');
-    return;
-  }
+  const session = await requireSession(res, req.params.id);
+  if (!session) return;
   const binding = resolvedBinding(session);
   const subagents = binding?.adapter.listSubagents ? await binding.adapter.listSubagents(binding.file) : [];
   res.json({ subagents: settleStale(session, subagents) });
@@ -42,11 +39,8 @@ subagentsRouter.get('/:id/subagents', async (req, res) => {
 // One subagent's messages, with its summary as of now (the read-only view
 // polls this while it runs).
 subagentsRouter.get('/:id/subagents/:agentId', async (req, res) => {
-  const session = await registry.getSession(req.params.id);
-  if (!session) {
-    sendError(res, 404, 'not_found', 'not found');
-    return;
-  }
+  const session = await requireSession(res, req.params.id);
+  if (!session) return;
   const { agentId } = req.params;
   const binding = resolvedBinding(session);
   const messages = binding?.adapter.readSubagentMessages && AGENT_ID.test(agentId)

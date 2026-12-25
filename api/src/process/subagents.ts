@@ -2,9 +2,9 @@ import type { PublicTurn } from '../contract/index.js';
 import { listClaudeSubagents, locateClaudeSubagentFile } from '../providers/claude-subagents.js';
 import { readCodexSubagentRecords } from '../providers/codex-subagents.js';
 import { resolvedBinding } from '../sync/binding.js';
-import type { ManagedSession } from '../types.js';
+import type { ManagedSession } from '../records/types.js';
 import { readTranscriptProcess, type ProcessProvider } from './cache.js';
-import { claudeWholeTurn } from './claude.js';
+import { claudeItemDetail, claudeWholeTurn } from './claude.js';
 import { codexProcessTurns, codexWholeTurn } from './codex.js';
 import type { ProcessTurn } from './types.js';
 
@@ -51,4 +51,48 @@ export function subagentPublicTurns(process: SubagentProcess, running: boolean):
       process: { status: 'available', open, parts: turn.parts, counts: turn.counts },
     };
   });
+}
+
+/** A command a subagent ran: in full, how it ended, and when it began (as the transcript says). */
+export type SubagentRun = { command: string; ok: boolean; exitCode: number | null; at: string | null };
+
+/**
+ * The commands the conversation's Claude Code subagents ran from `from`
+ * up to (not including) `to` (null: no end), oldest first: what a turn of
+ * the main conversation had done for it while it went on — a background
+ * one's commands land in whichever turn they ran during. Read from each
+ * subagent's own transcript (claude-subagents.ts: the main transcript names
+ * them, `<session>/subagents/agent-<id>.jsonl` holds them), its commands
+ * and their ends as the conversation's (process/claude.ts: a failed one's
+ * `Exit code N` at the head of its result). An undocumented format,
+ * observed on Claude Code 2.1.329 (cli-version-alignment.md); a subagent
+ * whose transcript can't be read adds nothing.
+ */
+export async function claudeSubagentRuns(mainFile: string, from: string | null, to: string | null): Promise<SubagentRun[]> {
+  const start = from ? Date.parse(from) : Number.NEGATIVE_INFINITY;
+  const end = to ? Date.parse(to) : Number.POSITIVE_INFINITY;
+  const within = (at: string | null) => {
+    const time = at ? Date.parse(at) : Number.NaN;
+    return !Number.isNaN(time) && time >= start && time < end;
+  };
+  const agents = await listClaudeSubagents(mainFile).catch(() => []);
+  const runs: SubagentRun[] = [];
+  for (const agent of agents) {
+    // Started after the window, or ended before it: none of its commands is in it.
+    if (agent.startedAt && Date.parse(agent.startedAt) >= end) continue;
+    if (agent.endedAt && Date.parse(agent.endedAt) < start) continue;
+    const file = await locateClaudeSubagentFile(mainFile, agent.agentId);
+    if (!file) continue;
+    const read = await readTranscriptProcess(file, 'claude').catch(() => null);
+    if (read?.status !== 'ok') continue;
+    const whole = read.turns.length === 0 ? claudeWholeTurn(read.records) : null;
+    for (const turn of whole ? [whole] : read.turns) {
+      for (const event of turn.events) {
+        if (event.type !== 'tool' || event.kind !== 'run' || event.status === 'running' || !within(event.at)) continue;
+        const detail = claudeItemDetail(read.records, turn, event.id);
+        runs.push({ command: detail?.input ?? event.label, ok: event.status === 'ok', exitCode: typeof detail?.exitCode === 'number' ? detail.exitCode : null, at: event.at });
+      }
+    }
+  }
+  return runs.sort((a, b) => Date.parse(a.at!) - Date.parse(b.at!));
 }

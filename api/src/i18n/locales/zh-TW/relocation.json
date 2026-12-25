@@ -1,0 +1,13 @@
+{
+  "relocation.error.invalid": "位置要是完整的路徑（從 / 開始），而且新舊位置不能一樣。",
+  "relocation.error.fromMissing": "找不到要搬的資料夾，可能已經被搬走或刪掉了。",
+  "relocation.error.fromStillThere": "原本的資料夾還在。資料夾還沒被搬走時，請用「搬移或改名資料夾」。",
+  "relocation.error.toExists": "新位置已經有同名的資料夾或檔案，換一個名稱。",
+  "relocation.error.toMissing": "新位置找不到資料夾，確認選的是搬過去之後的資料夾。",
+  "relocation.error.toParentMissing": "新位置的上一層資料夾不存在。",
+  "relocation.error.intoItself": "不能把資料夾搬進它自己裡面。",
+  "relocation.error.crossDevice": "新位置在另一顆磁碟上，這裡只能在同一顆磁碟裡搬移或改名。",
+  "relocation.error.busy": "這個資料夾裡還有 {count} 個工作階段仍在執行，先結束它們再搬。",
+  "relocation.error.protected": "這個資料夾是 Hestia、系統或家目錄本身使用的，不能搬移。",
+  "relocation.error.notFound": "找不到這次搬移的紀錄。"
+}

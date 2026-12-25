@@ -4,11 +4,13 @@
 // installed. The plaintext password only ever exists in
 // memory for the duration of this process — it's hashed (scrypt) before
 // anything touches disk, so .env never holds a readable password.
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hashPassword } from '../src/auth.js';
+import { parseEnv } from 'node:util';
+import { hashPassword } from '../src/auth/index.js';
 import { writeEnv } from './env-file.js';
-import { hostPlatform } from '../src/host-platform/index.js';
+import { hostPlatform, installedServiceName } from '../src/host-platform/index.js';
 import { localeFromEnv, setDefaultLocale, t } from '../src/i18n/index.js';
 
 // In the terminal's language, like the hestia command.
@@ -120,7 +122,9 @@ async function main(): Promise<void> {
 
     console.log(`\n${t('cli.credentials.written', { path: envPath })}`);
     console.log(t('cli.credentials.hashed'));
-    const restart = hostPlatform().service.restartCommand();
+    // This install's service (HESTIA_SERVICE_NAME in the .env just written;
+    // this script runs without --env-file, so it reads the file itself).
+    const restart = hostPlatform().service.restartCommand(installedServiceName(parseEnv(readFileSync(envPath, 'utf8'))));
     console.log(restart ? t('cli.credentials.restart', { command: restart }) : t('cli.credentials.restartGeneric'));
   } finally {
     reader.close();

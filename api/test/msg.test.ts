@@ -76,6 +76,9 @@ describe('assembleCompleteTurns', () => {
     expect(turns).toHaveLength(2);
     expect(turns[1].assistant.text).toBe('part1\n\npart2');
     expect(turns[1].assistant.at).toBe('4');
+    // When the reply's last text was written; a one-text reply has none.
+    expect(turns[1].assistant.endedAt).toBe('5');
+    expect(turns[0].assistant).not.toHaveProperty('endedAt');
   });
 
   it('drops a trailing user message with no assistant reply yet', () => {

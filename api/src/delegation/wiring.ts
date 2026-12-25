@@ -1,28 +1,29 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
+import { mkdirPrivate, writePrivateFile } from '../files/privateFile.js';
 import path from 'node:path';
 import { DELEGATION_PATH } from '../config.js';
-import { continuity, continuityPorts } from '../continuity/wiring.js';
 import type { Delegation } from '../contract/delegation.js';
+import { sessionLink } from '../contract/links.js';
 import { jsonFileStore } from '@maderaojen/json-file-store';
-import * as launchScreen from '../launch-guard/screen.js';
-import { getLaunchProfileCatalog } from '../launch-profiles.js';
 import { permissionModes } from '../permission-modes/service.js';
 import { t } from '../i18n/index.js';
-import * as push from '../push.js';
-import * as registry from '../registry.js';
+import * as push from '../push/index.js';
+import * as registry from '../registry/index.js';
 import { registerBriefAddendum } from '../services/brief-addendum.js';
 import { registerTmuxEnv } from '../services/tmux-env.js';
+import { profileLabel, spawnedWorkPorts } from '../spawn/child-ports.js';
 import * as spawnSession from '../spawn/session.js';
 import * as spawnWorkspace from '../spawn/workspace.js';
 import { activeConversation } from '../sync/binding.js';
-import { readUpstream } from '../upstream/view.js';
+import { folderInProject } from '../files/project-roots.js';
 import { formatDelegationAddendum, formatDelegatorAddendum } from './brief.js';
 import { createDelegationEngine, decodeDelegationState, emptyDelegationState, type DelegationEngine } from './engine.js';
 import { backfillDelegationOrigins } from './origin-backfill.js';
-import { activeDelegationOf, isTerminal } from './policy.js';
+import { activeDelegationOf, isTerminal, onSameWork } from './policy.js';
 import type { DelegationPorts } from './ports.js';
 import { reportFileOf } from './startup.js';
+import { appSend, checkDelivered, interruptReply } from '../services/app-send.js';
+import { sessionHold } from '../services/session-holds.js';
 
 // The one place delegation/ meets the rest of the app.
 
@@ -38,21 +39,14 @@ function delegationDir(delegation: Pick<Delegation, 'id' | 'briefFile' | 'worksp
 
 async function ensureDelegationDir(delegation: Delegation): Promise<string> {
   const dir = delegationDir(delegation);
-  await mkdir(dir, { recursive: true });
+  await mkdirPrivate(dir);
   // The folder ignores itself, so it never shows up in git (or as uncommitted work).
   await writeFile(path.join(delegation.workspace.path, '.hestia', '.gitignore'), '*\n', { flag: 'wx' }).catch(() => undefined);
   return dir;
 }
 
-async function profileLabel(profileId: string | null): Promise<string | null> {
-  if (!profileId) return null;
-  return (await getLaunchProfileCatalog()).profiles.find((profile) => profile.id === profileId)?.label ?? profileId;
-}
-
 export const delegationPorts: DelegationPorts = {
-  now: () => new Date(),
-  newId: () => randomBytes(4).toString('hex'),
-  newSessionId: () => randomUUID(),
+  ...spawnedWorkPorts(),
 
   async readParent(sessionId) {
     const session = await registry.getSession(sessionId);
@@ -68,69 +62,44 @@ export const delegationPorts: DelegationPorts = {
     };
   },
 
-  async listProfiles() {
-    return (await getLaunchProfileCatalog()).profiles.map((profile) => ({ id: profile.id, label: profile.label }));
-  },
-
-  // Read only, through continuity's own ports: the account-status snapshot
-  // and the limit hits continuity has seen.
-  async readQuota(profileId) {
-    const accountId = (await continuityPorts.listProfiles()).find((profile) => profile.id === profileId)?.accountId ?? null;
-    if (!accountId) return { remainingPercent: null, limitedUntil: null };
-    const [quota, limitedUntil] = await Promise.all([
-      continuityPorts.readQuota(accountId).catch(() => null),
-      continuity.accountLimitedUntil(accountId).catch(() => null),
-    ]);
-    return { remainingPercent: quota?.remainingPercent ?? null, limitedUntil };
-  },
-
   async planWorkspace(input) {
     return { ...(await spawnWorkspace.planWorkspace('delegate', input)), headAtDelivery: null };
   },
 
-  ensureWorkspace: (workspace) => spawnWorkspace.ensureWorkspace(workspace),
+  folderInProject,
+
   workspaceState: (workspace) => spawnWorkspace.workspaceState(workspace),
   deliveryMergedInto: (workspace) => spawnWorkspace.mergedInto(workspace, workspace.headAtDelivery),
   workspaceRemovable: (workspace, options) => spawnWorkspace.removalRefusal(workspace, options),
   removeWorkspace: (workspace, options) => spawnWorkspace.removeWorkspace(workspace, options),
   parentDirty: (parentCwd) => spawnWorkspace.parentDirty(parentCwd),
 
-  readUpstream: (sessionId, conversationId, upTo) => readUpstream(sessionId, conversationId, upTo),
-
   async writeBrief(delegation, content) {
     await ensureDelegationDir(delegation);
-    await writeFile(delegation.briefFile, content, 'utf-8');
+    await writePrivateFile(delegation.briefFile, content);
   },
 
   async writeParentReport(delegation, content) {
     const session = delegation.parentSessionId ? await registry.getSession(delegation.parentSessionId) : null;
     if (!session) throw new Error('the delegating session is gone');
     const dir = path.join(session.cwd, '.hestia', 'delegations', delegation.id);
-    await mkdir(dir, { recursive: true });
+    await mkdirPrivate(dir);
     await writeFile(path.join(session.cwd, '.hestia', '.gitignore'), '*\n', { flag: 'wx' }).catch(() => undefined);
     // Sharing the delegate's folder, report.md is the delegate's own report.
     const file = path.join(dir, path.resolve(dir) === path.dirname(path.resolve(delegation.briefFile)) ? 'report-for-parent.md' : 'report.md');
-    await writeFile(file, content, 'utf-8');
+    await writePrivateFile(file, content);
     return file;
   },
 
   async writeFeedback(delegation, round, content) {
     const file = path.join(await ensureDelegationDir(delegation), `feedback-${round}.md`);
-    await writeFile(file, content, 'utf-8');
+    await writePrivateFile(file, content);
     return file;
   },
 
   async sameWork(sessionId, conversationId) {
     const session = await registry.getSession(sessionId);
-    if (!session) return false;
-    if (!conversationId || session.activeConversationId === conversationId) return true;
-    // Continuity's handoffs end a conversation as provider_switch and go on
-    // in the next one: the same work. Anything else in between is not.
-    const conversations = session.conversations ?? [];
-    const from = conversations.findIndex((conversation) => conversation.id === conversationId);
-    const to = conversations.findIndex((conversation) => conversation.id === session.activeConversationId);
-    if (from < 0 || to <= from) return false;
-    return conversations.slice(from, to).every((conversation) => conversation.endReason === 'provider_switch');
+    return !!session && onSameWork(session, conversationId, new Date());
   },
 
   closeChild: (sessionId, force) => spawnSession.closeSession(sessionId, 'delegation', { force }),
@@ -145,32 +114,25 @@ export const delegationPorts: DelegationPorts = {
   launchPermissionMode: ({ sessionId, profileId, requested, llm }) => permissionModes.launchModeForProfile({
     sessionId, profileId, llm, ...(requested ? { requested } : {}),
   }),
-  readChild: (sessionId) => spawnSession.readSession(sessionId),
-  answerTrust: (sessionId) => spawnSession.answerTrust(sessionId),
-
-  // The app's own send and read-back, as continuity uses them.
-  send: (sessionId, text) => continuityPorts.send(sessionId, text),
-  checkDelivered: (sessionId, text, since) => continuityPorts.checkDelivered(sessionId, text, since),
-  // The launch guard's looks at the pane (ADR 0030), shared with continuity.
-  readScreen: (sessionId) => launchScreen.readScreen(sessionId),
-  skipUpdate: (sessionId) => launchScreen.skipUpdatePrompt(sessionId),
-  interrupt: (sessionId) => continuityPorts.interrupt(sessionId),
+  // The app's own send and read-back (services/app-send.ts).
+  send: (sessionId, text) => appSend(sessionId, text),
+  checkDelivered: (sessionId, text, since) => checkDelivered(sessionId, text, since),
+  interrupt: (sessionId) => interruptReply(sessionId),
 
   firstReplyAfter: (sessionId, since) => spawnSession.firstReplyAfter(sessionId, since),
 
-  // Read-only: a carry-on waiting for the reset, or a handoff going.
-  async continuityBusy(sessionId) {
-    const view = await continuity.getSession(sessionId);
-    return !!(view.pending || view.handoff);
-  },
+  // Read-only: a carry-on waiting for the reset, or a handoff going
+  // (services/session-holds.ts; continuity registers them).
+  continuityBusy: async (sessionId) => (await sessionHold(sessionId)).busy,
+  limitWaitUntil: async (sessionId) => (await sessionHold(sessionId)).waitingUntil,
 
-  async limitWaitUntil(sessionId) {
-    return (await continuity.getSession(sessionId)).pending?.wakeAt ?? null;
-  },
-
-  async notify(delegation, body) {
-    const url = delegation.parentSessionId ? `/session/${delegation.parentSessionId}?delegation=${encodeURIComponent(delegation.id)}` : '/';
-    await push.sendToAll({ title: t('delegation.push.title', { title: delegation.title }), body, url, tag: `delegation:${delegation.id}` });
+  async notify(delegation, body, event) {
+    const url = delegation.parentSessionId ? sessionLink(delegation.parentSessionId, { delegation: delegation.id }) : '/';
+    // Mostly something to approve or accept; shown in the chat that started it.
+    await push.sendToAll(
+      { title: t('delegation.push.title', { title: delegation.title }), body, url, tag: `delegation:${delegation.id}` },
+      { event, ...(delegation.parentSessionId ? { sessionId: delegation.parentSessionId } : {}) },
+    );
   },
 };
 

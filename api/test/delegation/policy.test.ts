@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  allows, branchName, checkWorking, defaultTitle, DEFAULT_PREFERENCES, isTerminal, llmSendBacks, resumedWork, reviewEnds, routeDelivery, slugify,
+  allows, branchName, checkWorking, defaultTitle, DEFAULT_PREFERENCES, isTerminal, llmSendBacks, onSameWork, resumedWork, reviewEnds, routeDelivery, slugify,
   worktreeFolderName,
 } from '../../src/delegation/policy.js';
 import { childView } from './fake-ports.js';
@@ -50,6 +50,21 @@ describe('delegation policy', () => {
     expect(reviewEnds({ parentAlive: true, sameWork: true })).toBeNull();
     expect(reviewEnds({ parentAlive: true, sameWork: false })).toBe('parent_switched');
     expect(reviewEnds({ parentAlive: false, sameWork: false })).toBe('parent_gone');
+  });
+
+  it('a delegating session between conversations is away, not on other work, for ten minutes', () => {
+    const ended = (id: string, endReason: string | null, minutes: number) => ({ id, endReason, endedAt: endReason ? minutesAgo(minutes) : null });
+    const on = (activeConversationId: string | null, ...conversations: ReturnType<typeof ended>[]) => onSameWork({ activeConversationId, conversations }, 'a', now);
+    // Its CLI exited, or a handoff failed: resumed or handed on again soon.
+    expect(on(null, ended('a', 'cli_exit', 2))).toBe(true);
+    expect(on(null, ended('a', 'provider_switch', 2))).toBe(true);
+    expect(on('b', ended('a', 'provider_switch', 2), ended('b', null, 0))).toBe(true);
+    expect(on(null, ended('a', 'provider_switch', 30), ended('b', 'cli_exit', 1))).toBe(true);
+    // Nobody came back.
+    expect(on(null, ended('a', 'cli_exit', 11))).toBe(false);
+    // Other work: cleared, or a new conversation after it.
+    expect(on(null, ended('a', 'clear', 1))).toBe(false);
+    expect(on('b', ended('a', 'cli_exit', 2), ended('b', null, 0))).toBe(false);
   });
 
   it('titles from the first line, cut short', () => {

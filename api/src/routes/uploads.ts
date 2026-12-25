@@ -3,15 +3,15 @@ import path from 'node:path';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer, { MulterError } from 'multer';
 import {
-  attachmentById, extensionFor, IMAGE_TYPES, mimeFor, NOTES_UPLOAD_FOLDER, safeUploadName, withPromptText,
-} from '../attachments.js';
-import { NOTE_UPLOAD_MAX_BYTES, UPLOADS_DIR } from '../config.js';
+  attachmentById, extensionFor, KEPT_UPLOAD_FOLDER, mimeFor, NOTES_UPLOAD_FOLDER, safeUploadName, withPromptText,
+} from '../uploads/attachments.js';
+import { UPLOADS_DIR } from '../config.js';
 import { UPLOAD_MAX_BYTES, type UploadResponse } from '../contract/attachments.js';
-import * as registry from '../registry.js';
-import { sendError } from './errors.js';
-import { acquireUpload, discardUpload, uploadStorage, UploadResourceError, commitUpload, cancelUpload, UPLOAD_TIMEOUT_MS } from '../upload-storage.js';
+import * as registry from '../registry/index.js';
+import { sendError } from '../http/errors.js';
+import { requireSession } from './session-request.js';
+import { acquireUpload, discardUpload, uploadStorage, UploadResourceError, commitUpload, cancelUpload, UPLOAD_TIMEOUT_MS } from '../uploads/storage.js';
 
-const IMAGE_MIME_TYPES: readonly string[] = IMAGE_TYPES.map((type) => type.mime);
 
 export const uploadsRouter = Router();
 
@@ -51,45 +51,33 @@ const sessionUpload = multer({
   defParamCharset: 'utf8',
   limits: { ...multipartLimits, fileSize: UPLOAD_MAX_BYTES },
 });
-const noteUpload = multer({
-  storage: uploadStorage,
-  limits: { ...multipartLimits, fileSize: NOTE_UPLOAD_MAX_BYTES },
-  fileFilter: (_req, file, cb) => {
-    cb(null, IMAGE_MIME_TYPES.includes(file.mimetype));
-  },
-});
 
 // Saves an uploaded file under <UPLOADS_DIR>/<sessionId>/ on this host —
 // the same machine running tmux/the provider CLI — and answers with it as
-// an attachment (attachments.ts), including the text a message puts in to
+// an attachment (uploads/attachments.ts), including the text a message puts in to
 // make the CLI read it. See config.ts's own comment on why a file path is
 // the only viable way to get real bytes to the model through a
 // keystroke-simulation pipeline.
 uploadsRouter.post('/:id/uploads', async (req, res, next) => {
   const sessionId = req.params.id as string;
-  const session = await registry.getSession(sessionId);
-  if (!session) {
-    sendError(res, 404, 'not_found', 'not found');
-    return;
-  }
+  const session = await requireSession(res, sessionId);
+  if (!session) return;
   res.locals.uploadSessionId = session.id;
   next();
 }, boundedUpload(sessionUpload), async (req, res) => {
-  await saveUpload(req, res, res.locals.uploadSessionId as string, { anyFile: true });
+  await saveUpload(req, res, res.locals.uploadSessionId as string);
 });
 
 // Saves the request's file under <UPLOADS_DIR>/<dirName>/ and answers with
 // it as an attachment — plus, for PWAs cached before attachments, its path.
-// An image is `<uuid><ext>`; any other file (`anyFile`) keeps its own name
+// An image is `<uuid><ext>`; any other file keeps its own name
 // in a folder of its own, `<uuid>/<name>`.
-async function saveUpload(req: Request, res: Response, dirName: string, options: { anyFile: boolean }): Promise<void> {
-  const ext = req.file ? extensionFor(req.file.mimetype) : undefined;
-  if (!req.file || (!ext && !options.anyFile)) {
-    sendError(res, 400, 'upload_rejected', 'no file, or file rejected (must be one of: ' + IMAGE_MIME_TYPES.join(', ') + ')', {
-      allowed: IMAGE_MIME_TYPES.join(', '),
-    });
+async function saveUpload(req: Request, res: Response, dirName: string): Promise<void> {
+  if (!req.file) {
+    sendError(res, 400, 'upload_rejected', 'no file');
     return;
   }
+  const ext = extensionFor(req.file.mimetype);
   const id = ext ? `${dirName}/${randomUUID()}${ext}` : `${dirName}/${randomUUID()}/${safeUploadName(req.file.originalname)}`;
   const attachment = attachmentById(id);
   if (!attachment) { await discardUpload(req.file); throw new Error(`uploads can't be kept under ${dirName}`); }
@@ -109,19 +97,20 @@ async function saveUpload(req: Request, res: Response, dirName: string, options:
 // do is a 404, not a path traversal.
 uploadsRouter.get('/:id/uploads/:filename', async (req, res) => {
   const sessionId = req.params.id as string;
-  const session = await registry.getSession(sessionId);
-  if (!session) {
-    sendError(res, 404, 'not_found', 'not found');
-    return;
-  }
+  const session = await requireSession(res, sessionId);
+  if (!session) return;
   sendUpload(res, sessionId, req.params.filename as string);
 });
 
 // Any other file a session's composer attached, as a download: never shown
-// inline, whatever it holds. Only an id attachments.ts accepts is read.
+// inline, whatever it holds. Only an id uploads/attachments.ts accepts is read.
 uploadsRouter.get('/:id/uploads/:dir/:name', async (req, res) => {
   const session = await registry.getSession(req.params.id as string);
-  const attachment = session ? attachmentById(`${session.id}/${req.params.dir as string}/${req.params.name as string}`) : null;
+  sendFileUpload(res, session ? attachmentById(`${session.id}/${req.params.dir as string}/${req.params.name as string}`) : null);
+});
+
+// A file (not an image) as a download, if `attachment` names one.
+function sendFileUpload(res: Response, attachment: ReturnType<typeof attachmentById>): void {
   if (!attachment || attachment.kind !== 'file' || !attachment.name) {
     sendError(res, 404, 'not_found', 'not found');
     return;
@@ -134,7 +123,7 @@ uploadsRouter.get('/:id/uploads/:dir/:name', async (req, res) => {
   res.sendFile(attachment.id, { root: UPLOADS_DIR, headers }, (err) => {
     if (err && !res.headersSent) sendError(res, 404, 'not_found', 'not found');
   });
-});
+}
 
 // Sends <UPLOADS_DIR>/<dirName>/<basename of filename>, if it's one of the
 // image types uploads accept.
@@ -162,17 +151,32 @@ function sendUpload(res: Response, dirName: string, requested: string): void {
   });
 }
 
-// Images attached to notes, kept apart from any tmux session: a note can
-// be written outside one (the inbox) and moved between projects, so its
-// image belongs to neither. Mounted at /api/notes.
+// Images attached to notes while there was 便箋 (gone, ADR 0129): messages a
+// note was put into still show theirs. Read only. Mounted at /api/notes.
 export const noteUploadsRouter = Router();
-
-noteUploadsRouter.post('/uploads', boundedUpload(noteUpload), async (req, res) => {
-  await saveUpload(req, res, NOTES_UPLOAD_FOLDER, { anyFile: false });
-});
 
 noteUploadsRouter.get('/uploads/:filename', (req, res) => {
   sendUpload(res, NOTES_UPLOAD_FOLDER, req.params.filename as string);
+});
+
+// Uploads tied to no session (capability kept_uploads): what a ticket's
+// 退回 shows with its reason (docs/specs/work-ledger.md §7 「退回附的東西」)
+// stays as long as the ticket, while a session's uploads go a day after the
+// session is purged (extensions/upkeep). Any file, as a session's
+// composer takes; kept under <UPLOADS_DIR>/kept/, which the upkeep never
+// sweeps. Mounted at /api/uploads.
+export const keptUploadsRouter = Router();
+
+keptUploadsRouter.post('/', boundedUpload(sessionUpload), async (req, res) => {
+  await saveUpload(req, res, KEPT_UPLOAD_FOLDER);
+});
+
+keptUploadsRouter.get(`/${KEPT_UPLOAD_FOLDER}/:filename`, (req, res) => {
+  sendUpload(res, KEPT_UPLOAD_FOLDER, req.params.filename as string);
+});
+
+keptUploadsRouter.get(`/${KEPT_UPLOAD_FOLDER}/:dir/:name`, (req, res) => {
+  sendFileUpload(res, attachmentById(`${KEPT_UPLOAD_FOLDER}/${req.params.dir as string}/${req.params.name as string}`));
 });
 
 // A too-large file (or too many files) throws a MulterError that would
@@ -191,4 +195,4 @@ function multerErrorAsBadRequest(err: unknown, _req: Request, res: Response, nex
 }
 
 uploadsRouter.use(multerErrorAsBadRequest);
-noteUploadsRouter.use(multerErrorAsBadRequest);
+keptUploadsRouter.use(multerErrorAsBadRequest);

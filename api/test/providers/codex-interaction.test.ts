@@ -37,6 +37,20 @@ describe('readCodexInteraction (Codex CLI 0.161.0 captures)', () => {
     expect(readCodexInteraction(narrow)!.screen.options[1]!.label).toBe("Yes, and don't ask again for commands that start with `touch probe.txt`");
   });
 
+  it('reads the 0.164.0 approval the same way, wide and narrow', () => {
+    const capture164 = (screen: string) => readFileSync(path.join(import.meta.dirname, '..', 'fixtures', 'interaction-prompts', `codex.${screen}.0.164.0.txt`), 'utf8');
+    const wide = readCodexInteraction(capture164('perm-exec'))!;
+    expect(wide).toMatchObject({ toolName: 'exec_command', cursor: 0, screen: { title: 'Would you like to run the following command?' } });
+    expect(wide.screen.detail).toBe('Environment: local\nReason: Allow creating probe.txt in the current workspace?\n$ touch probe.txt');
+    const labels = wide.screen.options.map((option) => option.label);
+    expect(labels).toEqual(['Yes, proceed', 'Yes, and don\'t ask again for commands that start with `touch probe.txt`', 'No, and tell Codex what to do differently']);
+    const narrow = readCodexInteraction(capture164('perm-exec-narrow'))!;
+    expect(narrow.screen.options.map((option) => option.label)).toEqual(labels);
+    expect(narrow.cursor).toBe(2);
+    expect(readCodexInteraction(capture164('perm-exec-cursor-no'))?.cursor).toBe(2);
+    expect(readCodexInteraction(capture164('idle-after'))).toBeNull();
+  });
+
   it('is answered by moving the cursor and pressing Enter, as Codex takes it', async () => {
     // A terminal where Up/Down move the marker, as Codex 0.161.0 does.
     let screen = capture('perm-exec-cursor-no');

@@ -136,6 +136,26 @@ describe('switching by name (Claude Code, Agy)', () => {
   });
 });
 
+describe('Agy 1.5.3 (isolated tmux, 2026-11-13)', () => {
+  it('parses `agy models`, its "Fetching…" line now on stderr', () => {
+    const models = parseAgyModels(fixture('agy.models.1.5.3.txt'));
+    expect(models).toHaveLength(17);
+    expect(models[0]).toEqual({ id: 'gemini-4-argon-medium', label: 'Gemini 4 Argon (Medium)', efforts: [], defaultEffort: null, isDefault: false });
+    expect(models.map((model) => model.id)).toContain('gpt-oss-120b-medium');
+  });
+
+  it('reads its /model answers: set, then an invalid id', async () => {
+    const set = fixture('agy.set.1.5.3.txt');
+    const invalid = fixture('agy.invalid.1.5.3.txt');
+    const medium: ModelOption = { id: 'gemini-3.8-flash-medium', label: 'Gemini 3.8 Flash (Medium)', efforts: [], defaultEffort: null, isDefault: false };
+    const before = set.slice(0, set.indexOf('  ⎿  Model set to'));
+    const ok = scriptedTerminal(before, () => set);
+    expect(await agyModels.switchModel(ok.terminal, medium, null)).toEqual({ status: 'switched', label: 'Gemini 3.8 Flash (Medium)', effort: null });
+    const bad = scriptedTerminal(set, () => invalid);
+    expect((await agyModels.switchModel(bad.terminal, { ...medium, id: 'nosuchmodel-xyz' }, null)).status).toBe('rejected');
+  });
+});
+
 describe('switching through Codex menus', () => {
   // Codex 0.157.1 as captured: /model opens the model menu, a digit opens
   // that model's effort menu, a digit there switches.

@@ -2,20 +2,22 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadTheAppFirst } from './cold-load.js';
 import request from 'supertest';
 import { APP_WEBVIEW_ORIGINS, DEFAULT_CORS_ALLOWED_ORIGINS, DEFAULT_FRONTEND_ORIGIN } from '../src/config.js';
 
 // Same mocking shape as registry.test.ts / polling.test.ts: never let this
 // suite shell out to a real tmux binary.
-vi.mock('../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
-  capturePane: vi.fn(async () => ''),
-  getPaneSize: vi.fn(async () => null),
-  sendText: vi.fn(async () => {}),
+vi.mock('../src/multiplexer/index.js', () => ({
+  multiplexerMeta: () => ({ id: 'tmux', capabilities: ['external_sessions', 'shell_context'] }),
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
+  readScreen: vi.fn(async () => ''),
+  screenSize: vi.fn(async () => null),
+  submitText: vi.fn(async () => {}),
   sendKey: vi.fn(async () => {}),
-  sendCommandLine: vi.fn(async () => {}),
+  runCommandLine: vi.fn(async () => {}),
   CONTROL_KEYS: ['Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab'],
 }));
 
@@ -24,8 +26,8 @@ vi.mock('../src/tmux.js', () => ({
 // but the error-handler test below gets real registry behavior (backed by
 // the temp HESTIA_STATE_DIR), while still letting one call be forced
 // to reject to exercise the error-handling middleware.
-vi.mock('../src/registry.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/registry.js')>();
+vi.mock('../src/registry/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/registry/index.js')>();
   return { ...actual, listSessions: vi.fn(actual.listSessions) };
 });
 
@@ -36,18 +38,20 @@ const ALLOWED_ORIGIN = DEFAULT_FRONTEND_ORIGIN;
 let stateDir: string;
 let createApp: typeof import('../src/server.js').createApp;
 let allowedOrigins: typeof import('../src/server.js').allowedOrigins;
-let auth: typeof import('../src/auth.js');
-let registry: typeof import('../src/registry.js');
+let auth: typeof import('../src/auth/index.js');
+let registry: typeof import('../src/registry/index.js');
+
+loadTheAppFirst();
 
 beforeEach(async () => {
   vi.resetModules();
   stateDir = await mkdtemp(path.join(os.tmpdir(), 'hestia-server-test-'));
   process.env.HESTIA_STATE_DIR = stateDir;
   process.env.AUTH_USERNAME = 'alice';
-  auth = await import('../src/auth.js');
+  auth = await import('../src/auth/index.js');
   process.env.AUTH_PASSWORD_HASH = auth.hashPassword('correct-horse-battery-staple');
   ({ createApp, allowedOrigins } = await import('../src/server.js'));
-  registry = await import('../src/registry.js');
+  registry = await import('../src/registry/index.js');
 });
 
 afterEach(async () => {
@@ -138,16 +142,16 @@ describe('CORS', () => {
     expect(res.status).toBe(204);
     expect(res.headers['access-control-allow-origin']).toBe(ALLOWED_ORIGIN);
     expect(res.headers['access-control-allow-methods']).toBe('GET,POST,PUT,PATCH,DELETE,OPTIONS');
-    expect(res.headers['access-control-allow-headers']).toBe('Content-Type, Authorization');
+    expect(res.headers['access-control-allow-headers']).toBe('Content-Type, Authorization, Idempotency-Key');
   });
 
-  // Production calls this API cross-origin, so every PATCH route (note
-  // edit, session/project rename) is dead in the browser unless the
+  // Production calls this API cross-origin, so every PATCH route
+  // (session/project rename) is dead in the browser unless the
   // preflight lists PATCH — same-origin tests never see it.
   it('allows PATCH in the preflight so cross-origin edits/renames are not blocked', async () => {
     const app = webApp();
     const res = await request(app)
-      .options('/api/projects/p1/notes/n1')
+      .options('/api/projects/p1')
       .set('Origin', ALLOWED_ORIGIN)
       .set('Access-Control-Request-Method', 'PATCH');
     expect(res.status).toBe(204);
@@ -294,24 +298,7 @@ describe('requireAuth gate', () => {
     const app = createApp();
     const token = auth.issueSessionToken();
     expect((await request(app).get('/api/sessions').set('Cookie', `hestia_session=${token}`)).status).toBe(401);
-    expect((await request(app).post('/api/notes/uploads').set('Cookie', `hestia_session=${token}`)).status).toBe(401);
-  });
-
-  it('has the architecture map only when a folder is configured, and behind the login', async () => {
-    const token = auth.issueSessionToken();
-    expect((await request(createApp()).get('/api/architecture').set('Authorization', `Bearer ${token}`)).status).toBe(404);
-
-    process.env.HESTIA_ARCHITECTURE_DIR = stateDir;
-    try {
-      const app = createApp();
-      expect((await request(app).get('/api/architecture')).status).toBe(401);
-      // Mounted: the folder just has no vision.json yet.
-      const res = await request(app).get('/api/architecture').set('Authorization', `Bearer ${token}`);
-      expect(res.status).toBe(404);
-      expect(res.body.code).toBe('not_found');
-    } finally {
-      delete process.env.HESTIA_ARCHITECTURE_DIR;
-    }
+    expect((await request(app).post('/api/uploads').set('Cookie', `hestia_session=${token}`)).status).toBe(401);
   });
 
   it('passes through with a valid bearer token, and 401s a garbage one', async () => {

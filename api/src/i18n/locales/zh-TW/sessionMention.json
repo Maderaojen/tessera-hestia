@@ -1,0 +1,4 @@
+{
+  "sessionMention.push.limitTitle": "工作階段之間的傳話已暫停",
+  "sessionMention.push.limitBody": "「{a}」和「{b}」已自動來回 {rounds} 次，請決定下一步。"
+}

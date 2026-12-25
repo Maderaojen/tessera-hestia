@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { readClaudeSuggestion, stripAnsi } from '../../src/providers/claude-suggestion.js';
+import { readClaudeSuggestion } from '../../src/providers/claude-suggestion.js';
+import { stripAnsi } from '../../src/providers/pane-ansi.js';
 import { claudeAdapter } from '../../src/providers/claude.js';
 import { readClaudeInteraction } from '../../src/providers/claude-interaction.js';
 
@@ -83,7 +84,7 @@ describe('readClaudeSuggestion', () => {
   });
 });
 
-// The rest of the app reads the pane without attributes (polling.ts,
+// The rest of the app reads the pane without attributes (polling/index.ts,
 // services/messages.ts): there the suggestion looks like a typed draft, and
 // none of those readings may change because of it.
 describe('ghost text and the plain-text pane readings', () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { emptyActiveMirror, newSegment } from '../src/registry/segments.js';
-import type { ConversationSegment } from '../src/types.js';
+import type { ConversationSegment } from '../src/records/types.js';
 
 describe('newSegment', () => {
   it('opens an empty, unbound segment numbered after the highest existing one', () => {

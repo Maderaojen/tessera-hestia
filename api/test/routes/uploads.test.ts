@@ -2,28 +2,27 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import path from 'node:path';
 import { request as httpRequest } from 'node:http';
 import { once } from 'node:events';
-import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../../src/server.js';
-import { issueSessionToken } from '../../src/auth.js';
+import { issueSessionToken } from '../../src/auth/index.js';
 import { UPLOADS_DIR } from '../../src/config.js';
 import { UPLOAD_MAX_BYTES } from '../../src/contract/attachments.js';
-import type { ManagedSession } from '../../src/types.js';
+import type { ManagedSession } from '../../src/records/types.js';
 
-vi.mock('../../src/tmux.js', () => ({
-  newSession: vi.fn(async () => {}),
-  killSession: vi.fn(async () => {}),
-  listManagedSessionNames: vi.fn(async () => [] as string[]),
-  capturePane: vi.fn(async () => ''),
-  getPaneSize: vi.fn(async () => null),
-  sendText: vi.fn(async () => {}),
+vi.mock('../../src/multiplexer/index.js', () => ({
+  openSession: vi.fn(async () => {}),
+  closeSession: vi.fn(async () => {}),
+  listSessionNames: vi.fn(async () => [] as string[]),
+  readScreen: vi.fn(async () => ''),
+  screenSize: vi.fn(async () => null),
+  submitText: vi.fn(async () => {}),
   sendKey: vi.fn(async () => {}),
-  sendCommandLine: vi.fn(async () => {}),
+  runCommandLine: vi.fn(async () => {}),
   CONTROL_KEYS: ['Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab'],
 }));
 
-vi.mock('../../src/registry.js', () => ({
+vi.mock('../../src/registry/index.js', () => ({
   createSession: vi.fn(),
   getSession: vi.fn(),
   listSessions: vi.fn(),
@@ -32,7 +31,7 @@ vi.mock('../../src/registry.js', () => ({
   reconcile: vi.fn(async () => {}),
 }));
 
-const registry = await import('../../src/registry.js');
+const registry = await import('../../src/registry/index.js');
 
 function makeSession(overrides: Partial<ManagedSession> = {}): ManagedSession {
   return {
@@ -241,26 +240,13 @@ describe('note images (/api/notes/uploads)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('saves an image under UPLOADS_DIR/notes/, tied to no session', async () => {
-    const res = await request(createApp())
+  it('takes no new one, and serves one from before back', async () => {
+    const app = createApp();
+    const posted = await request(app)
       .post('/api/notes/uploads')
       .set('Authorization', auth)
       .attach('file', Buffer.from('fake-png-bytes'), { filename: 'photo.png', contentType: 'image/png' });
-
-    expect(res.status).toBe(201);
-    expect(path.dirname(res.body.path)).toBe(dir);
-    expect(readFileSync(res.body.path, 'utf8')).toBe('fake-png-bytes');
-    expect(res.body.attachment).toMatchObject({ id: `notes/${path.basename(res.body.path as string)}`, url: expect.stringMatching(/^\/notes\/uploads\//) });
-    expect(registry.getSession).not.toHaveBeenCalled();
-  });
-
-  it('refuses what isn\'t an image, and serves one back', async () => {
-    const app = createApp();
-    const rejected = await request(app)
-      .post('/api/notes/uploads')
-      .set('Authorization', auth)
-      .attach('file', Buffer.from('#!/bin/sh'), { filename: 'x.sh', contentType: 'application/x-sh' });
-    expect(rejected.status).toBe(400);
+    expect(posted.status).toBe(404);
 
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, 'n.png'), Buffer.from('fake-png-bytes'));
@@ -272,6 +258,47 @@ describe('note images (/api/notes/uploads)', () => {
   });
 });
 
+
+describe('kept uploads (/api/uploads): files that outlive any session', () => {
+  const dir = path.join(UPLOADS_DIR, 'kept');
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('saves an image or any other file under UPLOADS_DIR/kept/, tied to no session, and serves it back', async () => {
+    const app = createApp();
+    const image = await request(app)
+      .post('/api/uploads')
+      .set('Authorization', auth)
+      .attach('file', Buffer.from('fake-png-bytes'), { filename: 'shot.png', contentType: 'image/png' });
+    expect(image.status).toBe(201);
+    expect(path.dirname(image.body.path)).toBe(dir);
+    expect(image.body.attachment).toMatchObject({ kind: 'image', id: `kept/${path.basename(image.body.path as string)}`, promptText: image.body.path });
+    const served = await request(app).get(`/api${image.body.attachment.url as string}`).set('Authorization', auth);
+    expect(served.status).toBe(200);
+    expect(served.headers['content-type']).toContain('image/png');
+
+    const file = await request(app)
+      .post('/api/uploads')
+      .set('Authorization', auth)
+      .attach('file', Buffer.from('a,b'), { filename: '數據 1.csv', contentType: 'text/csv' });
+    expect(file.status).toBe(201);
+    expect(file.body.attachment).toMatchObject({ kind: 'file', name: '數據_1.csv' });
+    const download = await request(app).get(`/api${file.body.attachment.url as string}`).set('Authorization', auth);
+    expect(download.status).toBe(200);
+    expect(download.headers['content-type']).toBe('application/octet-stream');
+    expect(registry.getSession).not.toHaveBeenCalled();
+  });
+
+  it('404s on what names no kept upload', async () => {
+    const app = createApp();
+    for (const bad of ['/api/uploads/kept/' + encodeURIComponent('../../etc/passwd'), '/api/uploads/kept/missing.png', '/api/uploads/kept/not-a-uuid/a.txt']) {
+      const res = await request(app).get(bad).set('Authorization', auth);
+      expect(res.status, bad).toBe(404);
+    }
+  });
+});
 
 describe('upload cancellation admission', () => {
   it.each([false, true])('releases aborted upload slots (file started: %s)', async (fileStarted) => {
@@ -289,20 +316,12 @@ describe('upload cancellation admission', () => {
       return client;
     });
     try {
-      let status = 0;
-      for (let attempt = 0; attempt < 40; attempt++) {
-        status = (await request(app).post('/api/sessions/sess-1/uploads').set('Authorization', auth)).status;
-        if (status === 429) break;
-        await delay(5);
-      }
-      expect(status).toBe(429);
+      const statusOfAnother = async () => (await request(app).post('/api/sessions/sess-1/uploads').set('Authorization', auth)).status;
+      // Until both uploads hold their slots.
+      await vi.waitFor(async () => expect(await statusOfAnother()).toBe(429), { timeout: 2_000, interval: 5 });
       clients.forEach((client) => client.destroy());
-      for (let attempt = 0; attempt < 40; attempt++) {
-        status = (await request(app).post('/api/sessions/sess-1/uploads').set('Authorization', auth)).status;
-        if (status === 400) break;
-        await delay(5);
-      }
-      expect(status).toBe(400);
+      // Until their slots are given back.
+      await vi.waitFor(async () => expect(await statusOfAnother()).toBe(400), { timeout: 2_000, interval: 5 });
     } finally { clients.forEach((client) => client.destroy()); await new Promise<void>((resolve) => server.close(() => resolve())); }
   });
 });

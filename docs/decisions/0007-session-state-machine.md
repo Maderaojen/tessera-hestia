@@ -1,7 +1,7 @@
 # ADR 0007：Session 狀態機（CLI 生命週期 × 這一輪的階段）
 
 - 狀態：已實作
-- 更新：2026-10-15
+- 更新：2026-10-30
 - 英文版：[0007-session-state-machine.en.md](0007-session-state-machine.en.md)
 
 使用者同意「待確認」四點全部照提案。三段都已實作：第 1 段（純函式）；第 2 段（資料結構拆分：`status` 只剩生命週期、新增 `turnPhase`、讀取時遷移、公開 API 相容欄位）；第 3 段（前端統一：燈號改看 `activity`、新增「可能卡住」燈號，停止鈕與恢復對話確認文字改看 `turnPhase`）。
@@ -78,6 +78,8 @@ nextTurn(current, observation) → { phase, effects[] }
 | `replying` | 紀錄檔又有變動 | `replying` | 清卡住提示 |
 | `replying` / `awaiting_approval` | 按停止 | `idle` | 送 Esc、背景匯入被中斷的一輪；記一筆事件（有沒有看到中斷標記） |
 | `replying` / `awaiting_approval` | `/resume`（手動解鎖） | `idle` | 清待確認工具、清提示 |
+| `replying` / `awaiting_approval` | CLI 收回這次送出（回覆開始前的 Esc：文字回到它的輸入框，紀錄檔沒有回覆） | `idle` | 清待確認工具、清提示；送出標成收回、列給使用者；記一筆事件 |
+| `idle`（停止之後） | 同上 | `idle` | 送出標成收回、列給使用者 |
 | 任何 | `runtime` 離開 `ready` | `idle` | 清待確認工具、清提示、清觀察值 |
 
 表裡沒有的組合一律不轉換，並在測試中逐一確認。
@@ -91,6 +93,8 @@ nextTurn(current, observation) → { phase, effects[] }
 `registry.applyTurnTransition(sessionId, conversationId, result)`：套用上面函式的結果、一次寫入、一次推送 SSE。其他地方不再直接寫 `turn.phase`、`pendingInteraction`、卡住提示。`runtime` 的寫入維持在既有的啟動／clear／resume／對帳函式中，但集中檢查允許的轉換。
 
 實作（第 2 段）：寫入入口是 `sync/turnEffects.ts` 的 `applyTurnEffects`（`turnPhase` 只由 `enter_phase` 改變）；`status` 的每次寫入都經過 `registry.ts` 的 `lifecycleTransition`，對照 `LIFECYCLE_TRANSITIONS` 檢查，非預期的轉換只記警告、照樣套用。`runtime_left_ready` 由 `applyRuntimeLeftReady` 在 CLI 結束、對帳發現 tmux 消失、開始 `/clear` 或切換對話時送出。
+
+進入 `idle` 時同時記下是什麼結束了這一輪（`turnEndedBy`，2026-10-25）：對話紀錄自己說結束（`transcript`）、CLI 的紀錄無法判斷時靠安靜（`quiescence`）、對話紀錄還在中途但畫面閒置的保險（`pane`）、停止鈕（`stop`）、手動解鎖（`manual_resume`）、CLI 收回了這次送出（`cancelled`，2026-10-30）。只有前兩種算「回覆完成」，推播只看這兩種。
 
 ### 4. 拆開 `lastUserMessageAt` 的用途
 

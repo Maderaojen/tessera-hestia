@@ -1,0 +1,5 @@
+[
+  { "rule": "tmux-exec", "file": "external-tmux/servers.ts", "reason": "Moving in a tmux opened outside Hestia is tmux's own feature; it is loaded only when the multiplexer has externalSessions (main.ts)." },
+  { "rule": "tmux-exec", "file": "cli/delegate.ts", "reason": "hestia delegate, run inside a session, asks tmux which session it is in; to read an id Hestia hands the session instead (ADR 0079, open questions)." },
+  { "rule": "tmux-exec", "file": "cli/main.ts", "reason": "hestia open attaches the person's own terminal to the session with tmux attach; to take the attach command from the backend instead (ADR 0079, open questions)." }
+]

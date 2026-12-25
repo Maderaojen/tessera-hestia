@@ -5,7 +5,7 @@ import type {
   PermissionModeUnavailability, SessionPermissionModesPatch, SessionPermissionModesResponse,
 } from '../contract/permissions.js';
 import type { RuntimeId } from '../contract/runtimes.js';
-import { getLaunchProfileCatalog } from '../launch-profiles.js';
+import { getLaunchProfileCatalog } from '../launch-profiles/index.js';
 import { getRuntimeDriver, getRuntimeDriverForProvider, runtimeDrivers } from '../runtimes/index.js';
 import { supportedPermissionModes, unavailablePermissionModes, usablePermissionModes } from '../runtimes/launch.js';
 import { refreshCodexSandboxIfStale } from './codex-sandbox.js';

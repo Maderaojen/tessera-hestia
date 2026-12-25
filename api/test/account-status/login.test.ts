@@ -2,9 +2,9 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { claudeLoginProtocol, isLoginUrl, visibleText } from '../../src/account-status/claude-login.js';
+import { claudeLoginProtocol, isLoginUrl, visibleText } from '../../src/account-readers/claude-login.js';
 import { LoginError, LoginFlows, loginEnv, type LoginDeps } from '../../src/account-status/login.js';
-import type { AccountRef } from '../../src/account-status/types.js';
+import type { AccountRef } from '../../src/account-readers/types.js';
 
 const FAKE = path.join(import.meta.dirname, 'fixtures', 'fake-claude-login.mjs');
 const CODE = 'goodcode-0123456789#state-abc';
@@ -38,13 +38,8 @@ function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
-async function waitUntil(check: () => boolean, ms = 3000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!check()) {
-    if (Date.now() > end) throw new Error('timed out');
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
+/** Waits until the process is gone. */
+const gone = (pid: number) => vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 3_000, interval: 20 });
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), 'login-flow-'));
@@ -150,7 +145,7 @@ describe('LoginFlows with a fake CLI', () => {
     const { pid } = await info();
     expect(alive(pid)).toBe(true);
     expect(flows.cancel(started.loginId)).toBe(true);
-    await waitUntil(() => !alive(pid));
+    await gone(pid);
     expect(flows.cancel(started.loginId)).toBe(false);
     expect(logs).toContain('native:claude:default cancelled');
   });
@@ -159,7 +154,7 @@ describe('LoginFlows with a fake CLI', () => {
     flows = makeFlows({ promptTimeoutMs: 300 });
     await expect(flows.start(account({ FAKE_LOGIN_MODE: 'hang' }), claudeLoginProtocol, null)).rejects.toMatchObject({ code: 'login_start_failed' });
     const { pid } = await info();
-    await waitUntil(() => !alive(pid));
+    await gone(pid);
     await expect(flows.start(account({ FAKE_LOGIN_MODE: 'nourl' }), claudeLoginProtocol, null)).rejects.toMatchObject({ code: 'login_start_failed' });
     expect(flows.activeFor('native:claude:default')).toBe(false);
   });
@@ -168,7 +163,7 @@ describe('LoginFlows with a fake CLI', () => {
     flows = makeFlows({ loginTimeoutMs: 400 });
     const started = await flows.start(account(), claudeLoginProtocol, null);
     const { pid } = await info();
-    await waitUntil(() => !alive(pid));
+    await gone(pid);
     expect(flows.activeFor('native:claude:default')).toBe(false);
     await expect(flows.submit(started.loginId, CODE)).rejects.toMatchObject({ code: 'login_not_found' });
     expect(logs).toContain('native:claude:default timed out');

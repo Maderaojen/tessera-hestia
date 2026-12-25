@@ -2,7 +2,7 @@
   "model.option.claudeDefault": "Default (account's choice)",
   "model.switch.agyRejected": "Agy doesn't accept the model \"{model}\"",
   "model.switch.answered": "{cli} answered: {answer}",
-  "model.switch.claudeConfirmCancelled": "Claude Code asks to confirm: {question} (cancelled, not switched; switch in the terminal to go ahead)",
+  "model.switch.claudeConfirmCancelled": "Claude Code asked to confirm: {question}. Cancelled without switching; to switch, use the terminal",
   "model.switch.claudeConfirmStuck": "Claude Code asks to confirm \"{question}\", and that couldn't be cancelled",
   "model.switch.claudeNotFound": "Claude Code can't find the model \"{model}\"; this account may not be able to use it",
   "model.switch.codexDifferent": "Codex switched to {model}, not what was chosen",

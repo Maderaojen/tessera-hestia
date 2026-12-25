@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rename, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import * as projectStore from '../../src/project-store.js';
-import { turnGitChanges } from '../../src/process/git.js';
-import type { ConversationSegment, ManagedSession, Turn } from '../../src/types.js';
+import * as projectStore from '../../src/project-store/index.js';
+import { turnGitChanges, uncommittedChangedSince } from '../../src/process/git.js';
+import { provideSpawnedRecords } from '../../src/spawn/records.js';
+import type { ConversationSegment, ManagedSession, Turn } from '../../src/records/types.js';
 
 let repo: string;
 
@@ -17,6 +18,8 @@ function commit(file: string, message: string, at: string): void {
 }
 
 beforeEach(async () => {
+  // The project's roots include its spawns' worktrees (files/project-roots.ts): none here.
+  provideSpawnedRecords({ delegations: async () => [], forks: async () => [] });
   repo = await realpath(await mkdtemp(path.join(os.tmpdir(), 'hestia-turn-git-')));
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
   await writeFile(path.join(repo, 'a.txt'), '1');
@@ -92,5 +95,29 @@ describe('turnGitChanges', () => {
   it('has nothing for a turn the conversation does not have', async () => {
     const { session, conversation } = fixture();
     expect(await turnGitChanges(session, conversation, 9)).toBeNull();
+  });
+});
+
+describe('uncommittedChangedSince', () => {
+  const old = new Date('2026-10-12T00:30:00Z');
+  it('counts files changed and not committed that were written since then, however they were (a shell command too)', async () => {
+    // c.txt (untracked) and a.txt (modified) written now; b.txt modified but last written before.
+    await writeFile(path.join(repo, 'a.txt'), '3');
+    await writeFile(path.join(repo, 'b.txt'), '2');
+    await utimes(path.join(repo, 'b.txt'), old, old);
+    expect(await uncommittedChangedSince(repo, '2026-10-12T01:00:00Z')).toBe(2);
+    // Nothing written since a time in the future.
+    expect(await uncommittedChangedSince(repo, new Date(Date.now() + 60_000).toISOString())).toBe(0);
+  });
+
+  it('leaves out a deleted file, counts a renamed one by its new name, and says 0 where git can\'t', async () => {
+    await rm(path.join(repo, 'c.txt'));
+    await unlink(path.join(repo, 'b.txt'));
+    await rename(path.join(repo, 'a.txt'), path.join(repo, 'e.txt'));
+    execFileSync('git', ['add', '-A'], { cwd: repo });
+    // a.txt → e.txt renamed (its time is when it was written last, so take a time before that); b.txt deleted.
+    expect(await uncommittedChangedSince(repo, '2026-01-01T00:00:00Z')).toBe(1);
+    expect(await uncommittedChangedSince(os.tmpdir(), '2026-01-01T00:00:00Z')).toBe(0);
+    expect(await uncommittedChangedSince(repo, 'not a time')).toBe(0);
   });
 });

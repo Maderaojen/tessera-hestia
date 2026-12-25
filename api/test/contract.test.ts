@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { API_CAPABILITIES, ERROR_CODES, RECAP_ERROR_CODES, RECAP_STATUSES, RUNTIME_IDS, RUNTIME_LABELS, TRASH_LAST_MESSAGE_CHARS } from '../src/contract/index.js';
-import { errorBody } from '../src/routes/errors.js';
+import { API_CAPABILITIES, ERROR_CODES, RECAP_CAPABILITIES, RECAP_ERROR_CODES, RECAP_REQUEST_ERROR_CODES, RECAP_STATUSES, RUNTIME_IDS, RUNTIME_LABELS, TRASH_LAST_MESSAGE_CHARS } from '../src/contract/index.js';
+import { errorBody } from '../src/http/errors.js';
 import { getRuntimeDriver, runtimeDrivers } from '../src/runtimes/index.js';
 
 const CONTRACT_DIR = path.join(import.meta.dirname, '../src/contract');
@@ -55,8 +55,12 @@ describe('the shared contract', () => {
   });
 
   it('declares conversation recaps: their capability, error codes and statuses', () => {
-    expect(API_CAPABILITIES).toContain('recap');
-    for (const code of ['recap_disabled', 'recap_unavailable', 'recap_item_not_found']) expect(ERROR_CODES).toContain(code);
+    // The recap module's own, not the core's (src/extensions/recap/).
+    expect(RECAP_CAPABILITIES).toEqual(['recap']);
+    expect(API_CAPABILITIES).not.toContain('recap');
+    // The recap module's own codes, not the core's (contract/recap.ts).
+    for (const code of RECAP_REQUEST_ERROR_CODES) expect(ERROR_CODES).not.toContain(code);
+    expect(RECAP_REQUEST_ERROR_CODES).toEqual(['recap_disabled', 'recap_unavailable', 'recap_item_not_found']);
     expect(RECAP_STATUSES).toEqual(['implemented', 'accepted', 'planned', 'not_implemented', 'uncertain']);
     expect(RECAP_ERROR_CODES).toEqual(['invalid_output', 'run_failed', 'run_timeout', 'account_limited', 'model_rejected', 'profile_unavailable', 'runner_unavailable']);
   });

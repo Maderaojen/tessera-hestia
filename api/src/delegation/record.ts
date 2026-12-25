@@ -1,7 +1,7 @@
 import type {
   Delegation, DelegationLimits, DelegationParentEvent, DelegationPreferences, DelegationReport, DelegationStatus,
 } from '../contract/delegation.js';
-import { isTerminal, type NotifyLevel } from './policy.js';
+import { isTerminal, type DelegationPushEvent } from './policy.js';
 import type { DelegationPorts } from './ports.js';
 import { t } from '../i18n/index.js';
 
@@ -15,8 +15,9 @@ export type StepContext = {
   preferences: DelegationPreferences;
   limits: DelegationLimits;
   now: Date;
-  // Pushed to the user: 'key' always, 'all' only with notify 'all'.
-  notify(delegation: Delegation, body: string, level?: NotifyLevel): void;
+  // Pushed to the user, by its event (contract/pushTiers.ts; needs_you by
+  // default): progress only with notify 'all' — and it is fyi, never pushed.
+  notify(delegation: Delegation, body: string, event?: DelegationPushEvent): void;
 };
 
 export function since(ctx: StepContext, iso: string | null): number {

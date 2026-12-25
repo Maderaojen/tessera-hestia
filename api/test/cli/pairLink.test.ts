@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { parseConnectLink } from '../../src/contract/index.js';
 import { appLinkScheme } from '../../src/config.js';
-import { frontendOrigin, isTailnetUrl, pairBackendUrl, pairingLink, pairingLinks, pairLinkKinds, phoneReachHint } from '../../src/cli/pairLink.js';
+import { phoneReachHint } from '../../src/cli/pairLink.js';
+import { frontendOrigin, isTailnetUrl, listedWebFrontend, pairBackendUrl, pairingLink, pairingLinks, pairLinkKinds } from '../../src/device-joining/pairLink.js';
 import { DEFAULT_CORS_ALLOWED_ORIGINS, DEFAULT_FRONTEND_ORIGIN } from '../../src/config.js';
 
 describe('pairingLink', () => {
@@ -36,6 +38,20 @@ describe('frontendOrigin', () => {
   });
 });
 
+describe('listedWebFrontend', () => {
+  it('is the first https web frontend the owner lists, never the app WebViews nor this machine', () => {
+    expect(listedWebFrontend('https://web.example/,capacitor://localhost,http://127.0.0.1:3000')).toBe('https://web.example');
+    expect(listedWebFrontend('capacitor://localhost, https://localhost ,http://localhost:5173, https://127.0.0.1:8443,https://web.example')).toBe('https://web.example');
+  });
+
+  it('is none when none is listed: no link rather than one that cannot work', () => {
+    expect(listedWebFrontend(undefined)).toBeNull();
+    expect(listedWebFrontend('')).toBeNull();
+    expect(listedWebFrontend(DEFAULT_CORS_ALLOWED_ORIGINS.join(','))).toBeNull();
+    expect(listedWebFrontend('*,http://web.example,not a url')).toBeNull();
+  });
+});
+
 describe('pairLinkKinds', () => {
   it('is the app link unless asked otherwise: the app is the frontend offered', () => {
     expect(pairLinkKinds(undefined)).toEqual(['app']);
@@ -56,12 +72,15 @@ describe('pairingLinks', () => {
     const links = pairingLinks(['web', 'app'], 'https://app.example', 'https://box.tail1.ts.net', 'c0de');
     expect(links.map((l) => l.kind)).toEqual(['web', 'app']);
     expect(links[0]!.link).toBe('https://app.example/login?mode=add&url=https%3A%2F%2Fbox.tail1.ts.net#pair=c0de');
-    expect(links[1]!.link).toBe('hestia://pair?url=https%3A%2F%2Fbox.tail1.ts.net#code=c0de');
+    expect(links[1]!.link).toBe('HESTIA/pair?url=https%3A%2F%2Fbox.tail1.ts.net#code=c0de');
   });
 
-  it('gives the app link the scheme asked for (a dev backend: Hestia Dev’s)', () => {
-    const [link] = pairingLinks(['app'], 'https://app.example', 'https://box.tail1.ts.net', 'c0de', 'hestia-dev');
-    expect(link!.link).toBe('hestia-dev://pair?url=https%3A%2F%2Fbox.tail1.ts.net#code=c0de');
+  // docs/specs/connect.md §6.8: any app may register hestia://; the app's
+  // text is no link at all, so only Hestia's own scanner or paste field reads it.
+  it('the app’s is no link the system would open, whichever app is asked for', () => {
+    const [link] = pairingLinks(['app'], 'https://app.example', 'https://box.tail1.ts.net', 'c0de');
+    expect(link!.link).not.toContain(':');
+    expect(parseConnectLink(link!.link)).toEqual({ url: { backendUrl: 'https://box.tail1.ts.net', code: 'c0de' }, ssh: null });
   });
 });
 

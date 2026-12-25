@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseSshAuthorizeLink, sshAuthorizeLink, type SshAuthorizeLink } from '../src/contract/index.js';
+import { linkEndpoints, parseSshAuthorizeLink, readEndpoint, sshAuthorizeLink, type SshAuthorizeLink } from '../src/contract/index.js';
 
 const LINK: SshAuthorizeLink = {
   version: 1,
@@ -43,6 +43,49 @@ describe('ssh-authorize links', () => {
     expect(bad('u', 'a b')).toBeNull();
     expect(bad('a', 'evil host/x')).toBeNull();
     expect(bad('n', 'Hestia!')).toBeNull();
+  });
+
+  // docs/specs/ssh-servers.md §3.3 經 SSH 轉送的請求: the SSH listener's port, fp.
+  it('carries the SSH listener’s port; a link without it, or with a malformed one, still reads (hp is used then)', () => {
+    const moved: SshAuthorizeLink = { ...LINK, forwardPort: 14792 };
+    const text = sshAuthorizeLink(moved);
+    expect(new URL(text).searchParams.get('fp')).toBe('14792');
+    expect(parseSshAuthorizeLink(text)).toEqual(moved);
+    expect(parseSshAuthorizeLink(sshAuthorizeLink(LINK))).not.toHaveProperty('forwardPort');
+    const bad = new URL(text);
+    bad.searchParams.set('fp', '70000');
+    expect(parseSshAuthorizeLink(bad.toString())).toEqual(LINK);
+  });
+
+  // docs/plans/connect-flow.md stage 2: the way in from outside, on the router's own port.
+  it('carries addresses with their own port, tried first; an older reader keeps the rest', () => {
+    const withOutside: SshAuthorizeLink = { ...LINK, addressesWithPort: [{ host: 'ssh.example.net', port: 2222 }, { host: 'fd00::7', port: 2200 }] };
+    const text = sshAuthorizeLink(withOutside);
+    expect(text).toContain('ap=ssh.example.net%3A2222');
+    expect(parseSshAuthorizeLink(text)).toEqual(withOutside);
+    expect(linkEndpoints(withOutside)).toEqual([
+      { host: 'ssh.example.net', port: 2222 }, { host: 'fd00::7', port: 2200 },
+      { host: 'box.tail1.ts.net', port: 22 }, { host: '100.64.0.1', port: 22 }, { host: 'fd7a:115c::1', port: 22 },
+    ]);
+    // What a reader from before ap sees: the a addresses on p, the link still valid.
+    const older = new URL(text).searchParams;
+    expect(older.getAll('a')).toEqual(LINK.addresses);
+    expect(parseSshAuthorizeLink(sshAuthorizeLink(LINK))).not.toHaveProperty('addressesWithPort');
+  });
+
+  it('refuses a malformed address with a port, and too many addresses in all', () => {
+    for (const bad of ['ssh.example.net', 'ssh.example.net:0', 'ssh.example.net:70000', 'a b:22', 'fd00::7:22']) {
+      expect(readEndpoint(bad)).toBeNull();
+      expect(parseSshAuthorizeLink(`${sshAuthorizeLink(LINK)}&ap=${encodeURIComponent(bad)}`)).toBeNull();
+    }
+    expect(readEndpoint('[fd00::7]:22')).toEqual({ host: 'fd00::7', port: 22 });
+    const many = Array.from({ length: 7 }, (_, i) => `&ap=h${i}.example.net%3A22`).join('');
+    expect(parseSshAuthorizeLink(`${sshAuthorizeLink(LINK)}${many}`)).toBeNull();
+  });
+
+  it('lists each place once, whichever way it came', () => {
+    expect(linkEndpoints({ addresses: ['Box.example.net', 'box.lan'], sshPort: 22, addressesWithPort: [{ host: 'box.example.net', port: 22 }] }))
+      .toEqual([{ host: 'box.example.net', port: 22 }, { host: 'box.lan', port: 22 }]);
   });
 
   it('refuses an unknown version, another kind of link, and anything too long', () => {

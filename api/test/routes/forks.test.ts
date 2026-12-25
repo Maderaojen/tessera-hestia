@@ -4,7 +4,7 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import * as auth from '../../src/auth.js';
+import * as auth from '../../src/auth/index.js';
 import { API_CAPABILITIES } from '../../src/contract/index.js';
 import { createForkEngine, decodeForkState, emptyForkState, type ForkEngine } from '../../src/fork/engine.js';
 import { jsonFileStore } from '@maderaojen/json-file-store';

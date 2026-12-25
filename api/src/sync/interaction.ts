@@ -35,6 +35,34 @@ export function pendingFromPane(read: PaneInteraction, fromTranscript: PendingIn
   };
 }
 
+// How many of the pane's last lines name a screen nobody reads.
+const UNRECOGNIZED_SHAPE_LINES = 12;
+const UNRECOGNIZED_TITLE_MAX = 80;
+
+/**
+ * What the CLI waits on when the pane shows a menu no reading knows
+ * (TranscriptAdapter.paneShowsUnrecognizedPrompt): no screen to answer
+ * from, only that it waits. Taken as a tool permission, since its Enter may
+ * approve something. Its id stays the same while only the cursor moves; its
+ * toolName (what older clients show) is the screen's first line after its
+ * last rule, or what the transcript knows.
+ */
+export function pendingFromUnrecognizedPane(paneText: string, fromTranscript: PendingInteraction | null): PendingInteraction {
+  const lines = paneText.split('\n').map((line) => line.trimEnd()).filter((line) => line.trim() !== '');
+  const shape = lines.slice(-UNRECOGNIZED_SHAPE_LINES).map((line) => line.replace(/[❯›]/g, ' ').trim());
+  const rules = lines.flatMap((line, index) => (/^\s*─{8,}/.test(line) ? [index] : []));
+  const ruleAt = rules.at(-1);
+  const heading = ruleAt === undefined ? undefined : lines[ruleAt + 1]?.trim().slice(0, UNRECOGNIZED_TITLE_MAX);
+  return {
+    kind: 'tool_permission',
+    toolUseId: `pane-unrecognized:${createHash('sha256').update(JSON.stringify(shape)).digest('hex').slice(0, 16)}`,
+    toolName: fromTranscript?.toolName ?? (heading || 'CLI'),
+    input: fromTranscript?.input ?? null,
+    detectedAt: fromTranscript?.detectedAt ?? new Date().toISOString(),
+    unrecognized: true,
+  };
+}
+
 export type InteractionAnswer = {
   // The prompt answered (PendingInteraction.toolUseId of a screen).
   promptId: string;

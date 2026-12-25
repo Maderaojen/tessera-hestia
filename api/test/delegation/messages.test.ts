@@ -31,6 +31,12 @@ describe('delegationMessageKind', () => {
     expect(delegationMessageKind(DELEGATION_MESSAGES.feedback('ab12cd34', 3, '/w/x/feedback-3.md', 'hestia-dev').slice(30))).toBe('feedback');
   });
 
+  it('recognizes feedback recorded before the command was agent done, its head cut off', () => {
+    const before = '你的交付被退回了（第 3 輪），意見請讀 /w/x/feedback-3.md；改完 commit 後再用 hestia delegate done 交付（這是 App 自動送的通知，不是使用者打的字）。';
+    expect(delegationMessageKind(`[Hestia 指派 ab12cd34] ${before}`)).toBe('feedback');
+    expect(delegationMessageKind(before.slice(30))).toBe('feedback');
+  });
+
   it.each(['', '請讀 README.md，然後開始。', '[Hestia] hi', HANDOFF_MESSAGES.briefAsk('/w/.hestia/handoffs/x.md')])('leaves %j alone', (text) => {
     expect(delegationMessageKind(text)).toBeNull();
   });

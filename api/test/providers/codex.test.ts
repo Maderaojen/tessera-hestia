@@ -151,6 +151,20 @@ describe('codexAdapter.isTurnComplete', () => {
     expect(await codexAdapter.isTurnComplete(file)).toEqual({ status: 'supported', value: true });
     expect(await codexAdapter.openTurnAtEnd!(file)).toBeNull();
   });
+
+  // The same /compact, from the poller's side: Codex ran it as a turn of its
+  // own with no message, and that turn's end is the command's end (no reply
+  // comes). A command that writes nothing at all (/status, /permissions,
+  // 0.167.0) has none here; the poller reads the pane for those.
+  it('ends a /compact at the end of its own turn, unnamed; a turn a message opened is not one', async () => {
+    expect(await codexAdapter.parseLocalCommandEnds!(path.join(FIXTURES, 'codex.manual-compact.0.160.0.jsonl')))
+      .toEqual([{ command: null, at: '2026-10-05T03:10:45.687Z' }]);
+    // Compacted before the message got written: still the person's turn.
+    expect(await codexAdapter.parseLocalCommandEnds!(path.join(FIXTURES, 'codex.compaction-before-user-message.0.161.0.jsonl')))
+      .toEqual([]);
+    expect(await codexAdapter.parseLocalCommandEnds!(path.join(FIXTURES, 'codex.interrupted-then-complete.0.160.0.jsonl')))
+      .toEqual([]);
+  });
 });
 
 describe('codexAdapter.openTurnAtEnd', () => {
@@ -224,6 +238,22 @@ describe('codexAdapter.locateSessionFile', () => {
         cwd: '/same', providerSessionId: ids[index], launchedAfter: new Date().toISOString(), conversationRoot: profileRoot,
       })).resolves.toEqual({ status: 'resolved', file: files[index], identity: 'verified_metadata' });
     }
+  });
+
+  it('finds a rollout whose session_meta names a folder the session was in before (renamed, or its project\'s root changed), not any other', async () => {
+    // Codex never rewrites session_meta: after /w became /w/app the rollout
+    // still says /w (docs/plans/project-roots.md B5; codex resume -C takes it back).
+    const root = path.join(dir, 'sessions');
+    const dayRoot = path.join(root, '2026', '09', '24');
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(dayRoot, { recursive: true });
+    const id = '01a0d20c-eeeb-79c1-bf0a-89dcdb154013';
+    const file = path.join(dayRoot, `rollout-2026-09-24-${id}.jsonl`);
+    await writeFile(file, jsonlOf([{ type: 'session_meta', payload: { id, session_id: id, cwd: '/w' } }]));
+    const opts = { cwd: '/w/app', providerSessionId: id, launchedAfter: new Date(0).toISOString(), conversationRoot: root };
+    await expect(codexAdapter.locateSessionFile({ ...opts, priorCwds: ['/w'] })).resolves.toEqual({ status: 'resolved', file, identity: 'verified_metadata' });
+    await expect(codexAdapter.locateSessionFile(opts)).resolves.toEqual({ status: 'not_found' });
+    await expect(codexAdapter.locateSessionFile({ ...opts, priorCwds: ['/x'] })).resolves.toEqual({ status: 'not_found' });
   });
 
   it('rejects filename, metadata, cwd, and duplicate-file conflicts', async () => {

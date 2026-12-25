@@ -1,10 +1,11 @@
-import { createDarwinPlatform } from './darwin.js';
-import { createLinuxPlatform } from './linux.js';
+import { createDarwinPlatform, darwinPrivateData } from './darwin.js';
+import { createLinuxPlatform, linuxPrivateData } from './linux.js';
 import type { HostPlatform } from './types.js';
 import { createUnsupportedPlatform } from './unsupported.js';
 
 export type * from './types.js';
-export { createDarwinPlatform, createLinuxPlatform, createUnsupportedPlatform };
+export { createDarwinPlatform, createLinuxPlatform, createUnsupportedPlatform, darwinPrivateData, linuxPrivateData };
+export { installedServiceName } from './shared.js';
 
 // The one place that knows which operating system this is. WSL reports
 // 'linux' and is Linux in every way that matters here.

@@ -3,7 +3,8 @@
 
 import { spawnDefaultTitle } from '../contract/spawnTitle.js';
 
-export type SpawnKind = 'delegate' | 'fork';
+/** `ticket` (2026-11-15, ADR 0078 §2): a ticket's own worktree, which the ledger asks for. */
+export type SpawnKind = 'delegate' | 'fork' | 'ticket';
 
 /** A title from a text when none was given: its first clause, cut short (contract/spawnTitle.ts). */
 export const defaultTitle = spawnDefaultTitle;

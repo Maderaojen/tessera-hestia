@@ -5,11 +5,32 @@ import type { BriefNoteCode, HandoffConfirm, HandoffSource, HandoffTrigger } fro
 import type { Provider, RuntimeId } from './runtimes.js';
 import type { PermissionMode, SessionActualPermissionMode } from './permissions.js';
 import type { SpawnClosable } from './workspace.js';
+import type { StartupPromptState } from './launch-screens.js';
+import type { SessionKind, TerminalSessionInfo } from './terminal.js';
+import type { AgentStateReading } from './agentState.js';
+import type { SendStage, SendWait } from './send-stages.js';
 
 // What the API sends about tmux sessions and their conversations. The API
-// builds these in api/src/session-dto.ts (toPublicManagedSession,
+// builds these in api/src/session-dto/index.ts (toPublicManagedSession,
 // toPublicConversation), typed against these declarations so the two can't
 // drift; the web app reads them as they are.
+
+// Non-printable keys a human might need to send by hand to drive a CLI's
+// local UI (permission menus, /status-style panels, ...; POST
+// /sessions/:id/respond). Verified by hand against Claude Code 2.1.276:
+// Right/Right/Enter navigates a panel's tab bar, Escape dismisses one, and
+// typing a bare digit (ordinary literal text, not a control key) jumps
+// straight to that numbered menu option.
+export const CONTROL_KEYS = ['Enter', 'Escape', 'Up', 'Down', 'Left', 'Right', 'Tab', 'C-c'] as const;
+export type ControlKey = (typeof CONTROL_KEYS)[number];
+
+/**
+ * How long a launched CLI gets to come up (sync/startup.ts judgeStartup).
+ * Past the grace, a shell still on screen with no sign the launch line ran
+ * is a busy host, waited on and shown as slow, up to the give-up time.
+ */
+export const LAUNCH_STARTUP_GRACE_MS = 30_000;
+export const LAUNCH_STARTUP_GIVE_UP_MS = 3 * 60_000;
 
 /** The CLI lifecycle (docs/decisions/0007-session-state-machine.md §1). */
 export type SessionLifecycle = 'idle' | 'launching' | 'ready' | 'dead';
@@ -28,7 +49,7 @@ export type TurnPhase = 'idle' | 'replying' | 'awaiting_approval';
 /**
  * The one "what is the CLI doing right now" state, derived by the API from
  * the lifecycle, the turn, a pending prompt or restart and the CLI's pane
- * (the rules are in types.ts). Exactly one at a time.
+ * (the rules are in records/types.ts). Exactly one at a time.
  */
 export type SessionActivity = 'ended' | 'starting' | 'not_started' | 'awaiting_approval' | 'stalled' | 'busy' | 'idle';
 
@@ -78,6 +99,11 @@ export type PendingInteraction = {
   input: unknown;
   detectedAt: string;
   screen?: InteractionScreen;
+  // `unrecognized` (contract v1 addition): the CLI's screen shows it waits
+  // on a choice (a menu under its cursor) that the API can't read, so there
+  // is no `screen`; the client offers the terminal and its keys. Absent
+  // otherwise. Its toolUseId starts "pane-unrecognized:".
+  unrecognized?: true;
 };
 
 // `attachments`: the uploads a message refers to, recognized by the API
@@ -85,7 +111,53 @@ export type PendingInteraction = {
 // fromTerminal: typed straight into the CLI's terminal, not sent by the app.
 // pastes (capability composer_attachments): the parts of `text` the app
 // sent as pasted text, which a client may show as one block each.
-export type UserMessage = { text: string; at: string | null; attachments?: TextAttachment[]; pastes?: TextRange[]; fromTerminal?: true };
+// shellOutput (capability turn_shell_output): what a `!` command printed,
+// when the CLI's transcript records it (Claude Code's bash mode); absent
+// otherwise, and from older APIs.
+export type ShellOutput = { stdout: string; stderr: string };
+
+/**
+ * Where the latest send is on its way, as the backend decides it
+ * (capability `delivery_state`):
+ * - `awaiting`: sent, no evidence yet, still within the CLI's grace;
+ * - `unconfirmed`: past the grace with no evidence, in the transcript or
+ *   from the pane (shown as possibly undelivered);
+ * - `confirmed`: in the transcript, or the CLI seen taking it in;
+ * - `cancelled`: the CLI took it back before any reply.
+ * Only added to: a client reads a state it doesn't know as none.
+ */
+export type DeliveryState = 'awaiting' | 'unconfirmed' | 'confirmed' | 'cancelled';
+/**
+ * The latest send's stage (send-stages.ts; docs/specs/message-life.md),
+ * since when (ISO), and which send (`sentAt`: its lastUserMessageAt, or
+ * when the host took it while it waits, `queuedSend.sentAt`). The stages
+ * before it is typed (`starting`, `waiting_answer`, `start_failed`) come
+ * only from a host with capability send_queue; `reason`: why its start
+ * failed (the host's words), on `start_failed` only; `waiting`: what it
+ * waits on (SEND_WAITS), on `waiting_answer` only.
+ */
+export type SendDeliveryState = { state: SendStage; since: string; sentAt: string; reason?: string | null; waiting?: SendWait };
+/**
+ * A message the host holds until its CLI can take it (capability
+ * send_queue; docs/specs/message-life.md): the words as sent, their pasted
+ * parts, the files named in them, and when the host took it.
+ * `conversationId`: at `start_failed`, the conversation whose CLI ended
+ * before taking it (continuing that one sends it); absent for a CLI that
+ * never came up, and from older APIs.
+ */
+export type QueuedSendDto = { text: string; pastes: TextRange[]; attachments: TextAttachment[]; sentAt: string; conversationId?: string };
+export type UserMessage = { text: string; at: string | null; attachments?: TextAttachment[]; pastes?: TextRange[]; fromTerminal?: true; shellOutput?: ShellOutput };
+
+/** Whether `text` is a `!` shell command (starts with `!` and names a command). */
+export function isBangCommand(text: string): boolean {
+  return text.startsWith('!') && text.trim().length > 1;
+}
+
+// POST /sessions/:id/messages with `takeable: true`: a module took the send
+// instead of typing it into the CLI (module-host/types.ts takeSend). The
+// answer is the session as it was (202) plus which module took it and its
+// own id for what it does with it (the shell-commands module: its run).
+export type SendTaken = { module: string; id: string };
 
 export type Turn = {
   index: number;
@@ -101,7 +173,12 @@ export type Turn = {
   // of an interrupted reply, for PWAs cached before this flag; a client
   // reading `interrupted` takes that suffix off (see "相容性與棄用"
   // in docs/reference/api-contract-v1.md).
-  assistant: { text: string; at: string | null; interrupted?: true };
+  //
+  // `at`: when the reply's first text was written. `endedAt`: when its
+  // last text was, absent while it is the same as `at` (one text block, or
+  // a turn stored before this field); a client that doesn't know it shows
+  // `at` as before.
+  assistant: { text: string; at: string | null; endedAt?: string; interrupted?: true };
 };
 
 // A turn as GET /sessions/:id/conversations/:id sends it: `process`
@@ -109,12 +186,22 @@ export type Turn = {
 // and is never part of a stored turn.
 export type PublicTurn = Turn & { process?: TurnProcessBrief };
 
+/** When a reply's last text was written: `endedAt`, else `at`. */
+export function replyLastAt(assistant: Pick<Turn['assistant'], 'at' | 'endedAt'>): string | null {
+  return assistant.endedAt ?? assistant.at;
+}
+
 /** @deprecated Contract v1: the marker appended for cached PWAs. */
 export const LEGACY_INTERRUPTED_MARKER = '（已中斷）';
 
 // 'fork': a branch line's first conversation, forked from another one's
-// memory (the `fork` capability).
-export type ConversationStartReason = 'launch' | 'provider_switch' | 'relaunch' | 'clear' | 'legacy_migration' | 'runtime_recovery' | 'fork';
+// memory (the `fork` capability). 'adopted': a conversation begun in a tmux
+// outside Hestia and continued here (the `external_tmux` capability); its
+// earlier turns were made in the terminal.
+// 'terminal' (capability terminal_cli_conversation): a CLI started in a
+// terminal session made it this conversation; older clients take an
+// unknown reason as a plain start.
+export type ConversationStartReason = 'launch' | 'provider_switch' | 'relaunch' | 'clear' | 'legacy_migration' | 'runtime_recovery' | 'fork' | 'adopted' | 'terminal' | 'cli_resume';
 
 /**
  * The handoff a conversation started from (capability `handoff_brief`;
@@ -144,10 +231,68 @@ export type SegmentHandoff = {
   briefAmended: boolean | null;
   derived?: boolean;
 };
-export type ConversationEndReason = 'relaunch' | 'provider_switch' | 'clear' | 'cli_exit' | 'unknown' | null;
+export type ConversationEndReason = 'relaunch' | 'provider_switch' | 'clear' | 'cli_resume' | 'cli_exit' | 'unknown' | null;
 export type TranscriptState = 'pending' | 'resolved' | 'not_found' | 'ambiguous' | 'legacy_unverified';
 export type TranscriptIdentity = 'pinned_id' | 'verified_metadata' | 'claude_clear_heuristic' | null;
-export type ProfileSource = 'native' | 'janus';
+/** 'native', or the opaque id of the account source the conversation's account came from. */
+export type ProfileSource = 'native' | (string & {});
+/**
+ * The account a launch ran as: its id (the account-status id; opaque to a
+ * client, ADR 0044) and its name in its source (`default` for the CLI's
+ * own account). Absent from a backend older than account sources, and
+ * accountId from a launch that names no account.
+ */
+export type LaunchAccountFields = { accountId?: string; accountName?: string };
+
+/**
+ * ConversationSummary.turnsFingerprint of a conversation with `count` turns
+ * ending in `last`: what a client compares turns it kept against (the web's
+ * turn cache) without having all of them.
+ */
+export function turnsFingerprintOf(count: number, last: Pick<Turn, 'assistant' | 'followUps'> | undefined): string {
+  // A follow-up (Turn.followUps) can join the last turn without its reply
+  // changing; the suffix only appears once there is one.
+  const followUps = last?.followUps?.length ? `:${last.followUps.length}` : '';
+  // And being marked interrupted can land after its text did.
+  const interrupted = last?.assistant.interrupted ? ':i' : '';
+  return `${count}:${last?.assistant.text.length ?? 0}${followUps}${interrupted}`;
+}
+
+/**
+ * Whether the app offers one of a session's lifecycle actions now
+ * (continue a conversation, start a new one, end the tmux), decided once by
+ * the API (api/src/runtimes/lifecycle-offers.ts) — the same rule the action
+ * itself is refused by, so a client shows what the API will accept.
+ * - `ready`: offer it.
+ * - `confirm` / `leave_running`: offer it, but it ends a CLI running now:
+ *   ask first.
+ * - `blocked`: show it disabled; `code` is an error code (errors.ts) for a
+ *   client to word, the one the action would be refused with.
+ * - `hidden`: it doesn't apply here (the runtime can't, a terminal
+ *   session, an ended tmux, …): don't show it.
+ */
+export type LifecycleOffer =
+  | { state: 'ready' }
+  | { state: 'confirm'; reason: 'leave_running' }
+  | { state: 'blocked'; code: ErrorCode; params?: ErrorParams }
+  | { state: 'hidden' };
+
+/**
+ * A session's lifecycle offers: continue its active conversation (POST
+ * /sessions/:id/recover, or …/conversations/:active/resume), start a new
+ * conversation (POST /sessions/:id/clear), end its tmux (POST
+ * /sessions/:id/close).
+ */
+export type SessionLifecycleOffers = {
+  continueActive: LifecycleOffer;
+  newConversation: LifecycleOffer;
+  close: LifecycleOffer;
+};
+
+/** A conversation's: continue it in its session's tmux (POST …/conversations/:id/resume). */
+export type ConversationLifecycleOffers = {
+  continue: LifecycleOffer;
+};
 
 /** One conversation of a session, as listed on the session (no turns). */
 export type ConversationSummary = {
@@ -165,14 +310,22 @@ export type ConversationSummary = {
   // Changes on a new turn and also when the last turn's reply grows in
   // place, which turnsCount alone can't show: the signal to reload.
   turnsFingerprint: string;
-  // Why this conversation can't be continued in its tmux; null if it can.
-  // `resumeBlocked` is the same as an error code (contract/errors.ts) for a
-  // client to word itself; `resumeBlockedReason` is the API's own text.
+  // Whether it can be continued now (LifecycleOffer). Absent from APIs
+  // before it (2026-12-13).
+  offers?: ConversationLifecycleOffers;
+  // Deprecated 2026-12-13 for `offers.continue`; removal in
+  // docs/internal/watch-list.md. Why this conversation itself can't be
+  // continued in its tmux (not a passing state of the session); null if it
+  // can. `resumeBlocked` is the same as an error code (contract/errors.ts)
+  // for a client to word itself; `resumeBlockedReason` is the API's own text.
   resumeBlockedReason: string | null;
   resumeBlocked?: null | { code: ErrorCode; params?: ErrorParams };
+  // The name the user gave it at launch; null when none. Absent from a
+  // backend without `conversation_name`.
+  name?: string | null;
   // permissionMode: the launch permission mode it was started in
   // (permissions.ts); absent from a backend without `permission_modes`.
-  launchProfile: null | { id: string; source: ProfileSource; runtimeId?: RuntimeId; profileName?: string; permissionMode?: PermissionMode };
+  launchProfile: null | ({ id: string; source: ProfileSource; runtimeId?: RuntimeId; profileName?: string; permissionMode?: PermissionMode } & LaunchAccountFields);
   // The handoff this conversation started from; null when none (or not
   // known). Absent from a backend without `handoff_brief`.
   handoff?: SegmentHandoff | null;
@@ -180,7 +333,14 @@ export type ConversationSummary = {
   // messages not): the chat's 輪. null while the transcript isn't
   // resolved. Absent from a backend without `session_timeline`.
   userMessagesCount?: number | null;
+  // When the terminal as its CLI left it on ending was kept (GET
+  // …/exit-screen has it); null when it wasn't. Absent from a backend
+  // without `exit_screen`.
+  exitScreenAt?: string | null;
 };
+
+/** GET /sessions/:id/conversations/:conversationId/exit-screen (capability exit_screen; the user's login only). */
+export type ConversationExitScreen = { at: string; text: string };
 
 /** GET /sessions/:id/conversations/:conversationId. */
 export type ConversationDetail = {
@@ -189,7 +349,9 @@ export type ConversationDetail = {
   kind: 'cli';
   provider: Provider | null;
   runtimeId?: RuntimeId | null;
-  launchProfile: null | { id: string; provider: Provider; runtimeId?: RuntimeId; source: ProfileSource; profileName?: string; permissionMode?: PermissionMode };
+  // As ConversationSummary's.
+  name?: string | null;
+  launchProfile: null | ({ id: string; provider: Provider; runtimeId?: RuntimeId; source: ProfileSource; profileName?: string; permissionMode?: PermissionMode } & LaunchAccountFields);
   startedAt: string;
   endedAt: string | null;
   startReason: ConversationStartReason;
@@ -203,6 +365,10 @@ export type ConversationDetail = {
   turns: PublicTurn[];
   handoff?: SegmentHandoff | null;
   userMessagesCount?: number | null;
+  // Asked for a page of the turns (?last=N, ?from=index, ?before=index&limit=N):
+  // how many turns come before the first one sent. Absent when every turn
+  // was sent (and from a backend before pages, which always sends them all).
+  olderTurns?: number;
 };
 
 export type PendingPhase = 'waiting_exit' | 'awaiting_force' | 'launching';
@@ -221,6 +387,11 @@ export type SessionWorkspace = {
   linkedWorktree: boolean;
   // The branch is the repo's default (origin's HEAD, else main or master).
   defaultBranch: boolean;
+  // The project root (GET /projects/:id/repos) the git view reads this
+  // checkout under — where the CLI's folder is, not where the session
+  // started; null when none of the project's roots holds it. Absent from
+  // workspaces saved before it existed (capability session_project_root, ADR 0061).
+  projectRoot?: string | null;
 };
 
 export type SessionForkOrigin = { forkId: string; fromSessionId: string; fromConversationId: string; sharedFolder: boolean };
@@ -242,6 +413,11 @@ export type SessionDto = {
   cwd: string;
   projectId: string;
   alias: string | null;
+  // A name made from its latest turns, for a session without an alias: a
+  // client shows alias, else this, else its own default. null when there
+  // is none; absent from a backend before it (capability session_naming
+  // says one is being made).
+  autoTitle?: string | null;
   sessionNumber?: number;
   createdAt: string;
   provider: Provider | null;
@@ -253,7 +429,18 @@ export type SessionDto = {
   lastActivityAt?: string;
   // null while the CLI isn't running ('ready'): there is no turn then.
   turnPhase: TurnPhase | null;
+  // The pre-agent-state "what the CLI is doing"; still sent for clients
+  // before agentState, and what says why agentState is null (ended,
+  // starting, not_started).
   activity: SessionActivity;
+  // What the agent is doing, in the one set every CLI is put into, and
+  // where that was read from (contract/agentState.ts): null while no CLI
+  // runs. Absent from APIs before it: read it through agentStateOf.
+  agentState?: AgentStateReading | null;
+  // Why its tmux ended (capability session_end): see SessionEndedBy. null
+  // while the tmux runs, and for one that ended before the reason was
+  // recorded; absent from APIs before it (read both as unknown).
+  endedBy?: SessionEndedBy | null;
   // How many of the CLI's own background subagents are still running —
   // possibly after its turn ended, while `activity` is already 'idle'. Only
   // an indicator: the session takes messages as usual meanwhile. Absent
@@ -271,6 +458,11 @@ export type SessionDto = {
   // before them (null, false).
   actualPermissionMode?: SessionActualPermissionMode | null;
   permissionModeChangedInTerminal?: boolean;
+  // The model the running CLI last answered with, as the CLI names it
+  // (`claude-opus-5-5`, `gpt-6.1-sol`), by its own transcript; null while
+  // it can't be told (no CLI running, no reply yet, a CLI whose model isn't
+  // read). Display only. Absent from APIs before it (read as null).
+  cliModel?: string | null;
   // The next message the CLI itself suggests (Claude Code's dim ghost text
   // in its empty input box), only while it is idle at its prompt; null
   // otherwise. The app only offers it — it is never typed into the CLI
@@ -288,18 +480,38 @@ export type SessionDto = {
   lastUserMessageAt: string | null;
   lastUserMessageText: string | null;
   deliveryUnconfirmedText: string | null;
+  // The latest send's delivery (SendDeliveryState); null when nothing is
+  // tracked (no send, a `/` command, a `!` command the CLI doesn't record).
+  // Absent from backends before it (capability `delivery_state`): a client
+  // goes by deliveryUnconfirmedText alone.
+  deliveryState?: SendDeliveryState | null;
+  // The message the host holds until its CLI can take it (capability
+  // send_queue): shown as the user's, its stage in deliveryState. null
+  // otherwise; absent from backends before it.
+  queuedSend?: QueuedSendDto | null;
   // Sends the CLI's transcript never showed, oldest first, kept so they can
-  // be put back into the composer or dismissed.
-  undeliveredMessages?: { text: string; sentAt: string }[];
-  // A blocking prompt the CLI opened with (e.g. Agy asking whether to trust
-  // this folder). Sends are held back until it is answered.
-  startupPrompt?: null | { kind: 'workspace_trust'; runtimeId?: RuntimeId };
+  // be put back into the composer or dismissed. `cancelled`: the CLI took
+  // it back before any reply (an Esc; the text went back into its input
+  // box, which the app emptied). Absent from backends before it: a client
+  // reads every entry as possibly undelivered.
+  undeliveredMessages?: { text: string; sentAt: string; cancelled?: true }[];
+  // Sends made while a reply was still being written that the CLI has not
+  // taken in yet (held in its own queue), oldest first. Absent from
+  // backends before it was added.
+  queuedMessages?: { text: string; sentAt: string }[];
+  // A launch screen the CLI is stopped at (its trust prompt, an update
+  // menu, sign-in, …; launch-screens.ts). Sends are held back until it is gone.
+  startupPrompt?: null | StartupPromptState;
   // The account-status id of the account the running CLI uses; null when
   // it can't be told or its quota can't be read.
   quotaAccountId?: string | null;
-  // Whether POST /sessions/:id/recover can resume this dead tmux's
-  // conversation.
+  // Deprecated 2026-12-13 for `offers.continueActive`; removal in
+  // docs/internal/watch-list.md. Whether POST /sessions/:id/recover can
+  // resume this dead tmux's conversation.
   recoverable?: boolean;
+  // What of its lifecycle the app offers now (LifecycleOffer). Absent from
+  // APIs before it (2026-12-13).
+  offers?: SessionLifecycleOffers;
   // null: not in a git checkout, or not looked at yet. Absent from APIs
   // before it.
   workspace?: SessionWorkspace | null;
@@ -331,10 +543,28 @@ export type SessionDto = {
   // so it can't be resumed; only its record is left); null otherwise.
   // Absent from APIs before it.
   spawnClosedAt?: string | null;
-  launchProfile?: null | {
+  // Moved into Hestia from a tmux opened outside it (capability
+  // `external_tmux`): which tmux server and session it came from. null
+  // otherwise; absent from APIs before it.
+  adoptedFrom?: { server: string; tmuxSession: string } | null;
+  // What it is for (capability terminal_session, contract/terminal.ts):
+  // 'terminal', made by 只開終端機, is a shell — no CLI is launched in it
+  // and it has no conversations; set once, never changed. Absent from
+  // APIs before it: read as 'conversation'.
+  kind?: SessionKind;
+  // A terminal session's: the program in its pane's foreground. null for
+  // a conversation session; absent from APIs before it.
+  terminal?: TerminalSessionInfo | null;
+  // A conversation a CLI the user started in a terminal session became
+  // (startReason 'terminal'), still running without Hestia's hook: its
+  // agent state is read off the screen, and restarting it through Hestia
+  // (POST /sessions/:id/restart-cli, capability terminal_cli_restart)
+  // gives the full state. false otherwise; absent from APIs before it.
+  restartForFullState?: boolean;
+  launchProfile?: null | ({
     id: string; provider: Provider; runtimeId?: RuntimeId; source: ProfileSource; profileName?: string; delegate: ProfileSource;
     permissionMode?: PermissionMode;
-  };
+  } & LaunchAccountFields);
 };
 
 /**
@@ -377,7 +607,29 @@ export type TrashedSessionList = { sessions: TrashedSessionDto[] };
 export type SessionEvent =
   | { type: 'update'; session: LegacySessionDto }
   | { type: 'restored'; session: LegacySessionDto }
-  | { type: 'deleted' };
+  // `discarded` (session_create_launch): a create-and-launch's session
+  // dropped after its first launch was cancelled or failed, and why.
+  // `trashed` (session_end): it went to the trash, not away for good.
+  | { type: 'deleted'; discarded?: LaunchDiscard; trashed?: SessionTrashed };
+
+/**
+ * Why a session's tmux ended (capability session_end; DTO `endedBy`):
+ * - 'exit': the session alone ended while its tmux server kept running —
+ *   the shell in it exited (the user's own `exit`), or the session was
+ *   killed by name from outside the app (tmux can't tell the two apart);
+ * - 'lost': the tmux server itself was gone (a reboot, a kill-server, a crash);
+ * - 'app': the app ended it (its close, or its delete).
+ * What follows an end is the backend's (api/src/session-end/): a terminal
+ * session that ended by 'exit' goes to the trash (the `deleted` event's
+ * `trashed` says so); any other is kept, listed as ended.
+ */
+export type SessionEndedBy = 'exit' | 'lost' | 'app';
+
+/** A session moved to the trash, on the `deleted` events (capability session_end): why its tmux ended, when known. */
+export type SessionTrashed = { endedBy: SessionEndedBy | null };
+
+/** Why a create-and-launch's session was discarded (capability session_create_launch). */
+export type LaunchDiscard = { reason: 'cancelled' | 'failed'; message: string | null };
 
 /**
  * GET /sessions/events: every session, for lists. The whole list first
@@ -391,4 +643,5 @@ export type SessionListEvent =
   // update, it lifts a deletion the client has seen; a client must ignore
   // an event type it doesn't know.
   | { type: 'restored'; session: SessionDto }
-  | { type: 'deleted'; sessionId: string };
+  // `trashed` (session_end): moved to the trash, and why its tmux ended.
+  | { type: 'deleted'; sessionId: string; trashed?: SessionTrashed };

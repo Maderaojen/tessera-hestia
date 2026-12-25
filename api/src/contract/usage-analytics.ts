@@ -50,7 +50,8 @@ export type UsageFacets = {
     id: string;
     label: string;
     provider: string;
-    source: 'native' | 'janus';
+    /** 'native', or the opaque id of the account source the account came from. */
+    source: 'native' | (string & {});
     /** False for a historical source no longer currently discoverable. */
     available: boolean;
   }[];

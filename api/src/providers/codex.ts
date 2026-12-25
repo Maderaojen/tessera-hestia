@@ -1,23 +1,28 @@
 import { PROVIDER_ROOTS } from '../config.js';
-import { UUID_SHAPE } from '../ids.js';
+import { UUID_SHAPE } from '../records/ids.js';
 import path from 'node:path';
-import type { Turn } from '../types.js';
+import type { Turn } from '../records/types.js';
 import { open } from 'node:fs/promises';
 import { walkFiles } from './locate.js';
 import { codexLimitHit } from './codex-limit.js';
 import { readCodexInteraction } from './codex-interaction.js';
 import { codexSubagentStillRunning, listCodexSubagents, openCodexSubagents, readCodexSubagentMessages } from './codex-subagents.js';
-import { readJsonlLines, readTailRecords } from './jsonl.js';
+import { readJsonlDerived, readJsonlLines, readTailRecords } from './jsonl.js';
 import { codexPermissionModes } from './permission-mode.js';
+import { codexModel } from './cli-model.js';
 import { assembleCompleteTurns, dedupe, isWrapper, textFromContent, type Msg, type SourcedMsg } from './msg.js';
-import type { LocateOpts, OpenTurn, TranscriptAdapter } from './types.js';
+import { codexBangCommand } from './codex-bash.js';
+import { RECORDED_BANG_DELIVERY } from './delivery-rules.js';
+import type { LocalCommandEnd, LocateOpts, OpenTurn, TranscriptAdapter } from './types.js';
 
 // Codex rollout JSONL transcripts. Codex cannot pin a session id at launch;
 // locating waits for an ID observed from this exact pane (runtimes/codex-cli.ts).
 export const codexAdapter: TranscriptAdapter = {
   name: 'codex',
+  // `!` commands recorded as `<user_shell_command>` (codex-bash.ts).
+  delivery: RECORDED_BANG_DELIVERY,
 
-  async locateSessionFile({ providerSessionId, cwd, conversationRoot }: LocateOpts) {
+  async locateSessionFile({ providerSessionId, cwd, priorCwds, conversationRoot }: LocateOpts) {
     if (!providerSessionId || !UUID_SHAPE.test(providerSessionId)) return { status: 'pending' } as const;
     const root = conversationRoot ?? PROVIDER_ROOTS.codex;
     const roots = rolloutSearchRoots(root, providerSessionId);
@@ -27,7 +32,7 @@ export const codexAdapter: TranscriptAdapter = {
     const matching: string[] = [];
     for (const file of files) {
       if (!path.basename(file).toLowerCase().endsWith(`-${providerSessionId.toLowerCase()}.jsonl`)) continue;
-      if (await hasMatchingIdentity(file, providerSessionId, cwd)) matching.push(file);
+      if (await hasMatchingIdentity(file, providerSessionId, [cwd, ...(priorCwds ?? [])])) matching.push(file);
     }
     if (matching.length > 1) return { status: 'ambiguous' } as const;
     return matching.length === 1
@@ -55,6 +60,12 @@ export const codexAdapter: TranscriptAdapter = {
 
   async parseTurns(sessionFilePath: string): Promise<Turn[]> {
     return assembleCompleteTurns(await this.parseMessages(sessionFilePath));
+  },
+
+  // A command run as a turn of its own (codexLocalCommandEnds). One that
+  // writes nothing (/status; 0.167.0) is left to the pane (polling/index.ts).
+  async parseLocalCommandEnds(sessionFilePath: string) {
+    return codexLocalCommandEnds(await readJsonlLines(sessionFilePath));
   },
 
   // UNVERIFIED — Codex approval records have not been empirically checked.
@@ -86,14 +97,17 @@ export const codexAdapter: TranscriptAdapter = {
   },
 
   // Every turn's turn_context (permission-mode.ts).
-  readPermissionModes: async (sessionFilePath: string) => codexPermissionModes(await readJsonlLines(sessionFilePath)),
+  // Asked of every session every tick: answered again only when the transcript changes.
+  readPermissionModes: (sessionFilePath: string) => readJsonlDerived(sessionFilePath, 'permission-modes', codexPermissionModes),
+  // The latest turn's model (cli-model.ts); the same cached parse.
+  readModel: (sessionFilePath: string) => readJsonlDerived(sessionFilePath, 'model', codexModel),
 
   // A turn opens with task_started and always closes with task_complete or
   // turn_aborted (see isTurnComplete). One still open is a person's when a
   // user message follows its task_started — which can come over a minute
   // later (parseTurnStarts) — and otherwise taken as Codex's own.
-  async openTurnAtEnd(sessionFilePath: string) {
-    return codexOpenTurnAtEnd(await readJsonlLines(sessionFilePath));
+  openTurnAtEnd(sessionFilePath: string) {
+    return readJsonlDerived(sessionFilePath, 'open-turn', codexOpenTurnAtEnd);
   },
 
   // Its native subagents, each a rollout of its own (codex-subagents.ts).
@@ -143,12 +157,18 @@ export function codexSourcedMessages(records: readonly unknown[], offset = 0): (
     const role = payloadRec.role;
     if (role !== 'user' && role !== 'assistant') continue;
     const raw = textFromContent(payloadRec.content);
-    const text = role === 'user' ? codexTypedText(raw) : raw;
-    if (!text || isWrapper(text)) continue;
     const ts =
       (typeof rec.timestamp === 'string' && rec.timestamp) ||
       (typeof payloadRec.timestamp === 'string' && payloadRec.timestamp) ||
       null;
+    // A `!` command is the person's turn, as typed, its output on it (codex-bash.ts).
+    const bang = role === 'user' ? codexBangCommand(raw) : null;
+    if (bang) {
+      messages.push({ role, text: bang.typed, ts, src: i, ...(bang.output ? { shellOutput: bang.output } : {}) });
+      continue;
+    }
+    const text = role === 'user' ? codexTypedText(raw) : raw;
+    if (!text || isWrapper(text)) continue;
     messages.push({ role, text, ts, src: i, ...(typeof payloadRec.phase === 'string' ? { phase: payloadRec.phase } : {}) });
   }
   return dedupe(messages);
@@ -181,7 +201,39 @@ export function lastTurnBoundary(records: readonly unknown[]): string | null {
   return null;
 }
 
-async function hasMatchingIdentity(file: string, id: string, cwd: string): Promise<boolean> {
+/**
+ * The end of each turn with no user message in it: a command Codex ran as a
+ * turn of its own (/compact: task_started → compacted → task_complete,
+ * 0.160.0, test/fixtures/turn-boundaries/codex.manual-compact). The rollout
+ * doesn't name the command. A turn whose message comes only after an
+ * automatic compaction still has it before its end, so it isn't one.
+ */
+export function codexLocalCommandEnds(records: readonly unknown[]): LocalCommandEnd[] {
+  const ends: LocalCommandEnd[] = [];
+  let start: number | null = null;
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i] as Record<string, unknown> | null;
+    if (rec?.type !== 'event_msg') continue;
+    const type = (rec.payload as Record<string, unknown> | null)?.type;
+    if (type === 'task_started') {
+      start = i;
+      continue;
+    }
+    if (typeof type !== 'string' || !TURN_BOUNDARIES.has(type) || start === null) continue;
+    const spoken = codexMessages(records.slice(start, i)).some((message) => message.role === 'user');
+    if (!spoken && typeof rec.timestamp === 'string') ends.push({ command: null, at: rec.timestamp });
+    start = null;
+  }
+  return ends;
+}
+
+// Whether the rollout's session_meta (its first line) is this conversation's:
+// its id, and a folder the session is in or was in before (`cwds`, the
+// session's cwd then its priorCwds). session_meta keeps the folder the
+// conversation started in: Codex resumes it from another (`codex resume -C
+// <new> <id>`, 0.171.0, docs/reference/cli-version-alignment.md) and never
+// rewrites the line. Codex's own undocumented format (test/fixtures/conversation-relocation/).
+async function hasMatchingIdentity(file: string, id: string, cwds: readonly string[]): Promise<boolean> {
   let handle;
   try {
     handle = await open(file, 'r');
@@ -194,7 +246,7 @@ async function hasMatchingIdentity(file: string, id: string, cwd: string): Promi
     const meta = row.payload as Record<string, unknown>;
     return typeof meta.id === 'string' && meta.id.toLowerCase() === id.toLowerCase()
       && (meta.session_id === undefined || (typeof meta.session_id === 'string' && meta.session_id.toLowerCase() === id.toLowerCase()))
-      && typeof meta.cwd === 'string' && path.resolve(meta.cwd) === path.resolve(cwd);
+      && typeof meta.cwd === 'string' && cwds.some((cwd) => path.resolve(cwd) === path.resolve(meta.cwd as string));
   } catch {
     return false;
   } finally {
